@@ -470,58 +470,51 @@ object SettingsHook {
             if (addPref(cat, pref)) added.add(pref)
         }
         L.i("Settings", "embedded ${added.size} switches")
-        // 双指长按间隔：只有检测到重打包 AES 的 Bridge 接口时才显示。
-        // 用宿主「操作模式」同款 miuix.preference.DropDownPreference，显示下拉列表。
         if (Config.aesBridgeAvailable(ctx)) {
-            val ddCls = hostLoader?.cls("miuix.preference.DropDownPreference")
-            val pref = ddCls?.let { newPref(it, ctx) }
-            if (ddCls == null || pref == null) {
-                L.w("Settings", "miuix DropDownPreference missing; double-press interval hidden")
-            } else {
-                val choices = Config.DOUBLE_PRESS_CHOICES
-                val labels = arrayOfNulls<CharSequence>(choices.size)
-                val values = arrayOfNulls<CharSequence>(choices.size)
-                choices.forEachIndexed { i, ms ->
-                    labels[i] = "${ms} ms"
-                    values[i] = ms.toString()
-                }
-                setKey(pref, Config.DOUBLE_PRESS_INTERVAL)
-                // miuix 卡片归组：parent 必须是 PreferenceScreen 且 mGroupItemType∈1..4，
-                // 否则 DropDown 会被甩到卡片外。开关在 category 里靠 CheckBox 渲染路径同卡，
-                // DropDown 不满足，必须显式设 git=1 并挂到 screen 直属。
-                runCatching {
-                    val f = ddCls.getDeclaredField("mGroupItemType")
-                    f.isAccessible = true
-                    f.setInt(pref, 1)
-                }
-                callByName(pref, "setTitle", "双指长按间隔" as CharSequence)
-                callByName(pref, "setPersistent", false)
-                callByName(pref, "setEntries", labels)
-                callByName(pref, "setEntryValues", values)
-                callByName(pref, "setValue", Config.doublePressInterval(ctx).toString())
-                callByName(pref, "setSummary", "第二指按下的间隔（默认 200 ms）" as CharSequence)
-                callByName(pref, "setOrder", order++)
-                val lc = changeListener
-                if (lc != null) {
-                    val handler = java.lang.reflect.Proxy.newProxyInstance(
-                        lc.classLoader, arrayOf(lc),
-                    ) { _, _, args ->
-                        val nv = (args[1] as? CharSequence)?.toString()?.toIntOrNull()
-                        if (nv != null) Runtime.ctx()?.let { Config.setDoublePressInterval(it, nv) }
-                        L.i("Settings", "${Config.DOUBLE_PRESS_INTERVAL} -> $nv")
-                        true
-                    }
-                    setOn(ddCls, pref, "setOnPreferenceChangeListener", lc, handler)
-                }
-                // 挂到 PreferenceScreen 直属（而不是开关所在的 category），让 miuix 走卡片分组。
-                val screen = cat.callNoArgs("getParent") ?: cat
-                if (addPref(screen, pref)) added.add(pref)
-                L.i("Settings", "double-press interval miuix dropdown embedded (${ddCls.name})")
-            }
-        } else {
-            L.i("Settings", "AES bridge interface absent; double-press interval hidden")
+            addDoublePressInterval(ctx, cat, order)?.let(added::add)
         }
         return added
+    }
+
+    private fun addDoublePressInterval(ctx: Context, category: Any, order: Int): Any? {
+        val cls = hostLoader?.cls("miuix.preference.DropDownPreference") ?: return null
+        val themedContext = category.callNoArgs("getContext") as? Context ?: ctx
+        val pref = newPref(cls, themedContext) ?: return null
+        val listener = changeListener ?: return null
+        return runCatching {
+            val choices = Config.DOUBLE_PRESS_CHOICES
+            val labels = choices.map { "$it ms" }.toTypedArray<CharSequence>()
+            val values = choices.map { it.toString() }.toTypedArray<CharSequence>()
+            val text = CharSequence::class.java
+            val textArray = Array<CharSequence>::class.java
+            setKey(pref, Config.DOUBLE_PRESS_INTERVAL)
+            setFieldDeep(pref, "mPersistent", false)
+            cls.getMethod("setTitle", text).invoke(pref, "双指长按间隔")
+            cls.getMethod("setSummary", text).invoke(pref, "第二指按下的间隔（默认 200 ms）")
+            cls.getMethod("setOrder", INT).invoke(pref, order)
+            cls.getMethod("setEntries", textArray).invoke(pref, labels)
+            cls.getMethod("setEntryValues", textArray).invoke(pref, values)
+            cls.getMethod("setValue", String::class.java).invoke(pref, Config.doublePressInterval(ctx).toString())
+            val handler = java.lang.reflect.Proxy.newProxyInstance(
+                listener.classLoader, arrayOf(listener),
+            ) { _, _, args ->
+                val ms = (args?.getOrNull(1) as? String)?.toIntOrNull()
+                if (ms == null || ms !in choices) false
+                else {
+                    Config.setDoublePressInterval(ctx, ms)
+                    true
+                }
+            }
+            cls.getMethod("setOnPreferenceChangeListener", listener).invoke(pref, handler)
+            // Like operation_mode_pref, this is a category child, not a standalone screen row.
+            // Programmatically created BasePreference also needs its own card style enabled.
+            setFieldDeep(pref, "mCardEnable", true)
+            if (!addPref(category, pref)) return null
+            L.i("Settings", "double-press interval dropdown added to developer category")
+            pref
+        }.onFailure {
+            L.w("Settings", "double-press interval dropdown: ${it.cause ?: it}")
+        }.getOrNull()
     }
 
     private fun injectCopyDirectMenu(frag: Any) {
@@ -823,21 +816,6 @@ object SettingsHook {
         }
     }
 
-    /** 反射调用：只按方法名 + 参数个数匹配，避开 String/CharSequence/泛型数组的类型差异。 */
-    private fun callByName(obj: Any?, name: String, vararg args: Any?): Boolean {
-        if (obj == null) return false
-        var k: Class<*>? = obj.javaClass
-        while (k != null && k.name != "java.lang.Object") {
-            for (m in k.declaredMethods) {
-                if (m.name == name && m.parameterCount == args.size) {
-                    if (runCatching { m.isAccessible = true; m.invoke(obj, *args) }.isSuccess) return true
-                }
-            }
-            k = k.superclass
-        }
-        return false
-    }
-
     private fun setAny(pref: Any?, name: String, paramType: Class<*>, value: Any?) {
         val obj = pref ?: return
         runCatching {
@@ -854,8 +832,9 @@ object SettingsHook {
         val add = group.javaClass.methods.firstOrNull {
             it.name == "addPreference" && it.parameterTypes.size == 1
         } ?: return false
-        return runCatching { add.invoke(group, pref) }.isSuccess
-            .also { if (!it) L.w("Settings", "addPreference failed") }
+        return runCatching { add.invoke(group, pref) == true }
+            .onFailure { L.w("Settings", "addPreference failed: ${it.cause ?: it}") }
+            .getOrDefault(false)
     }
 
     private fun clearPrefs(group: Any) {
