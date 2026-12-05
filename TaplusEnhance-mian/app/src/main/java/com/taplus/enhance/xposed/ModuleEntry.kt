@@ -61,6 +61,7 @@ class ModuleEntry : XposedModule() {
         val cl = param.classLoader
         Runtime.api = this
         Runtime.app = Runtime.currentApplication() ?: Runtime.app
+        if (param.packageName == Config.HOST) Runtime.app?.let { MediaCaptureHook.register(it) }
         Runtime.app?.let { L.bind(it) }
         val install: List<Pair<String, (XposedInterface, ClassLoader) -> Unit>> =
             if (param.packageName == Config.CATCHER) {
