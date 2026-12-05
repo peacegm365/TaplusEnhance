@@ -1,0 +1,889 @@
+package com.taplus.enhance.hooks
+
+import android.app.Activity
+import android.os.Bundle
+import android.content.Context
+import android.content.ClipData
+import android.util.AttributeSet
+import android.view.DragEvent
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.widget.CompoundButton
+import android.widget.FrameLayout
+import com.taplus.enhance.config.Config
+import com.taplus.enhance.config.SwitchMeta
+import com.taplus.enhance.copydirect.CopyDirectCatalog
+import com.taplus.enhance.copydirect.CustomRules
+import com.taplus.enhance.copydirect.RuleFormat
+import com.taplus.enhance.ui.CustomRulesPage
+import com.taplus.enhance.util.L
+import com.taplus.enhance.xposed.Runtime
+import io.github.libxposed.api.XposedInterface
+import java.util.Collections
+import java.util.WeakHashMap
+import org.json.JSONArray
+
+/**
+ * 设置页接管：全部用宿主原生 androidx.preference 控件，不自绘 UI、不加 Activity。
+ *
+ * 「开发者模式」入口改名「模块设置」并保持常显；页内隐藏原生开发者开关，
+ * 保留 preview / staging，隐藏 Server OCR 开关但不改写其值。
+ *
+ * 每个开关用 (Context, AttributeSet) 构造一个全新 Preference 实例，再反射写唯一 mKey ——
+ * 绝不对模板做浅拷贝：浅拷贝会共享 mKey、mId 以及宿主内部类的 this$0，
+ * 导致开关联动、stable id 冲突和点击时崩到宿主的监听器。
+ */
+object SettingsHook {
+    private const val FRAG = "com.miui.contentextension.setting.fragment.MainSettingsFragment"
+    private const val DEV_FRAG = "com.miui.contentextension.setting.fragment.DevModeFragment"
+    private const val DEV_ACT = "com.miui.contentextension.setting.activity.DevModeActivity"
+
+    private const val ANDX_CATEGORY = "androidx.preference.PreferenceCategory"
+    private const val MIUIX_CATEGORY = "miuix.preference.PreferenceCategory"
+    private const val ANDX_CHECKBOX = "androidx.preference.CheckBoxPreference"
+    private const val MIUIX_CHECKBOX = "miuix.preference.CheckBoxPreference"
+    private const val MIUIX_TEXTPREF = "miuix.preference.TextPreference"
+    private const val ANDX_TEXTPREF = "androidx.preference.Preference"
+    private const val CHANGE_LISTENER = "androidx.preference.Preference\$OnPreferenceChangeListener"
+    private const val CLICK_LISTENER = "androidx.preference.Preference\$OnPreferenceClickListener"
+
+    private const val TITLE = "模块设置"
+    private const val DEV_PREF_KEY = "developer_mode_pref"
+
+    private val injected =
+        Collections.synchronizedMap(WeakHashMap<Any, MutableList<Any>>())
+    private val hostCategory = Collections.synchronizedMap(WeakHashMap<Any, Any>())
+    private val prefClass = Collections.synchronizedMap(WeakHashMap<Any, Class<*>>())
+
+    private var checkboxCls: Class<*>? = null
+    private var changeListener: Class<*>? = null
+    private var textPrefCls: Class<*>? = null
+    private var hostLoader: ClassLoader? = null
+
+    @Volatile private var installed = false
+
+    fun install(api: XposedInterface, cl: ClassLoader) {
+        if (installed) return
+        installed = true
+
+        checkboxCls = cl.cls(MIUIX_CHECKBOX) ?: cl.cls(ANDX_CHECKBOX)
+        textPrefCls = cl.cls(MIUIX_TEXTPREF) ?: cl.cls(ANDX_TEXTPREF)
+        hostLoader = cl
+        changeListener = cl.cls(CHANGE_LISTENER)
+        val hasCategory = cl.cls(MIUIX_CATEGORY) != null || cl.cls(ANDX_CATEGORY) != null
+        if (checkboxCls == null || changeListener == null || !hasCategory) {
+            L.w("Settings", "preference classes missing")
+            return
+        }
+
+        val main = cl.cls(FRAG) ?: run { L.w("Settings", "MainSettingsFragment missing"); return }
+        main.methodAny("adjustIfShowDevPref")?.let { m ->
+            api.hook(m).intercept { chain ->
+                renameDevEntry(chain.getThisObject())
+                reAddDevEntry(chain.getThisObject())
+                null
+            }
+            L.i("Settings", "adjustIfShowDevPref hooked")
+        }
+        main.methodAny("changeDevPrefStatus")?.let { m ->
+            api.hook(m).intercept { chain ->
+                renameDevEntry(chain.getThisObject())
+                reAddDevEntry(chain.getThisObject())
+                null
+            }
+            L.i("Settings", "changeDevPrefStatus hooked")
+        }
+        main.methodAny("onResume")?.let { m ->
+            api.hook(m).intercept { chain ->
+                chain.proceed()
+                renameDevEntry(chain.getThisObject())
+                null
+            }
+            L.i("Settings", "MainSettingsFragment.onResume hooked")
+        }
+        main.methodAny("onCreatePreferences")?.let { m ->
+            api.hook(m).intercept { chain ->
+                chain.proceed()
+                val self: Any = chain.getThisObject() ?: return@intercept null
+                runCatching { injectCopyDirectMenu(self) }
+                    .onFailure { L.w("Settings", "copyDirect menu inject failed: $it") }
+                null
+            }
+            L.i("Settings", "MainSettingsFragment.onCreatePreferences hooked")
+        }
+        // 复制直达入口改用宿主 Preference 点击监听（见 bindClick），
+        // 不再依赖 onNavigateToScreen —— 它由父类 PreferenceFragmentCompat 声明，methodAny 查不到。
+
+        cl.cls(DEV_ACT)?.methodAny("onDestroy")?.let { method ->
+            api.hook(method).intercept { chain ->
+                val act = chain.getThisObject() as? Activity
+                customPages.remove(act)?.dispose()
+                refreshDirectPages.remove(act)
+                chain.proceed()
+            }
+        }
+        cl.cls("miuix.appcompat.app.AppCompatActivity")?.method("onPostResume")?.let { method ->
+            api.hook(method).intercept { chain ->
+                val result = chain.proceed()
+                refreshDirectPages[chain.getThisObject() as? Activity]?.let { refresh ->
+                    runCatching(refresh).onFailure { L.w("Settings", "refresh copy direct pages: $it") }
+                }
+                result
+            }
+        }
+        val holder = cl.cls("androidx.preference.PreferenceViewHolder")
+        val adapter = cl.cls("miuix.preference.PreferenceGroupAdapter")
+        val slider = cl.cls("miuix.slidingwidget.widget.SlidingButton")
+        val helperField = slider?.field("mHelper")
+        val animateToggle = cl.cls("miuix.slidingwidget.widget.SlidingButtonHelper")?.method("animateToggle")
+        val customButtons = Collections.newSetFromMap(WeakHashMap<CompoundButton, Boolean>())
+        if (holder != null && adapter != null) {
+            val getItem = adapter.getMethod("getItem", INT)
+            val itemView = holder.getField("itemView")
+            adapter.method("onBindViewHolder", holder, INT)?.let { method ->
+                api.hook(method).intercept { chain ->
+                    val result = chain.proceed()
+                    val pref = getItem.invoke(chain.getThisObject(), chain.getArg(1))
+                    val key = pref.callNoArgs("getKey") as? String
+                    val ruleId = key?.takeIf { it.startsWith(CUSTOM_RULE_PREF) }?.removePrefix(CUSTOM_RULE_PREF)
+                    val row = itemView.get(chain.getArg(0)) as View
+                    val button = row.findViewById<CompoundButton>(android.R.id.checkbox)
+                    if (button != null) {
+                        val edit = pref?.let(customRuleEdits::get)
+                        if (ruleId != null && edit != null) {
+                            customButtons.add(button)
+                            button.isClickable = true
+                            button.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                            button.contentDescription = pref.callNoArgs("getTitle") as? CharSequence
+                            row.accessibilityDelegate = null
+                            row.setOnTouchListener { view, event ->
+                                if (event.actionMasked == MotionEvent.ACTION_DOWN) view.isPressed = true
+                                false
+                            }
+                            row.setOnClickListener {
+                                it.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+                                edit(ruleId)
+                            }
+                        } else {
+                            if (customButtons.remove(button)) {
+                                button.isClickable = false
+                                button.contentDescription = null
+                            }
+                            if (row.isClickable && slider?.isInstance(button) == true && helperField != null && animateToggle != null) {
+                                // Use the same slider transition (including MIUI haptics) as a tap on the thumb.
+                                row.setOnClickListener {
+                                    if (button.isEnabled) animateToggle.invoke(helperField.get(button))
+                                }
+                            }
+                        }
+                    }
+                    val sortable = pref?.let(secondaryDragRows::get)
+                    val previousSort = secondaryBoundViews.remove(row)
+                    if (sortable != null || previousSort != null) {
+                        // A stationary hold belongs to the native portal recognizer. Starting Android
+                        // drag-and-drop from onLongClick cancels its still-pending touch stream.
+                        row.setOnLongClickListener(null)
+                        row.isLongClickable = false
+                        row.setOnTouchListener(sortable?.let(::sortTouchListener))
+                        row.setOnDragListener(sortable?.let { target -> View.OnDragListener { view, event ->
+                            val source = event.localState as? SecondaryDragRow
+                            if (source == null || source.move !== target.move) false else when (event.action) {
+                                DragEvent.ACTION_DRAG_STARTED -> true
+                                DragEvent.ACTION_DRAG_ENTERED -> { view.alpha = if (source.key != target.key) 0.65f else 1f; true }
+                                DragEvent.ACTION_DRAG_EXITED, DragEvent.ACTION_DRAG_ENDED -> { view.alpha = 1f; true }
+                                DragEvent.ACTION_DROP -> {
+                                    view.alpha = 1f
+                                    target.move(source.key, target.key)
+                                    true
+                                }
+                                else -> true
+                            }
+                        } })
+                        row.alpha = 1f
+                        if (sortable != null) secondaryBoundViews[row] = sortable
+                    }
+                    result
+                }
+            }
+        }
+        cl.cls("androidx.fragment.app.FragmentActivity")
+            ?.method("onActivityResult", INT, INT, android.content.Intent::class.java)?.let { method ->
+                api.hook(method).intercept { chain ->
+                    val page = customPages[chain.getThisObject() as? android.app.Activity]
+                    val request = chain.getArg(0) as? Int
+                    if (page != null && (request == CustomRulesPage.IMPORT || request == CustomRulesPage.EXPORT)) {
+                        page.onFileResult(request, chain.getArg(1) as Int, chain.getArg(2) as? android.content.Intent)
+                        null
+                    } else chain.proceed()
+                }
+            }
+
+        cl.cls(DEV_ACT)?.methodAny("onCreate")?.let { m ->
+            api.hook(m).intercept { chain ->
+                chain.proceed()
+                val act = chain.getThisObject()
+                if (act is android.app.Activity && act.intent.getStringExtra(EXTRA_COPY_PAGE) == EXTRA_COPY_VALUE &&
+                    copyDirectCategory(act) == RuleFormat.PAGE) {
+                    setTitle(act, "自定义规则")
+                    runCatching {
+                        customPages.getOrPut(act) { CustomRulesPage(act) }.apply {
+                            onOpenRepo = {
+                                act.startActivity(android.content.Intent(act, act.javaClass)
+                                    .putExtra("action_bar_title", "规则仓库")
+                                    .putExtra(EXTRA_COPY_PAGE, EXTRA_COPY_VALUE)
+                                    .putExtra(EXTRA_COPY_CATEGORY, CATEGORY_RULE_REPO))
+                            }
+                        }.attach()
+                    }.onFailure { L.w("Settings", "custom rules toolbar unavailable: $it") }
+                    return@intercept null
+                }
+                if (act is android.app.Activity && act.intent.getStringExtra(EXTRA_COPY_PAGE) == EXTRA_COPY_VALUE &&
+                    copyDirectCategory(act) == CATEGORY_RULE_REPO) {
+                    setTitle(act, "规则仓库")
+                    runCatching { customPages.getOrPut(act) { CustomRulesPage(act) }.attachRepoLink() }
+                        .onFailure { L.w("Settings", "rule repo toolbar unavailable: $it") }
+                    return@intercept null
+                }
+                val title = runCatching {
+                    val intent = act.javaClass.getMethod("getIntent").invoke(act)
+                    val v = intent.javaClass.getMethod("getStringExtra", String::class.java)
+                        .invoke(intent, EXTRA_COPY_PAGE) as? String
+                    if (EXTRA_COPY_VALUE == v) {
+                        if (copyDirectCategory(act) == CATEGORY_RULE_REPO) "规则仓库"
+                        else copyDirectCategory(act)?.let { key ->
+                            (act as? Context)?.let { ctx ->
+                                CopyDirectCatalog.read(ctx).sections.firstOrNull { it.key == key && it.opensPage }?.title
+                                    ?: key.takeIf { id -> CustomRules.read(ctx).any { it.pageId == id } }
+                            }
+                        } ?: "复制直达"
+                    } else TITLE
+                }.getOrDefault(TITLE)
+                setTitle(act, title)
+                null
+            }
+            L.i("Settings", "DevModeActivity.onCreate hooked")
+        }
+        cl.cls("miuix.preference.PreferenceFragment")?.method("onViewCreated", View::class.java, Bundle::class.java)?.let { m ->
+            api.hook(m).intercept { chain ->
+                val result = chain.proceed()
+                val frag = chain.getThisObject() ?: return@intercept result
+                val act = frag.callNoArgs("getActivity") as? Activity ?: return@intercept result
+                if (act.intent.getStringExtra(EXTRA_COPY_PAGE) != EXTRA_COPY_VALUE) return@intercept result
+                val rootView = chain.getArg(0) as? View ?: return@intercept result
+                val container = rootView as? FrameLayout
+                    ?: rootView.findViewById<View>(android.R.id.list_container) as? FrameLayout
+                    ?: return@intercept result
+                runCatching {
+                    when (copyDirectCategory(act)) {
+                        RuleFormat.PAGE -> customPages.getOrPut(act) { CustomRulesPage(act) }.attachList(container)
+                        CATEGORY_RULE_REPO -> customPages.getOrPut(act) { CustomRulesPage(act) }.attachRepo(container)
+                        else -> Unit
+                    }
+                }.onFailure { L.w("Settings", "rule page view: $it") }
+                result
+            }
+        }
+        cl.cls(DEV_FRAG)?.methodAny("onCreatePreferences")?.let { m ->
+            api.hook(m).intercept { chain ->
+                chain.proceed()
+                val self: Any = chain.getThisObject() ?: return@intercept null
+                runCatching { ensureDevPage(self) }
+                    .onFailure { L.w("Settings", "dev page inject failed: $it") }
+                null
+            }
+            L.i("Settings", "DevModeFragment.onCreatePreferences hooked")
+        }
+    }
+
+    // ---------------- 主设置页入口 ----------------
+
+    private fun entries(main: Any?): Any? =
+        main.fieldDeep("mDevPreference")?.let { runCatching { it.get(main) }.getOrNull() }
+
+    private fun renameDevEntry(main: Any?) {
+        val dev = entries(main) ?: return
+        setAny(dev, "setTitle", CharSequence::class.java, TITLE)
+        setAny(dev, "setSummary", CharSequence::class.java, null)
+        setAny(dev, "setVisible", BOOL, true)
+    }
+
+    private fun reAddDevEntry(main: Any?) {
+        if (main == null) return
+        val cat = main.fieldDeep("mCommonSettingsCategory")
+            ?.let { runCatching { it.get(main) }.getOrNull() }
+        val dev = entries(main)
+        if (cat != null && dev != null) addPref(cat, dev)
+    }
+
+    // ---------------- 模块设置页 ----------------
+
+    /** intent extra：标记 DevModeActivity 这次承载的是「复制直达」页 */
+    private const val EXTRA_COPY_PAGE = "taplus_page"
+    private const val EXTRA_COPY_VALUE = "copydirect"
+    /** 三级页分类标识（section.key） */
+    private const val EXTRA_COPY_CATEGORY = "taplus_category"
+    /** 规则仓库二级页的 category 标识 */
+    private const val CATEGORY_RULE_REPO = "taplus_rule_repo"
+    private val customPages = WeakHashMap<Activity, CustomRulesPage>()
+    private val refreshDirectPages = WeakHashMap<Activity, () -> Unit>()
+    private val customRuleEdits = WeakHashMap<Any, (String) -> Unit>()
+    private data class SecondaryDragRow(val key: String, val move: (String, String) -> Unit)
+    private fun sortTouchListener(entry: SecondaryDragRow): View.OnTouchListener {
+        var tracking = false
+        var ready = false
+        var downX = 0f
+        var downY = 0f
+        var arm: Runnable? = null
+        return View.OnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    tracking = true
+                    ready = false
+                    downX = event.rawX
+                    downY = event.rawY
+                    arm?.let(view::removeCallbacks)
+                    val task = Runnable {
+                        if (tracking && view.isAttachedToWindow && view.isPressed && secondaryBoundViews[view] === entry) {
+                            // Keep the next move with the row rather than starting a list scroll.
+                            ready = true
+                            view.parent?.requestDisallowInterceptTouchEvent(true)
+                        }
+                    }
+                    arm = task
+                    view.postDelayed(task, ViewConfiguration.getLongPressTimeout().toLong())
+                }
+                MotionEvent.ACTION_MOVE -> if (tracking) {
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    val slop = ViewConfiguration.get(view.context).scaledTouchSlop
+                    if (dx * dx + dy * dy > slop * slop) {
+                        tracking = false
+                        val armed = ready
+                        if (armed) view.parent?.requestDisallowInterceptTouchEvent(false)
+                        ready = false
+                        if (armed && view.startDragAndDrop(ClipData.newPlainText("排序", ""),
+                                View.DragShadowBuilder(view), entry, 0)) {
+                            view.isPressed = false
+                            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            return@OnTouchListener true
+                        }
+                    }
+                }
+                else -> {
+                    tracking = false
+                    arm?.let(view::removeCallbacks)
+                    if (ready) view.parent?.requestDisallowInterceptTouchEvent(false)
+                    ready = false
+                }
+            }
+            false
+        }
+    }
+
+    private val secondaryDragRows = WeakHashMap<Any, SecondaryDragRow>()
+    private val secondaryBoundViews = WeakHashMap<View, SecondaryDragRow>()
+    private const val CUSTOM_RULE_PREF = "taplus_custom_rule_"
+
+    private fun copyDirectCategory(act: Any): String? = runCatching {
+        val intent = act.javaClass.getMethod("getIntent").invoke(act)
+        intent.javaClass.getMethod("getStringExtra", String::class.java)
+            .invoke(intent, EXTRA_COPY_CATEGORY) as? String
+    }.getOrNull()
+
+    private fun isCopyDirectPage(frag: Any): Boolean = runCatching {
+        val act = frag.callNoArgs("getActivity") ?: return false
+        val intent = act.javaClass.getMethod("getIntent").invoke(act)
+        val extra = intent.javaClass.getMethod("getStringExtra", String::class.java)
+            .invoke(intent, EXTRA_COPY_PAGE) as? String
+        EXTRA_COPY_VALUE == extra
+    }.getOrDefault(false)
+
+    private fun ensureDevPage(frag: Any) {
+        val ctx = prefContext(frag) ?: return
+        val root = frag.callNoArgs("getPreferenceScreen") ?: return
+        if (isCopyDirectPage(frag)) {
+            val act = frag.callNoArgs("getActivity")
+            injectCopyDirectIntoDev(ctx, frag, root, act?.let { copyDirectCategory(it) })
+            return
+        }
+        setAny(root, "setTitle", CharSequence::class.java, TITLE)
+
+        // 保留的环境开关加上用途说明（setSummary 可能被宿主 onBind 覆盖，onResume 里会再设一次）
+        val nativeSummaries = mapOf(
+            "server_preview_pref" to "环境云端接口指向预览服务器，可能不稳定。",
+            "server_staging_pref" to "环境云端接口指向预发布服务器，可能不稳定。",
+        )
+        for ((key, summary) in nativeSummaries) {
+            findPref(frag, key)?.let { setAny(it, "setSummary", CharSequence::class.java, summary) }
+        }
+
+        val tpl = findPref(frag, "server_preview_pref") ?: run {
+            L.w("Settings", "server_preview_pref missing, skip inject")
+            return
+        }
+        (tpl.callNoArgs("getParent"))?.let { hostCategory[frag] = it }
+        prefClass[frag] = tpl.javaClass
+
+        // 保留的原生项排在最前
+        for (key in arrayOf(
+            "server_preview_pref", "server_staging_pref",
+        )) {
+            findPref(frag, key)?.let { setAny(it, "setOrder", INT, -1000) }
+        }
+        hideDevSwitch(frag)
+        findPref(frag, "ocr_use_server_pref")?.let { setAny(it, "setVisible", BOOL, false) }
+
+        val cat = hostCategory[frag] ?: run { L.w("Settings", "host category missing"); return }
+        if (injected[frag] == null) {
+            injected[frag] = addSwitches(ctx, cat, prefClass[frag]!!)
+            L.i("Settings", "module switches embedded")
+        }
+    }
+
+    private fun hideDevSwitch(frag: Any) {
+        val pref = findPref(frag, DEV_PREF_KEY) ?: run {
+            L.w("Settings", "dev switch not found by key $DEV_PREF_KEY")
+            return
+        }
+        val parent = pref.callNoArgs("getParent")
+        if (parent != null && removePref(parent, pref)) {
+            L.i("Settings", "dev switch removed")
+            return
+        }
+        setAny(pref, "setVisible", BOOL, false)
+    }
+
+    private fun addSwitches(ctx: Context, cat: Any, cls: Class<*>): MutableList<Any> {
+        val added = ArrayList<Any>()
+        var order = 0
+        for (meta in Config.SWITCHES) {
+            val pref = newPref(cls, ctx) ?: continue
+            setKey(pref, meta.key)
+            setAny(pref, "setTitle", CharSequence::class.java, meta.title)
+            setAny(pref, "setSummary", CharSequence::class.java, meta.summary)
+            setAny(pref, "setPersistent", BOOL, false)
+            setAny(pref, "setChecked", BOOL, Config.get(ctx, meta.key))
+            setAny(pref, "setOrder", INT, order++)
+            bindChangeListener(cls, pref, meta)
+            if (addPref(cat, pref)) added.add(pref)
+        }
+        L.i("Settings", "embedded ${added.size} switches")
+        // 双指长按间隔：只有检测到重打包 AES 的 Bridge 接口时才显示。
+        // 用宿主「操作模式」同款 miuix.preference.DropDownPreference，显示下拉列表。
+        if (Config.aesBridgeAvailable(ctx)) {
+            val ddCls = hostLoader?.cls("miuix.preference.DropDownPreference")
+            val pref = ddCls?.let { newPref(it, ctx) }
+            if (ddCls == null || pref == null) {
+                L.w("Settings", "miuix DropDownPreference missing; double-press interval hidden")
+            } else {
+                val choices = Config.DOUBLE_PRESS_CHOICES
+                val labels = arrayOfNulls<CharSequence>(choices.size)
+                val values = arrayOfNulls<CharSequence>(choices.size)
+                choices.forEachIndexed { i, ms ->
+                    labels[i] = "${ms} ms"
+                    values[i] = ms.toString()
+                }
+                setKey(pref, Config.DOUBLE_PRESS_INTERVAL)
+                // miuix 卡片归组：parent 必须是 PreferenceScreen 且 mGroupItemType∈1..4，
+                // 否则 DropDown 会被甩到卡片外。开关在 category 里靠 CheckBox 渲染路径同卡，
+                // DropDown 不满足，必须显式设 git=1 并挂到 screen 直属。
+                runCatching {
+                    val f = ddCls.getDeclaredField("mGroupItemType")
+                    f.isAccessible = true
+                    f.setInt(pref, 1)
+                }
+                callByName(pref, "setTitle", "双指长按间隔" as CharSequence)
+                callByName(pref, "setPersistent", false)
+                callByName(pref, "setEntries", labels)
+                callByName(pref, "setEntryValues", values)
+                callByName(pref, "setValue", Config.doublePressInterval(ctx).toString())
+                callByName(pref, "setSummary", "第二指按下的间隔（默认 200 ms）" as CharSequence)
+                callByName(pref, "setOrder", order++)
+                val lc = changeListener
+                if (lc != null) {
+                    val handler = java.lang.reflect.Proxy.newProxyInstance(
+                        lc.classLoader, arrayOf(lc),
+                    ) { _, _, args ->
+                        val nv = (args[1] as? CharSequence)?.toString()?.toIntOrNull()
+                        if (nv != null) Runtime.ctx()?.let { Config.setDoublePressInterval(it, nv) }
+                        L.i("Settings", "${Config.DOUBLE_PRESS_INTERVAL} -> $nv")
+                        true
+                    }
+                    setOn(ddCls, pref, "setOnPreferenceChangeListener", lc, handler)
+                }
+                // 挂到 PreferenceScreen 直属（而不是开关所在的 category），让 miuix 走卡片分组。
+                val screen = cat.callNoArgs("getParent") ?: cat
+                if (addPref(screen, pref)) added.add(pref)
+                L.i("Settings", "double-press interval miuix dropdown embedded (${ddCls.name})")
+            }
+        } else {
+            L.i("Settings", "AES bridge interface absent; double-press interval hidden")
+        }
+        return added
+    }
+
+    private fun injectCopyDirectMenu(frag: Any) {
+        val ctx = prefContext(frag) ?: return
+        val clipboard = findPref(frag, "enable_clipboard_pref") ?: return
+        if (findPref(frag, "taplus_copy_direct_entry") != null) return
+        val cls = textPrefCls ?: clipboard.javaClass
+        val row = newPref(cls, ctx) ?: return
+        setKey(row, "taplus_copy_direct_entry")
+        setAny(row, "setTitle", CharSequence::class.java, "复制直达")
+        setAny(row, "setPersistent", BOOL, false)
+        setAny(row, "setOrder", INT, ((clipboard.callNoArgs("getOrder") as? Int) ?: 0) + 1)
+        val activity = frag.callNoArgs("getActivity") as? Context
+        bindClick(cls, row) {
+            val dev = hostLoader?.cls(DEV_ACT) ?: return@bindClick false
+            runCatching {
+                InvokeHook.beforeCopyDirectPage(activity ?: ctx)
+                (activity ?: ctx).startActivity(android.content.Intent(activity ?: ctx, dev)
+                    .putExtra("action_bar_title", "复制直达").putExtra(EXTRA_COPY_PAGE, EXTRA_COPY_VALUE))
+            }.onFailure { L.w("Settings", "open copy direct: $it") }.isSuccess
+        }
+        val parent = clipboard.callNoArgs("getParent") ?: return
+        if (addPref(parent, row)) L.i("Settings", "copy direct entry embedded")
+    }
+
+    /**
+     * 复制直达二级/三级页（使用宿主原生 preference 控件）。
+     * 二级页：分类入口与打开网址开关，点击 -> 新开 DevModeActivity（宿主原生转场动画 + 返回栈）。
+     * 三级页：分类总开关 + 「支持打开的应用」App 开关，不显示图标。
+     */
+    private fun injectCopyDirectIntoDev(ctx: Context, frag: Any, root: Any, categoryKey: String?) {
+        val tpl = findPref(frag, "server_preview_pref")
+        val parent = tpl?.callNoArgs("getParent") ?: root
+        val boxCls = tpl?.javaClass
+            ?: hostLoader?.cls(MIUIX_CHECKBOX) ?: hostLoader?.cls(ANDX_CHECKBOX) ?: run {
+                L.w("Settings", "copy direct: checkbox class missing"); return
+            }
+        val catCls = tpl?.callNoArgs("getParent")?.javaClass
+            ?: hostLoader?.cls(MIUIX_CATEGORY) ?: hostLoader?.cls(ANDX_CATEGORY) ?: run {
+                L.w("Settings", "copy direct: category class missing"); return
+            }
+
+        // 清掉宿主原生 inflate 的项（开发者模式/preview/staging/OCR）
+        for (k in arrayOf("developer_mode_pref", "server_preview_pref", "server_staging_pref", "ocr_use_server_pref")) {
+            val p = findPref(frag, k) ?: continue
+            val pg = p.callNoArgs("getParent") ?: continue
+            removePref(pg, p)
+        }
+
+        if (categoryKey == CATEGORY_RULE_REPO) return
+        if (categoryKey == RuleFormat.PAGE) {
+            val act = frag.callNoArgs("getActivity") as? Activity ?: return
+            val page = customPages.getOrPut(act) { CustomRulesPage(act) }
+            refreshDirectPages[act] = page::refresh
+            return
+        }
+        val catalog = CopyDirectCatalog.read(ctx)
+        if (categoryKey == null) {
+            setAny(root, "setTitle", CharSequence::class.java, "复制直达")
+            val act = frag.callNoArgs("getActivity") as? Activity ?: return
+            val entryClass = textPrefCls ?: boxCls
+            val prefs = ctx.getSharedPreferences("taplus_copy_direct_order", Context.MODE_PRIVATE)
+            var last: List<RuleFormat.Entry>? = null
+            val refresh: () -> Unit = refresh@{
+                val custom = CustomRules.read(ctx).filter { it.pageId.isNotEmpty() || it.switchTitle.isNotEmpty() }
+                if (custom == last) return@refresh
+                last = custom
+                clearPrefs(parent)
+                val rows = linkedMapOf<String, Any>()
+                val pageKeys = linkedSetOf<String>()
+                fun page(key: String, title: String, id: String): Any? {
+                    val row = newPref(entryClass, ctx) ?: return null
+                    setKey(row, key)
+                    setAny(row, "setTitle", CharSequence::class.java, title)
+                    setAny(row, "setPersistent", BOOL, false)
+                    bindClick(entryClass, row) { openCopyDirectPage(act, id) }
+                    return row
+                }
+                page("taplus_custom_rules_entry", "自定义规则", RuleFormat.PAGE)?.let { row ->
+                    rows["taplus_custom_rules_entry"] = row
+                    pageKeys.add("taplus_custom_rules_entry")
+                }
+                catalog.sections.filter { it.opensPage }.forEach { category ->
+                    val key = "taplus_cd_cat_${category.key}"
+                    page(key, category.title, category.key)?.let { rows[key] = it; pageKeys.add(key) }
+                }
+                val builtIn = catalog.sections.map { it.key }.toSet()
+                custom.map { it.pageId }.filter { it.isNotEmpty() && it !in builtIn }.distinct().forEach { id ->
+                    val key = "taplus_cd_custom_page_$id"
+                    page(key, id, id)?.let { rows[key] = it; pageKeys.add(key) }
+                }
+                catalog.sections.filterNot { it.opensPage }.forEach { category ->
+                    val key = "taplus_cd_sw_${category.key}"
+                    addDirectPref(ctx, parent, boxCls, key, category.title, category.summary, category.key, 0)?.let { rows[key] = it }
+                }
+                catalog.rules.filter { it.onSecondary && it.key.isNotEmpty() }.distinctBy { it.key }.forEach { app ->
+                    val key = "taplus_cd_app_${app.key}"
+                    addDirectPref(ctx, parent, boxCls, key, app.name, null, app.key, 0)?.let { rows[key] = it }
+                }
+                custom.filter { it.pageId.isEmpty() }.forEach { row ->
+                    addCustomRulePref(ctx, parent, boxCls, row, row.switchTitle)?.let { rows[CUSTOM_RULE_PREF + row.id] = it }
+                }
+                val order = runCatching {
+                    val saved = JSONArray(prefs.getString("rows", "[]"))
+                    List(saved.length()) { saved.getString(it) }.distinct().filter { it in rows }.toMutableList()
+                }.getOrElse { mutableListOf() }
+                rows.keys.filterNot(order::contains).forEach { key ->
+                    val index = when {
+                        key == "taplus_custom_rules_entry" -> 0
+                        key in pageKeys -> order.indexOfLast { it in pageKeys } + 1
+                        else -> order.size
+                    }
+                    order.add(index, key)
+                }
+                fun applyOrder() = order.forEachIndexed { i, key -> setAny(rows[key], "setOrder", INT, i) }
+                val move: (String, String) -> Unit = { source, target ->
+                    val index = order.indexOf(target)
+                    if (source != target && index >= 0 && order.remove(source)) {
+                        order.add(index, source)
+                        prefs.edit().putString("rows", JSONArray(order).toString()).apply()
+                        applyOrder()
+                    }
+                }
+                rows.forEach { (key, row) ->
+                    secondaryDragRows[row] = SecondaryDragRow(key, move)
+                    if (key in pageKeys) addPref(parent, row)
+                }
+                applyOrder()
+            }
+            refreshDirectPages[act] = refresh
+            refresh()
+            L.i("Settings", "copy direct category entries embedded")
+            return
+        }
+
+        val category = catalog.sections.firstOrNull { it.key == categoryKey && it.opensPage }
+        val customRows = CustomRules.read(ctx).filter { it.pageId == categoryKey }
+        val title = category?.title ?: categoryKey.takeIf { customRows.isNotEmpty() } ?: return
+        setAny(root, "setTitle", CharSequence::class.java, title)
+        if (category != null) {
+            // 三级页：分类总开关（单独一张卡片）
+            val swGroup = newPref(catCls, ctx) ?: return
+            addPref(parent, swGroup)
+            addDirectPref(ctx, swGroup, boxCls, "taplus_cd_sw_${category.key}",
+                category.title, category.summary, category.key, 0)
+
+            // 三级页：「支持打开的应用」App 开关（单独一张卡片，无图标）
+            val appGroup = newPref(catCls, ctx) ?: return
+            setAny(appGroup, "setTitle", CharSequence::class.java, "支持打开的应用")
+            addPref(parent, appGroup)
+            val apps = catalog.rules.filter { it.section == category.key && !it.onSecondary && it.key.isNotEmpty() }.distinctBy { it.key }
+            apps.forEachIndexed { idx, app ->
+                addDirectPref(ctx, appGroup, boxCls, "taplus_cd_app_${app.key}",
+                    app.name, null, app.key, idx)
+            }
+            L.i("Settings", "copy direct category embedded (${category.title}, ${apps.size} apps)")
+        }
+        if (customRows.isNotEmpty()) {
+            val group = newPref(catCls, ctx) ?: return
+            if (category != null) setAny(group, "setTitle", CharSequence::class.java, "自定义规则")
+            addPref(parent, group)
+            customRows.forEach { addCustomRulePref(ctx, group, boxCls, it, it.switchTitle.ifEmpty { it.name }) }
+        }
+    }
+
+    private fun openCopyDirectPage(act: Activity, id: String): Boolean = runCatching {
+        val dev = checkNotNull(hostLoader?.cls(DEV_ACT))
+        act.startActivity(android.content.Intent(act, dev).putExtra("action_bar_title", "复制直达")
+            .putExtra(EXTRA_COPY_PAGE, EXTRA_COPY_VALUE).putExtra(EXTRA_COPY_CATEGORY, id))
+    }.onFailure { L.w("Settings", "open copy direct page: $it") }.isSuccess
+
+    private fun addCustomRulePref(
+        ctx: Context, group: Any, cls: Class<*>, row: RuleFormat.Entry, title: String, edit: ((String) -> Unit)? = null,
+    ): Any? {
+        val pref = newPref(cls, ctx) ?: return null
+        setKey(pref, CUSTOM_RULE_PREF + row.id)
+        if (edit != null) customRuleEdits[pref] = edit
+        setAny(pref, "setTitle", CharSequence::class.java, title)
+        setAny(pref, "setPersistent", BOOL, false)
+        setAny(pref, "setChecked", BOOL, row.enabled)
+        changeListener?.let { listener ->
+            val proxy = java.lang.reflect.Proxy.newProxyInstance(listener.classLoader, arrayOf(listener)) { _, _, args ->
+                runCatching {
+                    CustomRules.setEnabled(ctx, row.id, args[1] as Boolean)
+                }.onFailure { L.w("Settings", "custom rule switch: $it") }.isSuccess
+            }
+            setOn(cls, pref, "setOnPreferenceChangeListener", listener, proxy)
+        }
+        return pref.takeIf { addPref(group, it) }
+    }
+
+    private fun addDirectPref(
+        ctx: Context, group: Any, cls: Class<*>, key: String, label: String,
+        summary: String?, secureKey: String, order: Int,
+    ): Any? {
+        val pref = newPref(cls, ctx) ?: return null
+        setKey(pref, key)
+        setAny(pref, "setTitle", CharSequence::class.java, label)
+        if (summary != null) setAny(pref, "setSummary", CharSequence::class.java, summary)
+        setAny(pref, "setPersistent", BOOL, false)
+        setAny(pref, "setOrder", INT, order)
+        val checked = runCatching {
+            android.provider.Settings.Secure.getInt(ctx.contentResolver, secureKey, 1) != 0
+        }.getOrDefault(true)
+        setAny(pref, "setChecked", BOOL, checked)
+        bindSecureChangeListener(cls, pref, secureKey)
+        return pref.takeIf { addPref(group, it) }
+    }
+
+    /** Secure 开关切换 → 写 Settings.Secure（与 aicr 复制直达设置共用） */
+    private fun bindSecureChangeListener(startCls: Class<*>, pref: Any, key: String) {
+        val lc = changeListener ?: return
+        val handler = java.lang.reflect.Proxy.newProxyInstance(
+            lc.classLoader, arrayOf(lc),
+        ) { _, _, args ->
+            val v = args[1] as? Boolean ?: false
+            runCatching {
+                android.provider.Settings.Secure.putInt(
+                    Runtime.ctx()?.contentResolver, key, if (v) 1 else 0,
+                )
+            }.onFailure { L.w("Settings", "secure put $key: $it") }
+            L.i("Settings", "copyDirect $key -> $v")
+            true
+        }
+        setOn(startCls, pref, "setOnPreferenceChangeListener", lc, handler)
+    }
+
+    /** 整行点击 -> 打开二级页（与「应用黑名单」用宿主 OnPreferenceClickListener 同款） */
+    private fun bindClick(startCls: Class<*>, pref: Any, onClick: () -> Boolean) {
+        val lc = hostLoader?.cls(CLICK_LISTENER) ?: run {
+            L.w("Settings", "OnPreferenceClickListener missing")
+            return
+        }
+        val handler = java.lang.reflect.Proxy.newProxyInstance(
+            lc.classLoader, arrayOf(lc),
+        ) { _, _, _ -> onClick() }
+        setOn(startCls, pref, "setOnPreferenceClickListener", lc, handler)
+    }
+
+    private fun prefContext(fragment: Any): Context? =
+        (fragment.callNoArgs("getContext") as? Context)
+            ?: (fragment.callNoArgs("requireContext") as? Context)
+            ?: Runtime.of(fragment)
+
+    // ---------------- 监听 ----------------
+
+    private fun bindChangeListener(startCls: Class<*>, pref: Any, meta: SwitchMeta) {
+        val lc = changeListener ?: return
+        val handler = java.lang.reflect.Proxy.newProxyInstance(
+            lc.classLoader, arrayOf(lc),
+        ) { _, _, args ->
+            val v = args[1] as? Boolean ?: false
+            Runtime.ctx()?.let { Config.set(it, meta.key, v) }
+            L.i("Settings", "${meta.key} -> $v")
+            true
+        }
+        setOn(startCls, pref, "setOnPreferenceChangeListener", lc, handler)
+    }
+
+    private fun setOn(startCls: Class<*>, target: Any, name: String, paramType: Class<*>, value: Any) {
+        var k: Class<*>? = startCls
+        while (k != null && k.name != "java.lang.Object") {
+            val m = runCatching { k.getMethod(name, paramType) }.getOrNull()
+            if (m != null) {
+                runCatching { m.invoke(target, value) }
+                    .onFailure { L.w("Settings", "$name: $it") }
+                return
+            }
+            k = k.superclass
+        }
+        L.w("Settings", "$name not found from ${startCls.name}")
+    }
+
+    // ---------------- 反射小助手 ----------------
+
+    private fun newPref(cls: Class<*>, ctx: Context): Any? = runCatching {
+        cls.getConstructor(Context::class.java, AttributeSet::class.java).newInstance(ctx, null)
+    }.onFailure { L.w("Settings", "construct ${cls.simpleName}: $it") }.getOrNull()
+
+    /** 反射写唯一 key；mId 由 addPreference 统一分配，不要手动写。 */
+    private fun setKey(pref: Any?, key: String) {
+        if (pref == null) return
+        setFieldDeep(pref, "mKey", key)
+        setFieldDeep(pref, "mId", java.lang.Long.MAX_VALUE)
+        setFieldDeep(pref, "mHasId", false)
+    }
+
+    private fun setFieldDeep(owner: Any?, name: String, value: Any?) {
+        if (owner == null) return
+        var k: Class<*>? = owner.javaClass
+        while (k != null && k.name != "java.lang.Object") {
+            val f = runCatching { k.getDeclaredField(name) }.getOrNull()
+            if (f != null) {
+                f.isAccessible = true
+                runCatching { f.set(owner, value) }
+                return
+            }
+            k = k.superclass
+        }
+    }
+
+    /** 反射调用：只按方法名 + 参数个数匹配，避开 String/CharSequence/泛型数组的类型差异。 */
+    private fun callByName(obj: Any?, name: String, vararg args: Any?): Boolean {
+        if (obj == null) return false
+        var k: Class<*>? = obj.javaClass
+        while (k != null && k.name != "java.lang.Object") {
+            for (m in k.declaredMethods) {
+                if (m.name == name && m.parameterCount == args.size) {
+                    if (runCatching { m.isAccessible = true; m.invoke(obj, *args) }.isSuccess) return true
+                }
+            }
+            k = k.superclass
+        }
+        return false
+    }
+
+    private fun setAny(pref: Any?, name: String, paramType: Class<*>, value: Any?) {
+        val obj = pref ?: return
+        runCatching {
+            var k: Class<*>? = obj.javaClass
+            while (k != null && k.name != "java.lang.Object") {
+                val m = runCatching { k.getMethod(name, paramType) }.getOrNull()
+                if (m != null) { m.invoke(obj, value); return }
+                k = k.superclass
+            }
+        }
+    }
+
+    private fun addPref(group: Any, pref: Any): Boolean {
+        val add = group.javaClass.methods.firstOrNull {
+            it.name == "addPreference" && it.parameterTypes.size == 1
+        } ?: return false
+        return runCatching { add.invoke(group, pref) }.isSuccess
+            .also { if (!it) L.w("Settings", "addPreference failed") }
+    }
+
+    private fun clearPrefs(group: Any) {
+        // This host's PreferenceGroup only exposes removePreference, not removeAll.
+        val count = group.callNoArgs("getPreferenceCount") as Int
+        val get = group.javaClass.getMethod("getPreference", INT)
+        for (i in count - 1 downTo 0) removePref(group, get.invoke(group, i))
+    }
+
+    private fun removePref(group: Any, pref: Any): Boolean {
+        val rm = group.javaClass.methods.firstOrNull {
+            it.name == "removePreference" && it.parameterTypes.size == 1
+        } ?: return false
+        return runCatching { rm.invoke(group, pref) }.isSuccess
+    }
+
+    private fun findPref(frag: Any, key: String): Any? {
+        val m = frag.javaClass.methods.firstOrNull {
+            it.name == "findPreference" && it.parameterTypes.size == 1 &&
+                (it.parameterTypes[0] == String::class.java || it.parameterTypes[0] == CharSequence::class.java)
+        } ?: return null
+        val arg: Any = if (m.parameterTypes[0] == String::class.java) key else key as CharSequence
+        return runCatching { m.invoke(frag, arg) }.getOrNull()
+    }
+
+    private fun setTitle(activity: Any, title: String) {
+        runCatching {
+            activity.javaClass.getMethod("setTitle", CharSequence::class.java).invoke(activity, title)
+        }.onFailure { L.w("Settings", "setTitle: $it") }
+    }
+}

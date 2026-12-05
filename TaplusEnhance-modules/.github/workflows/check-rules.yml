@@ -1,0 +1,41 @@
+name: 检查规则投稿
+
+on: pull_request_target
+
+permissions:
+  contents: read
+
+jobs:
+  check-v1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.9.1'
+          cache-disabled: true
+      - name: 使用基线客户端校验器检查拟合并的规则
+        shell: bash
+        run: |
+          if find candidate/v1 -type l -print -quit | grep -q .; then
+            echo 'v1/ 不接受符号链接'
+            exit 1
+          fi
+          export GRADLE_HOME=$(dirname "$(dirname "$(command -v gradle)")")
+          export ANDROID_ALL_JAR="$RUNNER_TEMP/android-all-4.4_r1-robolectric-r2.jar"
+          curl -fsSL --retry 2 -o "$ANDROID_ALL_JAR" https://repo.maven.apache.org/maven2/org/robolectric/android-all/4.4_r1-robolectric-r2/android-all-4.4_r1-robolectric-r2.jar
+          timeout 90 bash base/.github/rule-check/check.sh base candidate

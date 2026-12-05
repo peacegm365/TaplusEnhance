@@ -1,0 +1,17 @@
+{
+  "format": "taplus-custom-rules",
+  "schemaVersion": 1,
+  "rules": [
+    {
+      "id": "1931ded9-3541-4016-ae5d-bbd62bca59b6",
+      "name": "旧版测试规则",
+      "trigger": "订单：(AB [0-9]+)",
+      "extract": "订单：(AB [0-9]+)",
+      "template": "https://example.com/order/${r1}",
+      "pageTitle": "旧版测试页",
+      "pageId": "不应覆盖旧标题",
+      "versionName": "1.0-beta",
+      "desc": "旧说明"
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+# Local build outputs and IDE/tool state
+.gradle/
+.kotlin/
+.cxx/
+.idea/
+build/
+_build/
+_out/
+__pycache__/
+local.properties
+*.iml
+*.log
+*.tmp
+*.jks
+*.keystore
+.operit/
+
+# Workspace-only reference material
+/re/
+/ref/
+/find-skills/
+/miuix-components/
+/miuix-guidelines/
+/mattpocock-skills.zip
+
+# Local AES experiments (not used to build the module)
+/_scripts/*aes*
+/_scripts/patch_*.py

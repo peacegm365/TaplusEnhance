@@ -1,0 +1,21 @@
+{
+  "format": "taplus-custom-rules",
+  "schemaVersion": 1,
+  "rules": [
+    {
+      "id": "6153843b-cfbe-4ae4-938b-67c77a879f63",
+      "name": "星海助手",
+      "package": "com.stars.app",
+      "trigger": "https?://(?:[a-z0-9-]+\\.)?(?:pan\\.baidu\\.com|cloud\\.189\\.cn|yun\\.139\\.com|alipan\\.com|aliyundrive\\.com|pan\\.quark\\.cn|drive\\.uc\\.cn|pan\\.xunlei\\.com|123pan\\.com|123pan\\.cn|123865\\.com|115\\.com|115cdn\\.com|115rc\\.com|feijipan\\.com|feijix\\.com|feejii\\.com|wenshushu\\.cn|ctfile\\.(?:com|cn|org|net)|vyuyun\\.com|guangyapan\\.com|mypikpak\\.com|pikpak\\.com|(?:[a-z0-9-]*lanzou[a-z]?|ilanzou)\\.(?:com|net|org|cn)|raw\\.githubusercontent\\.com|gist\\.githubusercontent\\.com)/[^\\s]+",
+      "extract": "",
+      "template": "${url:input}",
+      "enabled": true,
+      "pageId": "访问网盘",
+      "switchTitle": "星海助手",
+      "author": "peacegm365",
+      "version": 1,
+      "versionName": "1.0",
+      "description": "识别主流网盘分享链接，整链交给星海助手解析。"
+    }
+  ]
+}

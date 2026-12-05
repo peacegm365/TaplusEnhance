@@ -1,0 +1,21 @@
+{
+  "format": "taplus-custom-rules",
+  "schemaVersion": 1,
+  "rules": [
+    {
+      "id": "b43973f7-2f4a-457e-9fea-f737d636a0a5",
+      "name": "云析",
+      "package": "com.yunx.app",
+      "trigger": "https?://(?:[a-z0-9-]+\\.)?(?:pan\\.quark\\.cn|drive\\.uc\\.cn|pan\\.xunlei\\.com|pan\\.baidu\\.com|yun\\.139\\.com|www\\.123pan\\.com|www\\.123865\\.com|www\\.123pan\\.cn|share\\.123pan\\.cn|115\\.com|115cdn\\.com|115rc\\.com|www\\.guangyapan\\.com|ilanzou\\.(?:com|net|org|cn))/(?:s/|sw|123pan/|shareweb/)[^\\s]+",
+      "extract": "",
+      "template": "${url:input}",
+      "enabled": true,
+      "pageId": "访问网盘",
+      "switchTitle": "云析 · 网盘链接",
+      "author": "peacegm365",
+      "version": 1,
+      "versionName": "1.0",
+      "description": "识别各家网盘分享链接，交给云析解析。"
+    }
+  ]
+}
