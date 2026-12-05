@@ -5,7 +5,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
+import android.os.Build
 import com.taplus.enhance.popup.MediaCapture
+import com.taplus.enhance.popup.MediaSource
 import com.taplus.enhance.popup.SheetBus
 import com.taplus.enhance.util.L
 import io.github.libxposed.api.XposedInterface
@@ -26,12 +28,12 @@ object MediaCaptureHook {
     }
 
     /** Register the receiver on the real app context. Called early from ModuleEntry. */
+    @Synchronized
     fun register(ctx: Context) {
         if (registered) return
-        registered = true
         val app = ctx.applicationContext ?: ctx
         try {
-            app.registerReceiver(object : BroadcastReceiver() {
+            val receiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context, intent: Intent) {
                     val uri = intent.getStringExtra("uri") ?: return
                     val mime = intent.getStringExtra("mime") ?: "application/octet-stream"
@@ -41,7 +43,14 @@ object MediaCaptureHook {
                     val media = MediaCapture(uri, mime, name, video, isAnimated(mime))
                     SheetBus.model.media = media
                 }
-            }, IntentFilter(ACTION))
+            }
+            if (Build.VERSION.SDK_INT >= 33) {
+                app.registerReceiver(receiver, IntentFilter(ACTION), Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                app.registerReceiver(receiver, IntentFilter(ACTION))
+            }
+            registered = true
             L.i("Media", "receiver registered for $ACTION")
         } catch (t: Throwable) {
             L.w("Media", "register failed: ${t.javaClass.simpleName}")
@@ -54,15 +63,13 @@ object MediaCaptureHook {
         mime.startsWith("video/") || mime == "image/gif" || mime == "image/webp" ||
             mime == "image/apng" || mime == "image/x-targa-gif"
 
-    /** Share the captured media through the systemchooser. */
+    /** Read metadata only for an original URI supplied by the host's pick result. */
+    internal fun fromHostSource(context: Context, uri: Uri): MediaCapture? =
+        MediaSource.read(context, uri)?.takeUnless { it.mime.startsWith("image/") && !it.animated }
+
+    /** Share the original content URI through the system chooser. */
     fun share(context: Context, media: MediaCapture) {
-        val uri = runCatching { Uri.parse(media.uri) }.getOrNull() ?: return
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = media.mime
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        val chooser = Intent.createChooser(intent, if (media.video) "分享视频" else "分享文件")
+        val chooser = MediaSource.chooser(media) ?: return
         chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         runCatching { context.startActivity(chooser) }
             .onFailure { L.w("Media", "share failed: ${it.javaClass.simpleName}") }

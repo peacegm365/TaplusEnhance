@@ -381,6 +381,17 @@ object PopupHook {
         }
         model.imageMode = !isText
         model.canRetry = false
+        val originalUri = imageSource?.takeIf { it.window === self }?.uri
+        if (originalUri != null) {
+            Thread {
+                val media = MediaCaptureHook.fromHostSource(ctx, originalUri)
+                if (media != null) main.post {
+                    if (sheetFor === self && SheetBus.model === model && !model.closing && model.media == null) {
+                        model.media = media
+                    }
+                }
+            }.start()
+        }
 
         if (isText) {
             val svc = cl.cls(SVC)

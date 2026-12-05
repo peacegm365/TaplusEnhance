@@ -232,10 +232,16 @@ fun RecognitionSheet(model: SheetModel, floating: Boolean, onAction: (String) ->
         val opensOnImage = model.imageMode
         var tab by remember(model, opensOnImage) { mutableIntStateOf(if (opensOnImage) 1 else 0) }
         val media = model.media
+        val previewLabel = when {
+            media?.video == true -> "视频识别"
+            media?.animated == true -> "动图"
+            else -> null
+        }
+        val selectedTab = if (tab == 2 && previewLabel == null) (if (opensOnImage) 1 else 0) else tab
         val navItems = buildList {
             add(GlassNavigationItem(MiuixIcons.Regular.Notes, "文字识别"))
             add(GlassNavigationItem(MiuixIcons.Regular.Image, "图片识别"))
-            if (media != null) add(GlassNavigationItem(MiuixIcons.Regular.Download, "原文件"))
+            if (previewLabel != null) add(GlassNavigationItem(MiuixIcons.Regular.Download, previewLabel))
         }
 
         // 官方玻璃组件的采样层有底色。只在采样层垫底，防止透明空隙参与折射，
@@ -250,7 +256,7 @@ fun RecognitionSheet(model: SheetModel, floating: Boolean, onAction: (String) ->
                 // 开卡模式与预组合不同时直接进入目标页；只有手动切换才滑动。
                 key(model, opensOnImage) {
                     AnimatedContent(
-                        targetState = tab,
+                        targetState = selectedTab,
                         modifier = Modifier.fillMaxSize().layerBackdrop(backdrop),
                         transitionSpec = {
                             val direction = if (targetState > initialState) 1 else -1
@@ -260,14 +266,25 @@ fun RecognitionSheet(model: SheetModel, floating: Boolean, onAction: (String) ->
                     ) { page ->
                         if (page == 0) TextPage(model, onAction)
                         else if (page == 1) ImagePage(model)
-                        else MediaPage(model, onAction)
+                        else MediaPage(media?.takeIf { previewLabel != null }, onAction)
                     }
                 }
 
-                ActionBar(
-                    tab, model, backdrop,
-                    Modifier.align(Alignment.TopCenter).zIndex(10f), onAction,
-                )
+                if (selectedTab != 2) {
+                    ActionBar(
+                        selectedTab, model, backdrop,
+                        Modifier.align(Alignment.TopCenter).zIndex(10f), onAction,
+                    )
+                }
+                if (media != null && selectedTab != 2) {
+                    Box(Modifier.align(Alignment.BottomCenter).zIndex(10f)
+                        .padding(start = 20.dp, end = 20.dp, bottom = 74.dp)) {
+                        val kind = if (media.video) "视频" else if (media.animated) "动图" else "文件"
+                        PillButton(MiuixIcons.Regular.Download, "$kind · ${media.name.take(32)}", primary = true) {
+                            if (previewLabel != null) tab = 2 else onAction("shareMedia")
+                        }
+                    }
+                }
 
                 // 顶部和底部控件不参与 backdrop 录制。
                 Box(
@@ -280,7 +297,7 @@ fun RecognitionSheet(model: SheetModel, floating: Boolean, onAction: (String) ->
                 ) {
                     GlassNavigationBar(
                         items = navItems,
-                        selectedIndex = tab.coerceAtMost(navItems.size - 1),
+                        selectedIndex = selectedTab,
                         onSelect = { tab = it; onAction(if (it == 0) "tabText" else if (it == 1) "tabImage" else "tabMedia") },
                         backdrop = backdrop,
                         style = GlassStyles.BionicMediumRegular,
@@ -423,39 +440,23 @@ private fun ImagePage(model: SheetModel) {
     }
 }
 
-/**
- * 原文件分页：展示从应用私有目录抓取并导出的文件（视频/动图/文档），点击系统分享。
- */
 @Composable
-private fun MediaPage(model: SheetModel, onAction: (String) -> Unit) {
+private fun MediaPage(media: MediaCapture?, onAction: (String) -> Unit) {
     val colors = MiuixTheme.colorScheme
     val texts = MiuixTheme.textStyles
-    val media = model.media
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(top = 74.dp, bottom = 90.dp, start = 20.dp, end = 20.dp),
+        Modifier.fillMaxSize().padding(top = 18.dp, bottom = 72.dp, start = 20.dp, end = 20.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        if (media == null) {
-            Text("未抓取到原文件", style = texts.body2, color = colors.onSurfaceVariantSummary)
-        } else {
-            Spacer(Modifier.height(24.dp))
-            Icon(
-                MiuixIcons.Regular.Download, contentDescription = null,
-                tint = colors.primary, modifier = Modifier.size(56.dp),
-            )
-            Spacer(Modifier.height(16.dp))
-            Text(
-                if (media.video) "视频" else if (media.animated) "动图" else "文件",
-                style = texts.main, color = colors.onBackground,
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(media.name, style = texts.body2, color = colors.onSurfaceVariantSummary, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Spacer(Modifier.height(4.dp))
-            Text(media.mime, style = texts.footnote1, color = colors.onSurfaceVariantSummary)
-            Spacer(Modifier.height(28.dp))
-            PillButton(MiuixIcons.Regular.Share, "系统分享", primary = true) { onAction("shareMedia") }
+        if (media == null) return@Column
+        Text(media.name, style = texts.body2, color = colors.onSurfaceVariantSummary,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Spacer(Modifier.height(8.dp))
+        key(media.uri, media.video) {
+            MediaPreview(media, Modifier.weight(1f).fillMaxWidth())
         }
+        Spacer(Modifier.height(8.dp))
+        PillButton(MiuixIcons.Regular.Share, "系统分享", primary = true) { onAction("shareMedia") }
     }
 }
 
