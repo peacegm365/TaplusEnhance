@@ -691,7 +691,11 @@ object PopupHook {
                 }
                 if (output == null) fallback()
                 else if (share) shareImageUri(ctx, output.uri, output.mime)
-                else android.widget.Toast.makeText(ctx, if (output.mime == "video/mp4") "已保存原始视频" else "已保存原始动图", android.widget.Toast.LENGTH_SHORT).show()
+                else android.widget.Toast.makeText(ctx, when {
+                    output.mime.startsWith("video/") -> "已保存原始视频"
+                    output.animated -> "已保存原始动图"
+                    else -> "已保存原图"
+                }, android.widget.Toast.LENGTH_SHORT).show()
                 close()
             }
         }.start()
