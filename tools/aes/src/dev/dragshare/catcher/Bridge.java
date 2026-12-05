@@ -3491,6 +3491,7 @@ public final class Bridge {
 
             // 2. Parse XML fields
             String title = extractXmlTag(xml, "title");
+            if (title == null) title = extractXmlTag(xml, "filename");
             if (title != null) {
                 title = unescapeXml(title);
             }
@@ -3590,12 +3591,12 @@ public final class Bridge {
             Object tag = current.getTag();
             if (tag != null) {
                 String xml = resolveWeChatXmlFromObject(tag);
-                if (xml != null && (xml.contains("<msg") || xml.contains("<appmsg"))) {
+                if (isWeChatContentXml(xml)) {
                     return xml;
                 }
             }
             String xml = resolveWeChatXmlFromView(current);
-            if (xml != null && (xml.contains("<msg") || xml.contains("<appmsg"))) {
+            if (isWeChatContentXml(xml)) {
                 return xml;
             }
             ViewParent parent = current.getParent();
@@ -3619,12 +3620,12 @@ public final class Bridge {
             Object tag = child.getTag();
             if (tag != null) {
                 String xml = resolveWeChatXmlFromObject(tag);
-                if (xml != null && (xml.contains("<msg") || xml.contains("<appmsg"))) {
+                if (isWeChatContentXml(xml)) {
                     return xml;
                 }
             }
             String xml = resolveWeChatXmlFromView(child);
-            if (xml != null && (xml.contains("<msg") || xml.contains("<appmsg"))) {
+            if (isWeChatContentXml(xml)) {
                 return xml;
             }
             if (child instanceof ViewGroup) {
@@ -3657,7 +3658,7 @@ public final class Bridge {
                     if (val == null) continue;
                     if (val instanceof String) {
                         String s = (String) val;
-                        if (s.contains("<msg") || s.contains("<appmsg")) {
+                        if (isWeChatContentXml(s)) {
                             return s;
                         }
                     } else {
@@ -3696,6 +3697,14 @@ public final class Bridge {
         return xml;
     }
 
+    /** True only for a WeChat message CONTENT xml, not for <msgsource> metadata. */
+    private static boolean isWeChatContentXml(String s) {
+        if (s == null) return false;
+        if (s.contains("<msgsource")) return false;
+        return s.contains("<appmsg") || s.contains("<filename") || s.contains("<msg>")
+                || (s.contains("</msg>") && (s.contains("fromusername") || s.contains("createtime")));
+    }
+
     /** Obfuscation-resistant: scan every zero-arg String method and every String field. */
     private static String extractXmlByReflection(Object obj, int depth) {
         if (obj == null || depth > 2 || obj instanceof String || obj instanceof android.view.View) return null;
@@ -3708,8 +3717,8 @@ public final class Bridge {
                     Object res = m.invoke(obj);
                     if (res instanceof String) {
                         String s = (String) res;
-                        if (s.contains("<msg") || s.contains("<appmsg")) {
-                            Log.i(TAG, "extractXmlByReflection: method " + m.getName() + " " + s.length() + "ch");
+                        if (isWeChatContentXml(s)) {
+                            Log.i(TAG, "extractXmlByReflection: method " + m.getName() + " " + s.length() + "ch xml=" + s.substring(0, Math.min(500, s.length())));
                             return s;
                         }
                     }
@@ -3725,8 +3734,8 @@ public final class Bridge {
                     Object val = f.get(obj);
                     if (val instanceof String) {
                         String s = (String) val;
-                        if (s.contains("<msg") || s.contains("<appmsg")) {
-                            Log.i(TAG, "extractXmlByReflection: field " + f.getName() + " " + s.length() + "ch");
+                        if (isWeChatContentXml(s)) {
+                            Log.i(TAG, "extractXmlByReflection: field " + f.getName() + " " + s.length() + "ch xml=" + s.substring(0, Math.min(500, s.length())));
                             return s;
                         }
                     } else if (val != null && depth < 2) {
@@ -12479,16 +12488,24 @@ public final class Bridge {
      */
     private static volatile android.view.View sTaplusLastView;
     private static volatile long sTaplusLastAt;
-    public static void taplusDetectAndExport(android.view.View view) {
+    public static void taplusDetectAndExport(final android.view.View view) {
         if (view == null) return;
-        long now = android.os.SystemClock.uptimeMillis();
+        final long now = android.os.SystemClock.uptimeMillis();
         // fetchViewContent fires for every candidate leaf; detect once per press.
         if (view == sTaplusLastView && now - sTaplusLastAt < 1500L) return;
+        sTaplusLastView = view;
+        sTaplusLastAt = now;
+        // All reflection / view-tree walking is expensive; keep it OFF the the touch thread.
+        sStagingExecutor.execute(new Runnable() {
+            @Override public void run() { detectAndExportAsync(view); }
+        });
+    }
+
+    private static void detectAndExportAsync(android.view.View view) {
         try {
             rememberContext(view.getContext() != null
                     ? view.getContext().getApplicationContext() : null);
             Log.d(TAG, "taplusDetectAndExport: probing " + view.getClass().getName());
-            dumpWeChatView(view);
             Bundle file = extractWeChatFile(view);
             if (file == null || file.getParcelable("filePfd") == null) {
                 // Fall back to the reference project's generic file extraction so a
@@ -12507,12 +12524,8 @@ public final class Bridge {
                 }
             }
             if (file != null && file.getParcelable("filePfd") != null) {
-                sTaplusLastView = view;
-                sTaplusLastAt = now;
                 final Bundle out = file;
-                sStagingExecutor.execute(new Runnable() {
-                    @Override public void run() { notifyTaplusFile(out); }
-                });
+                notifyTaplusFile(out);
                 Log.i(TAG, "taplusDetectAndExport: exported " + file.getString("fileName"));
             }
         } catch (Throwable t) {
