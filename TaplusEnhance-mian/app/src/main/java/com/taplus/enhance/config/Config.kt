@@ -51,7 +51,7 @@ object Config {
     /** 双指长按的第二指落下间隔(ms)，由重打包 AES 的 Bridge 读取。 */
     const val DOUBLE_PRESS_INTERVAL = PREFIX + "double_press_interval"
     private const val DOUBLE_PRESS_DEFAULT = 200
-    val DOUBLE_PRESS_CHOICES = listOf(100, 150, 200, 300, 400, 500, 800, 1200)
+    val DOUBLE_PRESS_CHOICES = listOf(100, 150, 200, 300, 400)
 
     /** 设置页显示顺序即这里的顺序。 */
     val SWITCHES: List<SwitchMeta> = listOf(
@@ -174,14 +174,17 @@ object Config {
         }
     }
 
-    /** 双指间隔读写（ms）；非法值回落默认 200。 */
+    /** 双指间隔读写（ms）；打开设置页时将旧版已移除的档位恢复到默认 200。 */
     fun doublePressInterval(ctx: Context?): Int {
         val raw = globalString(ctx, DOUBLE_PRESS_INTERVAL) ?: return DOUBLE_PRESS_DEFAULT
-        return raw.toIntOrNull()?.takeIf { it in 50..2000 } ?: DOUBLE_PRESS_DEFAULT
+        val saved = raw.toIntOrNull()
+        if (saved != null && saved in DOUBLE_PRESS_CHOICES) return saved
+        setDoublePressInterval(ctx, DOUBLE_PRESS_DEFAULT)
+        return DOUBLE_PRESS_DEFAULT
     }
 
     fun setDoublePressInterval(ctx: Context?, ms: Int) {
-        putGlobalString(ctx, DOUBLE_PRESS_INTERVAL, ms.coerceIn(50, 2000).toString())
+        if (ms in DOUBLE_PRESS_CHOICES) putGlobalString(ctx, DOUBLE_PRESS_INTERVAL, ms.toString())
     }
 
     /**
