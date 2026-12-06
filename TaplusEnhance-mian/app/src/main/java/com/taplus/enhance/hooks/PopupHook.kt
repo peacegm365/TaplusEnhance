@@ -840,10 +840,10 @@ object PopupHook {
                 // 同步让宿主解除全屏触摸拦截，再立刻移除卡片与选框。
                 closeNow = true
                 SheetBus.model.closing = true
-                runCatching {
+                try {
                     sheetFor?.javaClass?.getMethod("hideMainFloatView")?.invoke(sheetFor)
-                }.onFailure {
-                    FLog.w("Popup", "close hideMainFloatView: ${it.message}")
+                } catch (t: Throwable) {
+                    FLog.w("Popup", "close hideMainFloatView: ${t.message}")
                     cancelTask(cl)
                 } finally {
                     // 让宿主这一帧完成隐藏/解锁，下一帧再拆我们的卡片，避免过早清空引用打断宿主收尾。
