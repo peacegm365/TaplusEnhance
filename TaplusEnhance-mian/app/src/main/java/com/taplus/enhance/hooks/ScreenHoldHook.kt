@@ -1,12 +1,18 @@
 package com.taplus.enhance.hooks
 
 import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.database.ContentObserver
 import android.graphics.PointF
+import android.os.UserManager
+import android.os.Binder
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
@@ -23,15 +29,30 @@ import java.lang.reflect.Proxy
 import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONObject
 
-/** Passive default-display observer; never intercepts or rewrites input. */
+/** Default-display observer; can cancel an app's qualified long-press stream. */
 internal object ScreenHoldHook {
     const val ACTION = "com.taplus.enhance.SCREEN_HOLD"
     const val SERVICE = "com.miui.contentextension.services.TextContentExtensionService"
     const val K_ENABLED = "content_catcher_network_enabled_content_extension"
     private var hooked = false
+    @Volatile private var retired = false
+    @Volatile private var windowManager: Any? = null
+    private var detach: (() -> Unit)? = null
+
+    fun currentWindowManager(): Any? = windowManager
+
+    fun contextOf(wms: Any): Context? = wms.fieldDeep("mContext")?.get(wms) as? Context
+
+    // Stop callbacks before unregistering; reset runs on the pointer dispatcher's looper.
+    fun retire() {
+        retired = true
+        detach?.invoke()
+        detach = null
+        windowManager = null
+    }
 
     @Synchronized
-    fun install(api: XposedInterface, cl: ClassLoader) {
+    fun install(api: XposedInterface, cl: ClassLoader, existingWms: Any? = null) {
         if (hooked) return
         val wms = cl.cls("com.android.server.wm.WindowManagerService") ?: return
         val display = cl.cls("com.android.server.wm.DisplayContent") ?: return
@@ -39,6 +60,7 @@ internal object ScreenHoldHook {
         val activity = cl.cls("com.android.server.wm.ActivityRecord") ?: return
         val listener = cl.cls("android.view.WindowManagerPolicyConstants\$PointerEventListener") ?: return
         val register = wms.method("registerPointerEventListener", listener, INT) ?: return
+        val unregister = wms.method("unregisterPointerEventListener", listener, INT) ?: return
         val ready = wms.method("systemReady") ?: return
         val focus = wms.method("updateFocusedWindowLocked", INT, BOOL) ?: return
         val lock = wms.field("mGlobalLock") ?: return
@@ -54,18 +76,28 @@ internal object ScreenHoldHook {
         val userId = UserHandle::class.java.getMethod("getUserId", INT)
         val start = Context::class.java.getMethod("startServiceAsUser", Intent::class.java, UserHandle::class.java)
         val main = Handler(Looper.getMainLooper())
+        val inputHandler = cl.cls("com.android.server.UiThread")?.method("getHandler")?.invoke(null) as? Handler ?: return
+        val bootProperty = cl.cls("android.os.SystemProperties")?.method("getBoolean", String::class.java, BOOL) ?: return
         val triedFocus = AtomicBoolean()
         var installed = false
 
         fun attach(self: Any) {
-            if (installed) return
+            if (installed || retired) return
             runCatching {
                 val ctx = context.get(self) as Context
                 val keys = requireNotNull(ctx.getSystemService(KeyguardManager::class.java))
                 val power = requireNotNull(ctx.getSystemService(PowerManager::class.java))
+                val users = requireNotNull(ctx.getSystemService(UserManager::class.java))
+                fun usable() = !retired && bootProperty.invoke(null, "sys.boot_completed", false) == true &&
+                    users.isUserUnlocked && power.isInteractive && !keys.isKeyguardLocked
                 val globalLock = requireNotNull(lock.get(self))
-                val observer = Observer(ctx, target = { x, y ->
-                    if (!power.isInteractive || keys.isKeyguardLocked) null else synchronized(globalLock) {
+                fun canCapture(hold: Hold): Boolean {
+                    val info = ctx.packageManager.getActivityInfo(hold.target.app, PackageManager.GET_META_DATA)
+                    return info.metaData?.getBoolean("catcher_not_fetch") != true
+                }
+                var monitor: GestureMonitor? = null // Access only on inputHandler.
+                val observer = Observer(ctx, inputHandler, ::usable, target = { x, y ->
+                    if (!usable()) null else synchronized(globalLock) {
                         val dc = getDisplay.invoke(self) ?: return@synchronized null
                         val win = hit.invoke(dc, x, y) ?: return@synchronized null
                         if (secure.invoke(win) != false) return@synchronized null
@@ -74,19 +106,20 @@ internal object ScreenHoldHook {
                         if (currentUser != 0 || userId.invoke(null, uid.getInt(win)) != currentUser) return@synchronized null
                         Target(win, app, currentUser)
                     }
+                }, canSuppress = { monitor != null }, suppress = { hold ->
+                    if (canCapture(hold) && usable()) monitor?.takeOver?.invoke()
                 }, send = { hold ->
-                    val info = ctx.packageManager.getActivityInfo(hold.target.app, PackageManager.GET_META_DATA)
-                    if (info.metaData?.getBoolean("catcher_not_fetch") != true) {
+                    if (canCapture(hold)) {
                         val intent = Intent(ACTION).setClassName(Config.HOST, SERVICE)
                             .putExtra("target", hold.target.app).putExtra("at", SystemClock.uptimeMillis())
                             .putExtra("x", hold.x).putExtra("y", hold.y)
                         hold.second?.let { intent.putExtra("x2", it.x).putExtra("y2", it.y) }
-                        start.invoke(ctx, intent, userOf.invoke(null, hold.target.user))
-                    }
+                        start.invoke(ctx, intent, userOf.invoke(null, hold.target.user)) == ComponentName(Config.HOST, SERVICE)
+                    } else false
                 })
                 val proxy = Proxy.newProxyInstance(listener.classLoader, arrayOf(listener)) { selfProxy, method, args ->
                     when (method.name) {
-                        "onPointerEvent" -> { (args?.firstOrNull() as? MotionEvent)?.let(observer::event); null }
+                        "onPointerEvent" -> { if (!retired) (args?.firstOrNull() as? MotionEvent)?.let(observer::event); null }
                         "equals" -> selfProxy === args?.firstOrNull()
                         "hashCode" -> System.identityHashCode(selfProxy)
                         "toString" -> "TaplusEnhance screen hold observer"
@@ -94,6 +127,63 @@ internal object ScreenHoldHook {
                     }
                 }
                 register.invoke(self, proxy, 0)
+                val resolver = ctx.contentResolver
+                fun refreshMonitor() {
+                    if (retired) return
+                    observer.reset()
+                    val enabled = usable() && Config.globalString(ctx, Config.SUPPRESS_APP_HOLD) == "true"
+                    if (enabled && monitor == null) {
+                        val candidate = runCatching { attachGestureMonitor(cl, wms, self, listener, proxy) }
+                            .onFailure { api.log(Log.WARN, "ScreenHold", "gesture suppression unavailable", it) }.getOrNull()
+                        if (candidate != null) {
+                            try {
+                                unregister.invoke(self, proxy, 0)
+                                monitor = candidate
+                            } catch (e: Exception) {
+                                candidate.dispose()
+                                throw e
+                            }
+                        }
+                    } else if (!enabled && monitor != null) {
+                        register.invoke(self, proxy, 0)
+                        val old = monitor
+                        monitor = null
+                        old?.dispose?.invoke()
+                    }
+                }
+                val changes = object : ContentObserver(inputHandler) {
+                    override fun onChange(selfChange: Boolean) {
+                        runCatching { refreshMonitor() }.onFailure { L.w("ScreenHold", "switch input monitor failed: $it") }
+                    }
+                }
+                val screen = object : BroadcastReceiver() {
+                    override fun onReceive(context: Context, intent: Intent) {
+                        changes.onChange(false)
+                    }
+                }
+                detach = {
+                    inputHandler.post {
+                        observer.reset()
+                        runCatching { ctx.unregisterReceiver(screen) }
+                        runCatching { resolver.unregisterContentObserver(changes) }
+                        val old = monitor
+                        monitor = null
+                        runCatching {
+                            if (old != null) old.dispose() else unregister.invoke(self, proxy, 0)
+                        }.onFailure { L.w("ScreenHold", "detach input observer failed: $it") }
+                    }
+                }
+                runCatching {
+                    ctx.registerReceiver(screen, IntentFilter().apply {
+                        addAction(Intent.ACTION_SCREEN_OFF)
+                        addAction(Intent.ACTION_SCREEN_ON)
+                        addAction(Intent.ACTION_USER_PRESENT)
+                        addAction(Intent.ACTION_BOOT_COMPLETED)
+                    }, null, inputHandler)
+                    resolver.registerContentObserver(Settings.Global.getUriFor(Config.SUPPRESS_APP_HOLD), false, changes)
+                    inputHandler.post { changes.onChange(false) }
+                }.onFailure { L.w("ScreenHold", "switch input monitor unavailable: $it") }
+                windowManager = self
                 installed = true
                 api.log(Log.INFO, "ScreenHold", "system pointer observer installed")
             }.onFailure { api.log(Log.WARN, "ScreenHold", "observer unavailable", it) }
@@ -109,26 +199,86 @@ internal object ScreenHoldHook {
             result
         }
         hooked = true
+        if (existingWms != null) attach(existingWms)
+    }
+
+    private class GestureMonitor(val takeOver: () -> Unit, val dispose: () -> Unit)
+
+    private fun attachGestureMonitor(cl: ClassLoader, wms: Class<*>, self: Any, listener: Class<*>, proxy: Any): GestureMonitor {
+        val input = requireNotNull(wms.field("mInputManager")).get(self)!!
+        val monitorType = requireNotNull(cl.cls("android.view.InputMonitor"))
+        val dispatcherType = requireNotNull(cl.cls("com.android.server.wm.PointerEventDispatcher"))
+        val ctor = dispatcherType.getDeclaredConstructor(requireNotNull(cl.cls("android.view.InputChannel")))
+            .apply { isAccessible = true }
+        val register = requireNotNull(dispatcherType.method("registerInputEventListener", listener))
+        val unregister = requireNotNull(dispatcherType.method("unregisterInputEventListener", listener))
+        val disposeDispatcher = dispatcherType.getMethod("dispose")
+        val disposeMonitor = monitorType.getMethod("dispose")
+        val pilfer = monitorType.getMethod("pilferPointers")
+        val token = Binder()
+        val monitor = requireNotNull(input.javaClass.getMethod("monitorGestureInput", IBinder::class.java, String::class.java, INT)
+            .invoke(input, token, "TaplusEnhance", 0))
+        try {
+            val dispatcher = ctor.newInstance(monitorType.getMethod("getInputChannel").invoke(monitor))
+            try {
+                register.invoke(dispatcher, proxy)
+            } catch (e: Exception) {
+                disposeDispatcher.invoke(dispatcher)
+                throw e
+            }
+            return GestureMonitor(
+                takeOver = { pilfer.invoke(monitor); Unit },
+                dispose = {
+                    try { unregister.invoke(dispatcher, proxy) }
+                    finally {
+                        try { disposeDispatcher.invoke(dispatcher) }
+                        finally { disposeMonitor.invoke(monitor) }
+                    }
+                },
+            )
+        } catch (e: Exception) {
+            runCatching { disposeMonitor.invoke(monitor) }
+            throw e
+        }
     }
 
     private data class Target(val window: Any, val app: ComponentName, val user: Int)
     private data class Hold(val target: Target, val down: Long, val x: Float, val y: Float, val second: PointF? = null)
 
-    private class Observer(private val ctx: Context, private val target: (Float, Float) -> Target?, private val send: (Hold) -> Unit) {
+    private class Observer(
+        private val ctx: Context,
+        private val handler: Handler,
+        private val usable: () -> Boolean,
+        private val target: (Float, Float) -> Target?,
+        private val canSuppress: () -> Boolean,
+        private val suppress: (Hold) -> Unit,
+        private val send: (Hold) -> Boolean,
+    ) {
         private val settings = ctx.contentResolver
         private val slop = ViewConfiguration.get(ctx).scaledTouchSlop
-        private var handler: Handler? = null
         private var hold: Hold? = null
         private var mode = 0
         private var firstId = -1
         private var secondId = -1
+        private fun stillHolding(pending: Hold): Boolean = enabled() &&
+            Settings.System.getInt(settings, "support_long_press_mode", 1) == mode &&
+            target(pending.x, pending.y) == pending.target &&
+            (pending.second?.let { target(it.x, it.y) == pending.target } != false) &&
+            allowed(pending.target.app.packageName)
+
+
+        private val blockAppHold = Runnable {
+            val pending = hold ?: return@Runnable
+            runCatching {
+                if (suppressEnabled() && stillHolding(pending)) suppress(pending)
+            }.onFailure { L.w("ScreenHold", "gesture suppression failed: ${it.javaClass.simpleName}") }
+        }
+
         private val fire = Runnable {
             val pending = hold ?: return@Runnable
             reset()
             runCatching {
-                if (enabled() && target(pending.x, pending.y) == pending.target &&
-                    (pending.second?.let { target(it.x, it.y) == pending.target } != false) &&
-                    allowed(pending.target.app.packageName)) send(pending)
+                if (forceEnabled() && stillHolding(pending)) send(pending)
             }.onFailure { L.w("ScreenHold", "request failed: ${it.javaClass.simpleName}") }
         }
 
@@ -137,7 +287,12 @@ internal object ScreenHoldHook {
         }
 
         private fun handle(e: MotionEvent) {
-            if (!e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)) return
+            check(Looper.myLooper() === handler.looper)
+            if (!e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) || !usable() ||
+                e.flags and MotionEvent.FLAG_WINDOW_IS_OBSCURED != 0) {
+                reset()
+                return
+            }
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     reset()
@@ -154,7 +309,7 @@ internal object ScreenHoldHook {
                     val pending = hold ?: return
                     val index = e.actionIndex
                     val second = PointF(e.getX(index), e.getY(index))
-                    if (mode != 2 || e.pointerCount != 2 || secondId != -1 || e.eventTime - pending.down > 200 ||
+                    if (mode != 2 || e.pointerCount != 2 || secondId != -1 || e.eventTime - pending.down > Config.doublePressInterval(ctx) ||
                         target(second.x, second.y) != pending.target || moved(e, firstId, pending.x, pending.y)) {
                         reset()
                         return
@@ -181,20 +336,27 @@ internal object ScreenHoldHook {
         }
 
         private fun schedule(eventTime: Long) {
-            val h = handler ?: Handler(Looper.myLooper() ?: return).also { handler = it }
-            val minimum = ViewConfiguration.getLongPressTimeout()
-            val timeout = Settings.System.getInt(settings, "support_long_press_time_out", minimum + 50)
-            h.postAtTime(fire, eventTime + timeout.coerceAtLeast(minimum))
+            val nativeDelay = Settings.System.getInt(settings, "support_long_press_time_out", Config.nativeHoldDelay(ctx))
+                .takeIf { it > 0 } ?: Config.nativeHoldDelay(ctx)
+            val nativeDeadline = eventTime + nativeDelay
+            if (suppressEnabled()) handler.postAtTime(blockAppHold, nativeDeadline)
+            if (forceEnabled()) handler.postAtTime(fire, nativeDeadline + Config.forceHoldExtra(ctx))
         }
 
-        private fun reset() {
-            handler?.removeCallbacks(fire)
+        fun reset() {
+            handler.removeCallbacks(fire)
+            handler.removeCallbacks(blockAppHold)
             hold = null
             firstId = -1
             secondId = -1
         }
 
-        private fun enabled() = Config.get(ctx, Config.SCREEN_HOLD) && Settings.System.getInt(settings, K_ENABLED, 0) == 1
+
+        private fun forceEnabled() = Config.globalString(ctx, Config.SCREEN_HOLD) == "true"
+
+        private fun suppressEnabled() = canSuppress() && Config.globalString(ctx, Config.SUPPRESS_APP_HOLD) == "true"
+
+        private fun enabled() = usable() && (forceEnabled() || suppressEnabled()) && Settings.System.getInt(settings, K_ENABLED, 0) == 1
 
         private fun allowed(pkg: String): Boolean {
             if (pkg == "com.miui.personalassistant" || pkg == "com.android.systemui" || pkg == "com.miui.home") return false

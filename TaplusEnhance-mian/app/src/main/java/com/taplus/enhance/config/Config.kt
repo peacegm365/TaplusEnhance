@@ -14,6 +14,7 @@ data class SwitchMeta(
     val title: String,
     val summary: String,
     val default: Boolean,
+    /** 需要 KSU/Magisk 附加模块连接后才显示、才生效。 */
 )
 
 /**
@@ -33,6 +34,7 @@ object Config {
     private const val PREFIX = "taplus_enh_"
 
     const val SCREEN_HOLD = PREFIX + "screen_hold"
+    const val SUPPRESS_APP_HOLD = PREFIX + "suppress_app_hold"
     const val CATCHER_JOBS = PREFIX + "catcher_jobs"
     const val INVOKE_KEEPALIVE = PREFIX + "invoke_keepalive"
     const val BLACKLIST_OFF = PREFIX + "blacklist_off"
@@ -49,14 +51,22 @@ object Config {
     /** 当前外部文字 OCR 引擎 id（OcrEngine.id）；空/unset 表示用内置 PP-OCRv5。 */
     const val OCR_ENGINE = PREFIX + "ocr_engine"
     /** 双指长按的第二指落下间隔(ms)，由重打包 AES 的 Bridge 读取。 */
+    const val NATIVE_HOLD_DELAY = PREFIX + "native_hold_delay"
+    val NATIVE_HOLD_CHOICES = (200..400 step 50).toList()
+    private const val NATIVE_HOLD_DEFAULT = 200
+    const val FORCE_HOLD_EXTRA = PREFIX + "force_hold_extra"
+    val FORCE_HOLD_EXTRA_CHOICES = (50..200 step 50).toList()
+    const val RULE_MIRROR_ENABLED = PREFIX + "rule_mirror_enabled"
+    const val RULE_MIRROR_URL = PREFIX + "rule_mirror_url"
     const val DOUBLE_PRESS_INTERVAL = PREFIX + "double_press_interval"
     private const val DOUBLE_PRESS_DEFAULT = 200
     val DOUBLE_PRESS_CHOICES = listOf(100, 150, 200, 300, 400)
 
     /** 设置页显示顺序即这里的顺序。 */
     val SWITCHES: List<SwitchMeta> = listOf(
-        SwitchMeta(SCREEN_HOLD, "强制抓取", "检测屏幕长按并在触点附近做 OCR；需启用系统框架作用域", false),
-        SwitchMeta(PP_OCR, "PP-OCRv5 引擎", "内置中英文模型，当前识别效果不稳定；默认用系统 OCR，需要时可自行打开", false),
+        SwitchMeta(SCREEN_HOLD, "强制抓取", "普通抓取未取得内容时，识别长按位置的屏幕内容", false),
+        SwitchMeta(SUPPRESS_APP_HOLD, "屏蔽手势", "阻止触发传送门的长按传给应用", false),
+        SwitchMeta(PP_OCR, "PP-OCRv5 引擎", "使用内置模型，在设备上识别中英文；关闭时使用系统 OCR", false),
         SwitchMeta(
             CATCHER_JOBS,
             "抓取任务常开",
@@ -128,7 +138,8 @@ object Config {
     private val defaults: Map<String, Boolean> = SWITCHES.associate { it.key to it.default }
     private val cache = ConcurrentHashMap<String, Boolean>()
 
-    @Volatile private var observersBound = false
+    @Volatile private var observerResolver: android.content.ContentResolver? = null
+    private var observersRetired = false
     private val bindLock = Any()
     private val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) {
@@ -147,6 +158,22 @@ object Config {
         bindObservers(ctx)
         return value
     }
+
+    fun nativeHoldDelay(ctx: Context): Int = globalString(ctx, NATIVE_HOLD_DELAY)?.toIntOrNull()
+        ?.takeIf { it in NATIVE_HOLD_CHOICES } ?: NATIVE_HOLD_DEFAULT
+
+    fun forceHoldExtra(ctx: Context): Int = globalString(ctx, FORCE_HOLD_EXTRA)?.toIntOrNull()
+        ?.takeIf { it in FORCE_HOLD_EXTRA_CHOICES } ?: 100
+
+    // The OEM catcher reads this setting when it creates its activity listener.
+    fun syncNativeHold(ctx: Context) = runCatching {
+        val key = "support_long_press_time_out"
+        val resolver = ctx.contentResolver
+        val delay = nativeHoldDelay(ctx)
+        if (Settings.System.getInt(resolver, key, -1) != delay) {
+            check(Settings.System.putInt(resolver, key, delay))
+        }
+    }.onFailure { Log.w(TAG, "native hold timing unavailable", it) }.let { Unit }
 
     fun set(ctx: Context?, key: String, value: Boolean) {
         val c = ctx ?: return
@@ -187,10 +214,7 @@ object Config {
         if (ms in DOUBLE_PRESS_CHOICES) putGlobalString(ctx, DOUBLE_PRESS_INTERVAL, ms.toString())
     }
 
-    /**
-     * 接口自动检测：只有安装了我们提供的重打包 AES（多一个 classes2.dex 承载 Bridge）
-     * 时，"点击延迟"开关才有意义。原版 com.miui.contentcatcher 只有一个 classes.dex。
-     */
+
     fun aesBridgeAvailable(ctx: Context?): Boolean {
         val c = ctx ?: return false
         return runCatching {
@@ -201,10 +225,17 @@ object Config {
         }.onFailure { Log.w(TAG, "aes bridge detect failed: $it") }.getOrDefault(false)
     }
 
+    internal fun retireObservers() = synchronized(bindLock) {
+        observerResolver?.unregisterContentObserver(observer)
+        observerResolver = null
+        observersRetired = true
+        cache.clear()
+    }
+
     private fun bindObservers(ctx: Context) {
-        if (observersBound) return
+        if (observerResolver != null) return
         synchronized(bindLock) {
-            if (observersBound) return
+            if (observersRetired || observerResolver != null) return
             SWITCHES.forEach { s ->
                 runCatching {
                     ctx.contentResolver.registerContentObserver(
@@ -212,7 +243,7 @@ object Config {
                     )
                 }
             }
-            observersBound = true
+            observerResolver = ctx.contentResolver
         }
     }
 }

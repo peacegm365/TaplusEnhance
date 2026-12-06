@@ -1,5 +1,7 @@
 package com.taplus.enhance.copydirect
 
+import com.taplus.enhance.config.Config
+import com.taplus.enhance.xposed.HostWorkers
 import android.content.Context
 import android.net.Uri
 import android.os.Handler
@@ -9,15 +11,16 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.concurrent.Executors
 
 internal object RuleRepository {
     private const val REPO = "peacegm365/TaplusEnhance-modules"
     private const val API = "https://api.github.com/repos/$REPO"
     private const val RAW = "https://raw.githubusercontent.com/$REPO/"
     private const val MANIFEST = "manifest.json"
-    private val worker = Executors.newSingleThreadExecutor()
+    private val worker = HostWorkers.Worker()
     private val main = Handler(Looper.getMainLooper())
+
+    internal fun retire() { main.removeCallbacksAndMessages(null) }
 
     private fun dir(ctx: Context) = File(ctx.filesDir, "repo").also { it.mkdirs() }
 
@@ -32,15 +35,29 @@ internal object RuleRepository {
             .also { require(it.id == file.nameWithoutExtension) }
     }.getOrNull()
 
+    fun mirrorAddress(value: String): String {
+        val address = value.trim().trimEnd('/')
+        val uri = runCatching { java.net.URI(address) }.getOrNull()
+        require(uri?.scheme.equals("https", ignoreCase = true) && uri?.host != null &&
+            uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null) {
+            "请输入有效的 HTTPS 镜像站地址"
+        }
+        return address
+    }
+
     fun list(
         ctx: Context,
         onEntry: (RuleFormat.Entry) -> Unit,
         done: (Result<Unit>) -> Unit,
     ) = worker.submit {
         val result = runCatching {
+            val mirror = if (Config.globalString(ctx, Config.RULE_MIRROR_ENABLED) == "true") {
+                mirrorAddress(Config.globalString(ctx, Config.RULE_MIRROR_URL).orEmpty())
+            } else null
+            fun route(url: String) = if (mirror == null) url else "$mirror/$url"
             // List and download from the same snapshot, even if main moves mid-refresh.
-            val commit = JSONObject(get("$API/commits/main") { it.bufferedReader().readText() }).getString("sha")
-            val listing = JSONObject(get("$API/git/trees/$commit?recursive=1") { it.bufferedReader().readText() })
+            val commit = JSONObject(get(route("$API/commits/main")) { it.bufferedReader().readText() }).getString("sha")
+            val listing = JSONObject(get(route("$API/git/trees/$commit?recursive=1")) { it.bufferedReader().readText() })
             check(!listing.getBoolean("truncated")) { "仓库文件列表不完整" }
             val tree = listing.getJSONArray("tree")
             val versioned = (0 until tree.length()).any { i ->
@@ -61,7 +78,7 @@ internal object RuleRepository {
                 try {
                     require(item.getLong("size") <= RuleFormat.LIMIT) { "JSON 超过 256 KB" }
                     val url = "$RAW$commit/" + path.split('/').joinToString("/") { Uri.encode(it) }
-                    val candidate = get(url) { RuleFormat.decodeRepository(RuleFormat.readText(it)) }
+                    val candidate = get(route(url)) { RuleFormat.decodeRepository(RuleFormat.readText(it)) }
                     CustomRules.pageKey(sections, candidate)
                     if (Thread.currentThread().isInterrupted) return@submit
                     val existing = readCached(File(dir, "${candidate.id}.json"))

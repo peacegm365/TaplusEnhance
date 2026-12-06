@@ -88,6 +88,15 @@ object InvokeHook {
         }.onFailure { L.w("Invoke", "start native listener failed: ${it.javaClass.simpleName}") }
     }
 
+    /** A regular service start repeats the native registration without destroying the service. */
+    internal fun restoreAfterReload(ctx: Context) {
+        if (Settings.System.getInt(ctx.contentResolver, K_NET, 0) != 1) return
+        runCatching {
+            checkNotNull(ctx.startService(Intent().setClassName(Config.HOST, SVC)))
+            L.i("Invoke", "requested native listener registration after reload")
+        }.onFailure { L.w("Invoke", "native listener registration failed: $it") }
+    }
+
     private fun keepListener(ctx: Context?): Boolean = ctx != null && Config.get(ctx, Config.INVOKE_KEEPALIVE) &&
         Settings.System.getInt(ctx.contentResolver, K_NET, 0) == 1
 

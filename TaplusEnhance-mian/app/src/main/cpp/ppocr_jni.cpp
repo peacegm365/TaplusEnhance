@@ -34,14 +34,10 @@ struct Image {
     int height = 0;
     std::vector<unsigned char> rgb;
 
-    unsigned char at(int x, int y, int channel) const {
-        const int cx = std::max(0, std::min(width - 1, x));
-        const int cy = std::max(0, std::min(height - 1, y));
-        return rgb[(static_cast<size_t>(cy) * width + cx) * 3 + channel];
-    }
+
 };
 
-// Reads an ARGB or RGB bitmap into packed RGB and unpremultiplies alpha.
+// Android RGBA_8888 stores bytes in R, G, B, A order.
 bool readBitmap(JNIEnv *env, jobject bitmap, Image &out) {
     AndroidBitmapInfo info{};
     if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return false;
@@ -57,14 +53,10 @@ bool readBitmap(JNIEnv *env, jobject bitmap, Image &out) {
     for (int y = 0; y < out.height; ++y) {
         for (int x = 0; x < out.width; ++x) {
             const unsigned char *p = src + static_cast<size_t>(y) * info.stride + static_cast<size_t>(x) * 4;
-            const float alpha = p[3] / 255.0f;
-            const float scale = alpha > 0.004f ? 255.0f / alpha : 1.0f;
-            out.rgb[(static_cast<size_t>(y) * out.width + x) * 3 + 0] =
-                static_cast<unsigned char>(std::min(255.0f, p[2] * scale));
-            out.rgb[(static_cast<size_t>(y) * out.width + x) * 3 + 1] =
-                static_cast<unsigned char>(std::min(255.0f, p[1] * scale));
-            out.rgb[(static_cast<size_t>(y) * out.width + x) * 3 + 2] =
-                static_cast<unsigned char>(std::min(255.0f, p[0] * scale));
+            const int background = 255 - p[3];
+            const size_t dst = (static_cast<size_t>(y) * out.width + x) * 3;
+            for (int c = 0; c < 3; ++c)
+                out.rgb[dst + c] = static_cast<unsigned char>(std::min(255, p[c] + background));
         }
     }
     AndroidBitmap_unlockPixels(env, bitmap);
@@ -72,52 +64,18 @@ bool readBitmap(JNIEnv *env, jobject bitmap, Image &out) {
 }
 
 // Bilinear resize into the detector's padded input, in BGR order as the model expects.
-ncnn::Mat detectorInput(const Image &image, int &width, int &height, int &padX, int &padY, float &scale) {
-    int w = image.width;
-    int h = image.height;
-    scale = 1.f;
-    if (std::max(w, h) > kTargetSize) {
-        scale = kTargetSize / static_cast<float>(std::max(w, h));
-        w = std::max(1, static_cast<int>(w * scale));
-        h = std::max(1, static_cast<int>(h * scale));
-    }
-    width = w;
-    height = h;
-    padX = (w + kTargetStride - 1) / kTargetStride * kTargetStride - w;
-    padY = (h + kTargetStride - 1) / kTargetStride * kTargetStride - h;
-    const int outW = w + padX;
-    const int outH = h + padY;
-
-    std::vector<float> pixels(static_cast<size_t>(outW) * outH * 3, 114.f);
-    const float scaleX = static_cast<float>(image.width) / w;
-    const float scaleY = static_cast<float>(image.height) / h;
-    for (int y = 0; y < h; ++y) {
-        const float fy = (y + 0.5f) * scaleY - 0.5f;
-        const int y0 = std::max(0, std::min(image.height - 1, static_cast<int>(std::floor(fy))));
-        const int y1 = std::max(0, std::min(image.height - 1, y0 + 1));
-        const float wy = fy - y0;
-        for (int x = 0; x < w; ++x) {
-            const float fx = (x + 0.5f) * scaleX - 0.5f;
-            const int x0 = std::max(0, std::min(image.width - 1, static_cast<int>(std::floor(fx))));
-            const int x1 = std::max(0, std::min(image.width - 1, x0 + 1));
-            const float wx = fx - x0;
-            for (int c = 0; c < 3; ++c) {
-                const int channel = 2 - c; // BGR
-                const float a = image.at(x0, y0, channel);
-                const float b = image.at(x1, y0, channel);
-                const float d = image.at(x0, y1, channel);
-                const float e = image.at(x1, y1, channel);
-                pixels[(static_cast<size_t>(y) * outW + (x + padX / 2)) * 3 + c] =
-                    a + (b - a) * wx + ((d + (e - d) * wx) - (a + (b - a) * wx)) * wy;
-            }
-        }
-    }
-
-    ncnn::Mat in(outW, outH, 3);
-    for (int c = 0; c < 3; ++c) {
-        float *plane = in.channel(c);
-        for (size_t i = 0; i < pixels.size() / 3; ++i) plane[i] = pixels[i * 3 + c];
-    }
+ncnn::Mat detectorInput(const Image &image, int targetSize, int &width, int &height, int &padX, int &padY) {
+    const float scale = std::min(1.f, targetSize / static_cast<float>(std::max(image.width, image.height)));
+    width = std::max(1, static_cast<int>(image.width * scale));
+    height = std::max(1, static_cast<int>(image.height * scale));
+    const int wpad = (kTargetStride - width % kTargetStride) % kTargetStride;
+    const int hpad = (kTargetStride - height % kTargetStride) % kTargetStride;
+    padX = wpad / 2;
+    padY = hpad / 2;
+    const ncnn::Mat resized = ncnn::Mat::from_pixels_resize(image.rgb.data(), ncnn::Mat::PIXEL_RGB2BGR,
+                                                           image.width, image.height, width, height);
+    ncnn::Mat in;
+    ncnn::copy_make_border(resized, in, padY, hpad - padY, padX, wpad - padX, ncnn::BORDER_CONSTANT, 114.f);
     const float mean[3] = {0.485f * 255.f, 0.456f * 255.f, 0.406f * 255.f};
     const float norm[3] = {1 / 0.229f / 255.f, 1 / 0.224f / 255.f, 1 / 0.225f / 255.f};
     in.substract_mean_normalize(mean, norm);
@@ -133,7 +91,7 @@ struct Box {
 };
 
 // One flood fill per candidate region; the mean probability inside is the box score.
-std::vector<Box> detectBoxes(const ncnn::Mat &prob, float scale, int limit) {
+std::vector<Box> detectBoxes(const ncnn::Mat &prob, const Image &image, int width, int height, int padX, int padY, int limit) {
     const int h = prob.h;
     const int w = prob.w;
     std::vector<unsigned char> mask(static_cast<size_t>(h) * w, 0);
@@ -142,7 +100,8 @@ std::vector<Box> detectBoxes(const ncnn::Mat &prob, float scale, int limit) {
             mask[static_cast<size_t>(y) * w + x] = prob[x + y * w] > kThreshold ? 1 : 0;
         }
     }
-    const float minSize = 3 * scale;
+    const float toImageX = static_cast<float>(image.width) / width;
+    const float toImageY = static_cast<float>(image.height) / height;
     std::vector<Box> boxes;
     std::vector<int> stack;
     for (int y = 0; y < h; ++y) {
@@ -181,14 +140,14 @@ std::vector<Box> detectBoxes(const ncnn::Mat &prob, float scale, int limit) {
             const float boxHeight = maxY - minY + 1;
             // Skip specks, slivers and anything too long to be one line.
             if (count < 12) continue;
-            if (boxWidth < minSize || boxHeight < minSize) continue;
+            if (boxWidth * toImageX < 3 || boxHeight * toImageY < 3) continue;
             if (boxWidth / boxHeight > 60 || boxHeight / boxWidth > 60) continue;
             const float score = sum / count;
             if (score < kBoxThresh) continue;
             // Grow the box the way the reference does, then map back to image pixels.
-            const float grow = boxWidth * (kEnlargeRatio - 1) * 0.5f;
-            boxes.push_back({(minX - grow) / scale, (minY - grow) / scale,
-                             (maxX + 1 + grow) / scale, (maxY + 1 + grow) / scale, score});
+            const float grow = std::min(boxWidth, boxHeight) * (kEnlargeRatio - 1) * 0.5f;
+            boxes.push_back({(minX - grow - padX) * toImageX, (minY - grow - padY) * toImageY,
+                             (maxX + 1 + grow - padX) * toImageX, (maxY + 1 + grow - padY) * toImageY, score});
         }
     }
     if (static_cast<int>(boxes.size()) > limit) boxes.resize(limit);
@@ -234,8 +193,8 @@ std::string decode(const ncnn::Mat &out) {
         }
         last = index;
         const int id = index - 1;
-        if (id < 0 || id >= character_dict_size) continue;
-        text.append(character_dict[id]);
+        if (id == character_dict_size) text.push_back(' ');
+        else if (id >= 0 && id < character_dict_size) text.append(character_dict[id]);
     }
     return text;
 }
@@ -250,37 +209,9 @@ bool recognize(const Image &image, ncnn::Net &net, const Box &box, std::string &
     if (width < 4 || height < 4) return false;
 
     const int recWidth = std::max(1, std::min(2048, width * kRecHeight / height));
-    const float scaleX = static_cast<float>(width) / recWidth;
-    const float scaleY = static_cast<float>(height) / kRecHeight;
-
-    std::vector<float> pixels(static_cast<size_t>(recWidth) * kRecHeight * 3);
-    for (int y = 0; y < kRecHeight; ++y) {
-        const float fy = (y + 0.5f) * scaleY - 0.5f;
-        const int y0 = std::max(0, std::min(height - 1, static_cast<int>(std::floor(fy))));
-        const int y1 = std::max(0, std::min(height - 1, y0 + 1));
-        const float wy = fy - y0;
-        for (int x = 0; x < recWidth; ++x) {
-            const float fx = (x + 0.5f) * scaleX - 0.5f;
-            const int x0 = std::max(0, std::min(width - 1, static_cast<int>(std::floor(fx))));
-            const int x1 = std::max(0, std::min(width - 1, x0 + 1));
-            const float wx = fx - x0;
-            for (int c = 0; c < 3; ++c) {
-                const int channel = 2 - c; // BGR
-                const float a = image.at(left + x0, top + y0, channel);
-                const float b = image.at(left + x1, top + y0, channel);
-                const float d = image.at(left + x0, top + y1, channel);
-                const float e = image.at(left + x1, top + y1, channel);
-                pixels[(static_cast<size_t>(y) * recWidth + x) * 3 + c] =
-                    a + (b - a) * wx + ((d + (e - d) * wx) - (a + (b - a) * wx)) * wy;
-            }
-        }
-    }
-
-    ncnn::Mat in(kRecHeight, recWidth, 3);
-    for (int c = 0; c < 3; ++c) {
-        float *plane = in.channel(c);
-        for (size_t i = 0; i < pixels.size() / 3; ++i) plane[i] = pixels[i * 3 + c];
-    }
+    const auto *roi = image.rgb.data() + (static_cast<size_t>(top) * image.width + left) * 3;
+    ncnn::Mat in = ncnn::Mat::from_pixels_resize(roi, ncnn::Mat::PIXEL_RGB2BGR,
+                                                width, height, image.width * 3, recWidth, kRecHeight);
     const float mean[3] = {127.5f, 127.5f, 127.5f};
     const float norm[3] = {1.f / 127.5f, 1.f / 127.5f, 1.f / 127.5f};
     in.substract_mean_normalize(mean, norm);
@@ -288,7 +219,7 @@ bool recognize(const Image &image, ncnn::Net &net, const Box &box, std::string &
     ncnn::Extractor ex = net.create_extractor();
     if (ex.input("in0", in) != 0) return false;
     ncnn::Mat out;
-    if (ex.extract("out0", out) != 0) return false;
+    if (ex.extract("out0", out) != 0 || out.dims != 2 || out.w < character_dict_size + 1) return false;
     text = decode(out);
     return true;
 }
@@ -334,7 +265,7 @@ extern "C" {
 
 // Returns the recognized lines, most recent first failure logged by the caller.
 jobjectArray Java_com_taplus_enhance_ocr_PPOcrEngine_nativeRecognize(
-    JNIEnv *env, jobject, jobject bitmap, jstring dir, jint targetSize, jstring separator) {
+    JNIEnv *env, jobject, jobject bitmap, jstring dir, jint targetSize, jintArray bounds) {
     if (bitmap == NULL || dir == NULL) return NULL;
     const int size = targetSize > 0 ? std::min(2048, targetSize) : kTargetSize;
     Image image;
@@ -349,8 +280,7 @@ jobjectArray Java_com_taplus_enhance_ocr_PPOcrEngine_nativeRecognize(
 
     Engine &value = engine();
     int width = 0, height = 0, padX = 0, padY = 0;
-    float scale = 1.f;
-    ncnn::Mat input = detectorInput(image, width, height, padX, padY, scale);
+    ncnn::Mat input = detectorInput(image, size, width, height, padX, padY);
 
     ncnn::Mat probability;
     {
@@ -358,25 +288,27 @@ jobjectArray Java_com_taplus_enhance_ocr_PPOcrEngine_nativeRecognize(
         if (ex.input("in0", input) != 0) return NULL;
         if (ex.extract("out0", probability) != 0) return NULL;
     }
-    // The detector emits 0..255 gray; undo the scaling the reference applies.
-    ncnn::Mat prob = probability;
-    const float denorm[1] = {255.f};
-    prob.substract_mean_normalize(NULL, denorm);
-
-    const std::vector<Box> boxes = readingOrder(detectBoxes(prob, scale, 200));
-    const char *rawSeparator = env->GetStringUTFChars(separator, NULL);
-    const std::string separatorText = rawSeparator ? rawSeparator : "\n";
-    env->ReleaseStringUTFChars(separator, rawSeparator);
-
+    // out0 is already a probability map. The reference only scales it for 8-bit conversion.
+    const std::vector<Box> boxes = readingOrder(detectBoxes(probability, image, width, height, padX, padY, 200));
     std::vector<jstring> lines;
-    std::string joined;
+    std::vector<jint> rectangles;
     for (const Box &box : boxes) {
         std::string text;
-        if (!recognize(image, value.rec, box, text)) continue;
-        if (text.empty()) continue;
+        if (!recognize(image, value.rec, box, text) || text.empty()) continue;
         lines.push_back(env->NewStringUTF(text.c_str()));
-        if (!joined.empty()) joined += separatorText;
-        joined += text;
+        if (bounds != nullptr) {
+            rectangles.insert(rectangles.end(), {
+                std::max(0, std::min(static_cast<jint>(std::floor(box.left)), image.width)),
+                std::max(0, std::min(static_cast<jint>(std::floor(box.top)), image.height)),
+                std::max(0, std::min(static_cast<jint>(std::ceil(box.right)), image.width)),
+                std::max(0, std::min(static_cast<jint>(std::ceil(box.bottom)), image.height)),
+            });
+        }
+    }
+    if (!rectangles.empty()) {
+        const auto count = static_cast<jsize>(rectangles.size());
+        if (env->GetArrayLength(bounds) < count) return nullptr;
+        env->SetIntArrayRegion(bounds, 0, count, rectangles.data());
     }
     if (lines.empty()) {
         jclass stringClass = env->FindClass("java/lang/String");

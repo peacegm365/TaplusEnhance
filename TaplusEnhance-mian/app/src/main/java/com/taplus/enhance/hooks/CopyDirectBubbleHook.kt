@@ -1,5 +1,7 @@
 package com.taplus.enhance.hooks
 
+import com.taplus.enhance.xposed.HostWorkers
+import com.taplus.enhance.xposed.Runtime
 import android.content.Context
 import android.content.Intent
 import android.view.Gravity
@@ -14,11 +16,10 @@ import com.taplus.enhance.copydirect.CopyDirectEngine
 import com.taplus.enhance.util.L
 import io.github.libxposed.api.XposedInterface
 import java.util.WeakHashMap
-import java.util.concurrent.Executors
 
 /** Adds rule destinations to the host's clipboard and recognition windows without changing their results. */
 internal object CopyDirectBubbleHook {
-    private val worker = Executors.newSingleThreadExecutor()
+    private val worker = HostWorkers.Worker()
     private val rendered = WeakHashMap<Any, MutableSet<String>>()
 
     private data class OcrCapture(val text: String, val searchText: String?)
@@ -27,8 +28,16 @@ internal object CopyDirectBubbleHook {
     // The bubble row the host reuses for the next pick keeps its cards until the row is rebuilt.
     private var batch = 0
 
+    internal fun retire() {
+        batch++
+        rendered.clear()
+        ocrCaptures.clear()
+        showOcr = null
+    }
+
     // Called on the main thread, after OCR has verified this is still the current pick.
     fun onOcrText(splash: Any, text: String, searchText: String?) {
+        if (Runtime.retired) return
         val capture = OcrCapture(text, searchText)
         ocrCaptures[splash] = capture
         showOcr?.invoke(splash, capture)
@@ -60,9 +69,10 @@ internal object CopyDirectBubbleHook {
         val entityCtor = entity.getConstructor(String::class.java, String::class.java, INT, INT)
 
         fun enqueue(
-            self: Any, text: String, fromClipboard: Boolean, fromOcr: Boolean = false,
+            self: Any, text: String, fromClipboard: Boolean,
             searchText: String? = text, currentText: () -> String?,
         ) {
+            if (Runtime.retired) return
             val round = ++batch
             runCatching {
                 val input = text.trim()
@@ -73,7 +83,7 @@ internal object CopyDirectBubbleHook {
                 val group = root.findViewById<LinearLayout>(groupId) ?: return@runCatching
                 worker.execute {
                     runCatching {
-                        val candidates = CopyDirectEngine.bubbleHits(ctx, input, fromClipboard = fromClipboard, fromOcr = fromOcr,
+                        val candidates = CopyDirectEngine.bubbleHits(ctx, input, fromClipboard = fromClipboard,
                             searchText = searchText).map { hit ->
                             hit to BubbleIcon.localIcon(ctx, hit.intent, website = hit.browser)
                         }
@@ -128,7 +138,7 @@ internal object CopyDirectBubbleHook {
                                     shown.add(hit.bubbleKey)
                                     card.doOnLayout {
                                         card.postDelayed({
-                                            if (!card.isAttachedToWindow || finishing.getBoolean(self)) return@postDelayed
+                                            if (Runtime.retired || !card.isAttachedToWindow || finishing.getBoolean(self)) return@postDelayed
                                             // Match the host's additional NER cards: animate after measurement,
                                             // from outside the window, and let host dismissal cancel the entrance.
                                             card.translationX = card.width.toFloat() + margin
@@ -152,7 +162,7 @@ internal object CopyDirectBubbleHook {
         }
 
         showOcr = { self, capture ->
-            enqueue(self, capture.text, false, fromOcr = true, searchText = capture.searchText) {
+            enqueue(self, capture.text, false, searchText = capture.searchText) {
                 ocrCaptures[self]?.takeIf { it === capture }?.text
             }
         }
@@ -169,8 +179,9 @@ internal object CopyDirectBubbleHook {
             val self = chain.getThisObject() ?: return@intercept result
             runCatching {
                 val recognized = ocrCaptures[self]
-                if (recognized != null) showOcr?.invoke(self, recognized)
-                if (isTextMode.invoke(null) == true) {
+                if (recognized != null) {
+                    showOcr?.invoke(self, recognized)
+                } else if (isTextMode.invoke(null) == true) {
                     (content.get(null) as? String)?.let { text -> enqueue(self, text, false) { content.get(null) as? String } }
                 }
             }.onFailure { L.w("CopyDirectBubble", "recognized text unavailable: ${it.javaClass.simpleName}") }

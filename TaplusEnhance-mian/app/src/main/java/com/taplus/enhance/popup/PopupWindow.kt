@@ -1,24 +1,25 @@
 package com.taplus.enhance.popup
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.TimeInterpolator
 import android.animation.ValueAnimator
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.view.MotionEvent
-import android.view.ViewConfiguration
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
-import android.view.animation.AccelerateDecelerateInterpolator
-import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.RelativeLayout
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.ComposeView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.taplus.enhance.util.FLog
 
 /** 在宿主截图视图上方只加入底部卡片；屏幕其余区域仍由宿主处理。 */
@@ -30,7 +31,9 @@ class PopupWindow {
     private var collapsed by mutableStateOf(false)
     private val location = IntArray(2)
     private var owners: ComposeOwners? = null
+    private val restoreRootOwners = mutableListOf<() -> Unit>()
     private var shown = false
+    private var exiting = false
     private var floating = false
     private var floatingX = Float.NaN
     private var floatingY = Float.NaN
@@ -51,7 +54,9 @@ class PopupWindow {
             composeView = view
             root = parent
             floating = parent.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-            setTreeOwners(parent, own)
+            // Compose resolves its window recomposer from the host content root,
+            // before consulting the owners on the individual ComposeView.
+            setTreeOwners(parent, own, restoreRootOwners)
             setTreeOwners(view, own)
             view.visibility = View.INVISIBLE
             view.setContent { RecognitionSheet(SheetBus.model, floating) { action -> SheetBus.onUiAction(action) } }
@@ -142,59 +147,88 @@ class PopupWindow {
         val card = composeView ?: return false
         val controls = controlsView ?: return false
         if (shown) return true
+        if (exiting) return false
         shown = true
         collapsed = false
-        if (floating) {
-            layoutFloating()
-            for (view in listOf(card, controls)) {
-                view.alpha = 0f
-                view.visibility = View.VISIBLE
-                view.animate().alpha(1f).setDuration(ENTRY_MS).start()
+        val observer = parent.viewTreeObserver
+        observer.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                val active = shown && root === parent && !collapsed
+                if (active && (!parent.isShown || card.height == 0 || controls.height == 0)) return true
+                if (observer.isAlive) observer.removeOnPreDrawListener(this)
+                if (!active) return true
+                if (floating) {
+                    layoutFloating()
+                    card.alpha = 0f
+                    controls.alpha = 0f
+                } else {
+                    card.translationY = slideDistance(card)
+                    controls.translationY = (parent.height - controls.top).toFloat()
+                }
+                card.visibility = View.VISIBLE
+                controls.visibility = View.VISIBLE
+                parent.postOnAnimation {
+                    if (shown && root === parent && !collapsed) animateSheet(open = true, moveControls = true)
+                }
+                return true
             }
-            return true
-        }
-        val distance = slideDistance(card)
-        for (view in listOf(card, controls)) {
-            view.animate().cancel()
-            view.translationX = 0f
-            view.translationY = distance
-            view.visibility = View.VISIBLE
-            view.animate().translationY(0f).setInterpolator(AccelerateDecelerateInterpolator())
-                .setDuration(ENTRY_MS).start()
-        }
+        })
+        parent.invalidate()
         FLog.w("Popup", "sheet attached to host")
         return true
     }
 
     private fun toggle() {
         if (!shown) return
+        collapsed = !collapsed
+        animateSheet(open = !collapsed, moveControls = !collapsed)
+    }
+
+    private fun animateSheet(open: Boolean, moveControls: Boolean, onEnd: () -> Unit = {}) {
+        val parent = root ?: return
         val card = composeView ?: return
         val controls = controlsView ?: return
-        card.animate().cancel()
-        controls.animate().cancel()
         cardSlide?.cancel()
-        collapsed = !collapsed
-        val hide = collapsed
-        if (floating) {
-            card.alpha = 1f
-            card.visibility = if (hide) View.INVISIBLE else View.VISIBLE
-            return
+        if (open) {
+            card.visibility = View.VISIBLE
+            if (moveControls) controls.visibility = View.VISIBLE
         }
-        // Keep the same laid-out card visible throughout both directions of the slide.
-        card.visibility = View.VISIBLE
-        cardSlide = ValueAnimator.ofFloat(card.translationY, if (hide) slideDistance(card) else 0f).apply {
-            duration = ENTRY_MS
-            interpolator = AccelerateDecelerateInterpolator()
+        val start = if (floating) card.alpha else card.translationY
+        val end = if (floating) (if (open) 1f else 0f) else (if (open) 0f else slideDistance(card))
+        val controlX = controls.translationX
+        val controlY = controls.translationY
+        val controlAlpha = controls.alpha
+        val controlsEndY = if (open) 0f else (parent.height - controls.top).toFloat()
+        cardSlide = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = if (open) ENTRY_MS else EXIT_MS
+            interpolator = if (open) ENTER_CURVE else EXIT_CURVE
             addUpdateListener {
-                val y = it.animatedValue as Float
-                card.translationY = y
-                if (hide && y >= slideDistance(card)) card.visibility = View.INVISIBLE
+                val f = it.animatedValue as Float
+                val value = start + (end - start) * f
+                if (floating) card.alpha = value else card.translationY = value
+                if (moveControls) {
+                    if (floating) {
+                        controls.alpha = controlAlpha + ((if (open) 1f else 0f) - controlAlpha) * f
+                    } else {
+                        if (open) controls.translationX = controlX * (1f - f)
+                        controls.translationY = controlY + (controlsEndY - controlY) * f
+                    }
+                }
             }
+            addListener(object : AnimatorListenerAdapter() {
+                private var cancelled = false
+                override fun onAnimationCancel(animation: Animator) { cancelled = true }
+                override fun onAnimationEnd(animation: Animator) {
+                    if (cancelled) return
+                    cardSlide = null
+                    if (!open) {
+                        card.visibility = View.INVISIBLE
+                        if (moveControls) controls.visibility = View.INVISIBLE
+                    }
+                    onEnd()
+                }
+            })
             start()
-        }
-        if (!hide) {
-            controls.animate().translationX(0f).translationY(0f).setDuration(ENTRY_MS)
-                .setInterpolator(AccelerateDecelerateInterpolator()).start()
         }
     }
 
@@ -246,31 +280,18 @@ class PopupWindow {
             .coerceIn(-view.top.toFloat(), (parent.height - view.bottom).coerceAtLeast(0).toFloat())
     }
 
-    fun slideOutThen(onEnd: () -> Unit) {
-        val card = composeView
-        val controls = controlsView
-        if (card == null || controls == null || !shown) {
-            onEnd()
-            return
-        }
+    fun slideOutThen(onEnd: () -> Unit): Boolean {
+        if (exiting) return true
+        val parent = root ?: return false
+        if (!shown || !parent.isShown || !parent.isAttachedToWindow) return false
         shown = false
-        cardSlide?.cancel()
-        card.animate().cancel()
-        controls.animate().cancel()
-        if (floating) {
-            card.animate().alpha(0f).setDuration(EXIT_MS).start()
-            controls.animate().alpha(0f).setDuration(EXIT_MS).withEndAction(onEnd).start()
-            return
-        }
-        if (card.visibility == View.VISIBLE) {
-            card.animate().translationY(slideDistance(card)).setDuration(EXIT_MS)
-                .setInterpolator(DecelerateInterpolator()).start()
-        }
-        controls.animate().translationY(((root?.height ?: controls.bottom) - controls.top).toFloat())
-            .setDuration(EXIT_MS).setInterpolator(DecelerateInterpolator()).withEndAction(onEnd).start()
+        exiting = true
+        animateSheet(open = false, moveControls = true, onEnd = onEnd)
+        return true
     }
 
-    fun isVisible(): Boolean = shown
+    fun isVisible(): Boolean = shown || exiting
+    fun hasParent(parent: Any?): Boolean = root != null && root === parent
     fun isCollapsed(): Boolean = collapsed
 
     fun contains(x: Float, y: Float): Boolean = shown &&
@@ -286,20 +307,27 @@ class PopupWindow {
     private fun slideDistance(card: View): Float =
         (if (card.height > 0) card.height else root?.height ?: 0).toFloat()
 
-    private fun setTreeOwners(view: View, own: ComposeOwners) {
+    private fun setTreeOwners(view: View, own: ComposeOwners, restore: MutableList<() -> Unit>? = null) {
         for (name in arrayOf(
             "androidx.lifecycle.ViewTreeLifecycleOwner",
             "androidx.lifecycle.ViewTreeViewModelStoreOwner",
             "androidx.savedstate.ViewTreeSavedStateRegistryOwner",
         )) {
             val cls = Class.forName(name)
-            cls.methods.first { it.name == "set" && it.parameterTypes.size == 2 }
-                .invoke(null, view, own)
+            val set = cls.methods.first { it.name == "set" && it.parameterTypes.size == 2 }
+            if (restore != null) {
+                val get = cls.getMethod("get", View::class.java)
+                // Reuse an existing host owner rather than overwrite it.
+                if (get.invoke(null, view) != null) continue
+                restore.add { if (get.invoke(null, view) === own) set.invoke(null, view, null) }
+            }
+            set.invoke(null, view, own)
         }
     }
 
     fun hide() {
         shown = false
+        exiting = false
         cardSlide?.cancel()
         cardSlide = null
         root?.removeOnLayoutChangeListener(floatingLayoutListener)
@@ -313,6 +341,8 @@ class PopupWindow {
             runCatching { root?.removeView(view) }
         }
         runCatching { owners?.destroy() }
+        restoreRootOwners.forEach { restore -> runCatching(restore) }
+        restoreRootOwners.clear()
         composeView = null
         controlsView = null
         collapsed = false
@@ -321,8 +351,17 @@ class PopupWindow {
     }
 
     companion object {
-        private const val ENTRY_MS = 300L
-        private const val EXIT_MS = 200L
+        // iOS-style settle: fast initial motion with a critically damped, no-bounce tail.
+        private fun spring(t: Float, response: Float): Float {
+            val x = t * response
+            val end = 1f - (1f + response) * kotlin.math.exp(-response)
+            return ((1f - (1f + x) * kotlin.math.exp(-x)) / end).coerceIn(0f, 1f)
+        }
+
+        private val ENTER_CURVE = TimeInterpolator { spring(it, 8f) }
+        private val EXIT_CURVE = TimeInterpolator { 1f - spring(1f - it, 5f) }
+        private const val ENTRY_MS = 360L
+        private const val EXIT_MS = 260L
 
         fun toImageBitmap(b: Bitmap?): ImageBitmap? {
             if (b == null || b.isRecycled || b.width <= 0 || b.height <= 0) return null

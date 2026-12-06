@@ -6,7 +6,7 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.ui.layout.boundsInParent
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.zIndex
 import androidx.compose.runtime.mutableStateMapOf
@@ -29,8 +29,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
@@ -44,14 +45,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,8 +65,13 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -99,6 +107,7 @@ import kotlin.math.min
 
 /** 卡片整体高度：按宿主 pager 229.82dp 放大 1.78 倍（≈409dp） */
 internal val SheetHeight = 410.dp
+internal const val CARD_RADIUS_DP = 28
 
 /** 一条相关推荐（宿主 TextRecommendationInfo 的投影） */
 class RecommendItem(
@@ -120,6 +129,7 @@ class SheetModel {
 
     /** true 时卡片向下滑出；滑完 PopupHook 才真正移除视图 */
     var closing by mutableStateOf(false)
+    internal var animatedImage by mutableStateOf<com.taplus.enhance.hooks.AnimatedImageExport.Preview?>(null)
     var bitmap by mutableStateOf<ImageBitmap?>(null)
     var text by mutableStateOf<String?>(null)
 
@@ -128,74 +138,47 @@ class SheetModel {
     val recommends = mutableStateListOf<RecommendItem>()
 
     fun setWords(list: List<String>) {
+        finishDragSelect()
         words.clear()
         words.addAll(list)
         selected.clear()
-        list.forEach { selected.add(false) }
+        selected.addAll(List(list.size) { false })
     }
 
     fun toggle(index: Int) {
         if (index in selected.indices) selected[index] = !selected[index]
     }
 
-    // ---- 拖选：移植宿主 DragSelectTouchListener + TaplusSegmentAdapter 的语义 ----
-    // 宿主不需要长按：ACTION_MOVE 水平位移超过 touchSlop 且 |dx|>|dy| 即开始拖选，
-    // 锚点 = 当时指下的项；随后 min(start,end)..max 保持选中，拖出范围的部分取消。
     private var dragStart = -1
     private var dragEnd = -1
-    private var dragLastStart = -1
-    private var dragLastEnd = -1
+    private var dragValue = false
+    private val dragOriginal = mutableMapOf<Int, Boolean>()
 
-    /** 宿主 startDragSelection + onSelectionStarted → adapter.doSelect(anchor) */
     fun startDragSelect(index: Int) {
         if (index !in selected.indices) return
         dragStart = index
         dragEnd = index
-        dragLastStart = index
-        dragLastEnd = index
-        toggle(index)
+        dragValue = !selected[index]
+        dragOriginal[index] = selected[index]
+        selected[index] = dragValue
     }
 
-    /** 宿主 updateSelectedRange：end 落到指下的项，再增量维护区间 */
     fun dragSelectTo(index: Int) {
-        if (index !in selected.indices) return
-        if (dragEnd == index) return
+        if (dragStart < 0 || index !in selected.indices || index == dragEnd) return
+        val oldRange = min(dragStart, dragEnd)..max(dragStart, dragEnd)
+        val newRange = min(dragStart, index)..max(dragStart, index)
+        for (i in oldRange) if (i !in newRange) dragOriginal.remove(i)?.let { selected[i] = it }
+        for (i in newRange) if (i !in oldRange) {
+            dragOriginal[i] = selected[i]
+            selected[i] = dragValue
+        }
         dragEnd = index
-        notifySelectRangeChange()
     }
 
-    /** 宿主 notifySelectRangeChange：只对新进出区间的项做增/减 */
-    private fun notifySelectRangeChange() {
-        if (dragStart == -1 || dragEnd == -1) return
-        val min = min(dragStart, dragEnd)
-        val max = max(dragStart, dragEnd)
-        when {
-            dragLastStart == -1 || dragLastEnd == -1 ->
-                if (max - min == 1) setSelected(min, min, true) else setSelected(min, max, true)
-
-            min > dragLastStart -> setSelected(dragLastStart, min - 1, false)
-            min < dragLastStart -> setSelected(min, dragLastStart - 1, true)
-            max > dragLastEnd -> setSelected(dragLastEnd + 1, max, true)
-            max < dragLastEnd -> setSelected(max + 1, dragLastEnd, false)
-        }
-        dragLastStart = min
-        dragLastEnd = max
-    }
-
-    private fun setSelected(from: Int, to: Int, value: Boolean) {
-        var i = from
-        while (i <= to) {
-            if (i in selected.indices) selected[i] = value
-            i++
-        }
-    }
-
-    /** 宿主 ACTION_UP → reset() */
     fun finishDragSelect() {
         dragStart = -1
         dragEnd = -1
-        dragLastStart = -1
-        dragLastEnd = -1
+        dragOriginal.clear()
     }
 
     fun allSelected(): Boolean = selected.isNotEmpty() && selected.all { it }
@@ -246,11 +229,11 @@ fun RecognitionSheet(model: SheetModel, floating: Boolean, onAction: (String) ->
 
         // 官方玻璃组件的采样层有底色。只在采样层垫底，防止透明空隙参与折射，
         // 不覆盖宿主玻璃底板，也不裁掉滚到悬浮栏下方的字块。
-        val backdropBase = MiuixTheme.colorScheme.surface
-        val backdrop = rememberLayerBackdrop(onDrawUnderlay = { drawRect(backdropBase) })
-        val shape = RoundedCornerShape(28.dp)
+        val backdropBase by rememberUpdatedState(MiuixTheme.colorScheme.surface)
+        val backdrop = rememberLayerBackdrop(onDrawUnderlay = { backdropBase?.let { drawRect(it) } })
+        val shape = RoundedCornerShape(CARD_RADIUS_DP.dp)
         Box(if (floating) Modifier.fillMaxSize() else Modifier.fillMaxWidth().height(SheetHeight)) {
-            DropdownSurface(Modifier.matchParentSize(), radiusDp = 28)
+            DropdownSurface(Modifier.matchParentSize(), radiusDp = CARD_RADIUS_DP)
             Box(Modifier.fillMaxSize().clip(shape)
                 .padding(bottom = if (floating) 0.dp else WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding())) {
                 // 开卡模式与预组合不同时直接进入目标页；只有手动切换才滑动。
@@ -334,78 +317,86 @@ private fun ActionBar(tab: Int, model: SheetModel, backdrop: Backdrop, modifier:
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
+@OptIn(ExperimentalLayoutApi::class)
 private fun TextPage(model: SheetModel, onAction: (String) -> Unit) {
     val colors = MiuixTheme.colorScheme
     val texts = MiuixTheme.textStyles
     val hasWords = model.words.isNotEmpty()
 
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(top = 62.dp, bottom = 76.dp)) {
-        when {
-            model.loading -> Column(
-                modifier = Modifier.fillMaxWidth().height(180.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                CircularProgressIndicator()
-                Spacer(Modifier.height(12.dp))
-                Text("正在识别…", style = texts.footnote1, color = colors.onSurfaceVariantSummary)
-            }
-
-            !hasWords -> Column(
-                modifier = Modifier.fillMaxWidth().height(180.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                Text("未识别到文字", style = texts.body2, color = colors.onSurfaceVariantSummary)
-                if (model.canRetry) {
-                    Spacer(Modifier.height(14.dp))
-                    PillButton(MiuixIcons.Regular.Refresh, "重新识别", primary = true) { onAction("retry") }
+    val words = model.words.toList()
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val density = LocalDensity.current
+        val measurer = rememberTextMeasurer()
+        val style = texts.body2.copy(fontWeight = FontWeight.Medium)
+        val width = with(density) { maxWidth.roundToPx() - 2 * 12.dp.roundToPx() }
+        val padding = with(density) { 2 * 10.5.dp.roundToPx() }
+        val gap = with(density) { 4.dp.roundToPx() }
+        val rows = remember(words, width, padding, gap, style, measurer) {
+            val widths = HashMap<String, Int>()
+            buildList<IntRange> {
+                var start = 0
+                var used = 0
+                words.forEachIndexed { i, word ->
+                    // Han ideographs share a full-width advance; measure it once per layout.
+                    val label = if (word.length == 1 && word[0] in '\u4e00'..'\u9fff') "汉" else word
+                    val size = widths.getOrPut(label) { measurer.measure(chipLabel(label), style, softWrap = false).size.width + padding }
+                    if (i > start && used + gap + size > width) {
+                        add(start until i)
+                        start = i
+                        used = 0
+                    }
+                    used += size + if (i == start) 0 else gap
                 }
+                if (start < words.size) add(start until words.size)
             }
-            else -> {
-                // 拖选：严格照宿主 DragSelectTouchListener —— 水平滑动即开始，不需要长按
-                val chipRects = remember(model) { mutableMapOf<Int, androidx.compose.ui.geometry.Rect>() }
-                Box(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 4.dp)) {
-                    FlowRow(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .hostDragSelect(
-                                chipRects,
-                                touchSlop = LocalViewConfiguration.current.touchSlop,
-                                onAnchor = { index -> onAction("dragStart:$index") },
-                                onRange = { index -> onAction("dragTo:$index") },
-                                onFinish = { onAction("dragEnd") },
-                            ),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        model.words.forEachIndexed { index, word ->
-                            WordChip(
-                                text = word,
-                                selected = model.selected.getOrElse(index) { false },
-                                modifier = Modifier.onGloballyPositioned { chipRects[index] = it.boundsInParent() },
-                                onClick = { onAction("word:$index") },
-                            )
+        }
+        val chipRects = remember(words) { mutableMapOf<Int, Rect>() }
+        val origin = remember { arrayOf(Offset.Zero) }
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().onGloballyPositioned { origin[0] = it.positionInRoot() }
+                .hostDragSelect(chipRects, { origin[0] }, LocalViewConfiguration.current.touchSlop, LocalView.current,
+                    onAnchor = model::startDragSelect, onRange = model::dragSelectTo, onFinish = model::finishDragSelect),
+            contentPadding = PaddingValues(top = 70.dp, bottom = 76.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (model.loading || !hasWords) item {
+                Column(Modifier.fillMaxWidth().height(180.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                    if (model.loading) {
+                        CircularProgressIndicator()
+                        Spacer(Modifier.height(12.dp))
+                        Text("正在识别…", style = texts.footnote1, color = colors.onSurfaceVariantSummary)
+                    } else {
+                        Text("未识别到文字", style = texts.body2, color = colors.onSurfaceVariantSummary)
+                        if (model.canRetry) {
+                            Spacer(Modifier.height(14.dp))
+                            PillButton(MiuixIcons.Regular.Refresh, "重新识别", primary = true) { onAction("retry") }
                         }
                     }
                 }
-            }
-        }
-
-        if (model.recommends.isNotEmpty()) {
-            Column {
-                HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp), color = colors.dividerLine)
-                model.recommends.forEachIndexed { index, item ->
-                    RecRow(item) { onAction("rec:$index") }
-                    if (index != model.recommends.lastIndex) {
-                        HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp), color = colors.dividerLine)
+            } else items(rows) { row ->
+                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for (index in row) {
+                        DisposableEffect(chipRects, index) { onDispose { chipRects.remove(index) } }
+                        SelectableWord(model, index, words[index], Modifier.onGloballyPositioned {
+                            chipRects[index] = Rect(it.positionInRoot(), androidx.compose.ui.geometry.Size(it.size.width.toFloat(), it.size.height.toFloat()))
+                        })
                     }
                 }
             }
+            items(model.recommends.size) { index ->
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp), color = colors.dividerLine)
+                RecRow(model.recommends[index]) { onAction("rec:$index") }
+            }
         }
     }
+}
+
+@Composable
+private fun SelectableWord(model: SheetModel, index: Int, word: String, modifier: Modifier) {
+    val selected by remember(model, index) { derivedStateOf { model.selected.getOrElse(index) { false } } }
+    WordChip(word, selected, modifier) { model.toggle(index) }
 }
 
 @Composable
@@ -422,7 +413,24 @@ private fun ImagePage(model: SheetModel) {
             contentAlignment = Alignment.Center,
         ) {
             val bitmap = model.bitmap
+            val animation = model.animatedImage?.drawable
             when {
+                animation != null -> key(animation) {
+                    androidx.compose.ui.viewinterop.AndroidView(
+                        factory = { context ->
+                            android.widget.ImageView(context).apply {
+                                scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                                contentDescription = "识别动图"
+                                setImageDrawable(animation)
+                                animation.repeatCount = android.graphics.drawable.AnimatedImageDrawable.REPEAT_INFINITE
+                                animation.start()
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                        onReset = null,
+                        onRelease = { animation.stop(); it.setImageDrawable(null) },
+                    )
+                }
                 bitmap != null -> {
                     val scale = minOf(maxWidth.value / bitmap.width, maxHeight.value / bitmap.height)
                     Image(
@@ -460,61 +468,52 @@ private fun MediaPage(media: MediaCapture?, onAction: (String) -> Unit) {
     }
 }
 
-/**
- * 拖选手势：照宿主 DragSelectTouchListener，但方向只判定一次
- *  - ACTION_DOWN 记录 downX/downY
- *  - 第一次位移超过 touchSlop 时决定本次手势的性质：
- *      |dx| > |dy| → 左右滑动，开启拖选（锚点 = 当时指下的项）
- *      否则        → 上下滑动，本次手势只当作滚动，全程不会多选
- *  - 已开启拖选后，上下滑动可以继续延伸选中范围（宿主 updateSelectedRange）
- *  - UP / CANCEL 结束
- */
+/** Once a horizontal drag starts on a word, own the gesture through gaps and row changes. */
 private fun Modifier.hostDragSelect(
-    chipRects: Map<Int, androidx.compose.ui.geometry.Rect>,
+    chipRects: Map<Int, Rect>,
+    origin: () -> Offset,
     touchSlop: Float,
+    view: android.view.View,
     onAnchor: (Int) -> Unit,
     onRange: (Int) -> Unit,
     onFinish: () -> Unit,
-): Modifier = pointerInput(chipRects, touchSlop) {
+): Modifier = pointerInput(chipRects, touchSlop, view) {
     awaitEachGesture {
-        val down = awaitFirstDown(requireUnconsumed = false)
-        val downX = down.position.x
-        val downY = down.position.y
-        var decided = false      // 方向只判定一次
-        var horizontal = false   // 本次手势是左右滑动 → 才允许拖选
+        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        val anchor = hitTest(chipRects, down.position + origin())
+        if (anchor < 0) return@awaitEachGesture
         var active = false
-        while (true) {
-            val event = awaitPointerEvent()
-            val change = event.changes.firstOrNull() ?: break
-            if (change.pressed) {
-                val p = change.position
-                val dx = kotlin.math.abs(p.x - downX)
-                val dy = kotlin.math.abs(p.y - downY)
-                if (!decided && max(dx, dy) >= touchSlop) {
-                    decided = true
-                    horizontal = dx > dy
+        try {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                if (!change.pressed) {
+                    if (active) change.consume()
+                    break
                 }
-                if (horizontal) {
-                    val index = hitTest(chipRects, p)
-                    if (index >= 0) {
-                        if (!active) {
-                            active = true
-                            onAnchor(index)
-                        } else {
-                            onRange(index)
-                        }
-                        change.consume()
-                    }
+                if (!active) {
+                    val dx = kotlin.math.abs(change.position.x - down.position.x)
+                    val dy = kotlin.math.abs(change.position.y - down.position.y)
+                    if (max(dx, dy) < touchSlop) continue
+                    if (dx <= dy || change.isConsumed) break
+                    active = true
+                    view.parent?.requestDisallowInterceptTouchEvent(true)
+                    onAnchor(anchor)
                 }
-            } else {
-                if (active) onFinish()
-                break
+                event.changes.forEach { it.consume() }
+                val index = hitTest(chipRects, change.position + origin())
+                if (index >= 0) onRange(index)
+            }
+        } finally {
+            if (active) {
+                onFinish()
+                view.parent?.requestDisallowInterceptTouchEvent(false)
             }
         }
     }
 }
 
-/** chip 用 boundsInParent()，拖动点也是 FlowRow 局部坐标，两者同一坐标系 */
+/** 字块和触点都换算到 Compose 根节点坐标 */
 private fun hitTest(
     rects: Map<Int, androidx.compose.ui.geometry.Rect>,
     position: androidx.compose.ui.geometry.Offset,
@@ -523,38 +522,27 @@ private fun hitTest(
         position.y >= rect.top && position.y < rect.bottom
 }?.key ?: -1
 
+private fun chipLabel(text: String): String =
+    if (text.startsWith("https://", ignoreCase = true) || text.startsWith("http://", ignoreCase = true))
+        text.asIterable().joinToString("\u200B") else text
+
 @Composable
 private fun WordChip(text: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val colors = MiuixTheme.colorScheme
     // Give Compose break opportunities between URL characters without altering the selected text.
-    val label = remember(text) {
-        if (text.startsWith("https://", ignoreCase = true) || text.startsWith("http://", ignoreCase = true))
-            text.asIterable().joinToString("\u200B") else text
+    val label = remember(text) { chipLabel(text) }
+    val shape = RoundedCornerShape(12.dp)
+    val fill = if (selected) colors.primary else if (isSystemInDarkTheme()) colors.secondaryVariant else colors.surfaceContainerHigh
+    Box(modifier.heightIn(min = 48.dp).clip(shape).background(fill).clickable(onClick = onClick)
+        .padding(horizontal = 10.5.dp, vertical = 4.5.dp), contentAlignment = Alignment.Center) {
+        Text(label, style = MiuixTheme.textStyles.body2.copy(fontWeight = FontWeight.Medium),
+            color = if (selected) colors.onPrimary else colors.onSurface)
     }
-    TextButton(
-        text = label, onClick = onClick, modifier = modifier,
-        minWidth = 0.dp, minHeight = 40.dp,
-        cornerRadius = 14.dp, insideMargin = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-        colors = if (selected) {
-            ButtonDefaults.textButtonColorsPrimary(
-                color = colors.primary,
-                textColor = colors.onPrimary,
-            )
-        } else {
-            // The sheet already uses a container surface in dark mode; use the button
-            // palette here so unselected chips keep a visible outline-by-fill.
-            ButtonDefaults.textButtonColors(
-                color = if (isSystemInDarkTheme()) colors.secondaryVariant else colors.surfaceContainerHigh,
-                textColor = colors.onSurface,
-            )
-        },
-        textStyle = MiuixTheme.textStyles.body2.copy(fontWeight = FontWeight.Medium),
-    )
 }
 
 /** 全选：纯图标无底框 —— 已全选蓝色、未全选灰色 */
 @Composable
-private fun SelectAllIconButton(allSelected: Boolean, onClick: () -> Unit) {
+internal fun SelectAllIconButton(allSelected: Boolean, onClick: () -> Unit) {
     val colors = MiuixTheme.colorScheme
     IconButton(
         onClick = onClick,

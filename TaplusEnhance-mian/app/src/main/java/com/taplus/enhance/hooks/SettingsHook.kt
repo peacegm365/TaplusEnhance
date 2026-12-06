@@ -62,6 +62,10 @@ object SettingsHook {
     private var textPrefCls: Class<*>? = null
     private var hostLoader: ClassLoader? = null
 
+    private val pages = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
+
+    internal fun hasLivePage(): Boolean = pages.any { !it.isDestroyed }
+
     @Volatile private var installed = false
 
     fun install(api: XposedInterface, cl: ClassLoader) {
@@ -224,6 +228,7 @@ object SettingsHook {
             api.hook(m).intercept { chain ->
                 chain.proceed()
                 val act = chain.getThisObject()
+                if (act is Activity) pages.add(act)
                 if (act is android.app.Activity && act.intent.getStringExtra(EXTRA_COPY_PAGE) == EXTRA_COPY_VALUE &&
                     copyDirectCategory(act) == RuleFormat.PAGE) {
                     setTitle(act, "自定义规则")
@@ -243,7 +248,7 @@ object SettingsHook {
                     copyDirectCategory(act) == CATEGORY_RULE_REPO) {
                     setTitle(act, "规则仓库")
                     runCatching { customPages.getOrPut(act) { CustomRulesPage(act) }.attachRepoLink() }
-                        .onFailure { L.w("Settings", "rule repo toolbar unavailable: $it") }
+                    .onFailure { L.w("Settings", "rule repo toolbar unavailable: $it") }
                     return@intercept null
                 }
                 val title = runCatching {
@@ -467,41 +472,45 @@ object SettingsHook {
             setAny(pref, "setChecked", BOOL, Config.get(ctx, meta.key))
             setAny(pref, "setOrder", INT, order++)
             bindChangeListener(cls, pref, meta)
-            if (addPref(cat, pref)) added.add(pref)
+            if (!addPref(cat, pref)) continue
+            added.add(pref)
+            if (meta.key == Config.SCREEN_HOLD) {
+                addHoldDelay(ctx, cat, order++, extra = false)
+                addHoldDelay(ctx, cat, order++, extra = true)
+            }
         }
         L.i("Settings", "embedded ${added.size} switches")
-        if (Config.aesBridgeAvailable(ctx)) {
-            addDoublePressInterval(ctx, cat, order)?.let(added::add)
-        }
         return added
     }
 
-    private fun addDoublePressInterval(ctx: Context, category: Any, order: Int): Any? {
+    private fun addHoldDelay(ctx: Context, category: Any, order: Int, extra: Boolean): Any? {
         val cls = hostLoader?.cls("miuix.preference.DropDownPreference") ?: return null
         val themedContext = category.callNoArgs("getContext") as? Context ?: ctx
         val pref = newPref(cls, themedContext) ?: return null
         val listener = changeListener ?: return null
         return runCatching {
-            val choices = Config.DOUBLE_PRESS_CHOICES
-            val labels = choices.map { "$it ms" }.toTypedArray<CharSequence>()
+            val key = if (extra) Config.FORCE_HOLD_EXTRA else Config.NATIVE_HOLD_DELAY
+            val choices = if (extra) Config.FORCE_HOLD_EXTRA_CHOICES else Config.NATIVE_HOLD_CHOICES
+            val labels = choices.map { if (extra) "+$it ms" else "$it ms" }.toTypedArray<CharSequence>()
             val values = choices.map { it.toString() }.toTypedArray<CharSequence>()
             val text = CharSequence::class.java
             val textArray = Array<CharSequence>::class.java
-            setKey(pref, Config.DOUBLE_PRESS_INTERVAL)
+            setKey(pref, key)
             setFieldDeep(pref, "mPersistent", false)
-            cls.getMethod("setTitle", text).invoke(pref, "双指长按间隔")
-            cls.getMethod("setSummary", text).invoke(pref, "第二指按下的间隔（默认 200 ms）")
+            cls.getMethod("setTitle", text).invoke(pref, if (extra) "强制抓取长按时间" else "普通抓取长按时间")
+            cls.getMethod("setSummary", text).invoke(pref, if (extra) "在普通抓取长按时间上增加的等待时间" else "设置按住多久后读取应用内容")
             cls.getMethod("setOrder", INT).invoke(pref, order)
             cls.getMethod("setEntries", textArray).invoke(pref, labels)
             cls.getMethod("setEntryValues", textArray).invoke(pref, values)
-            cls.getMethod("setValue", String::class.java).invoke(pref, Config.doublePressInterval(ctx).toString())
+            cls.getMethod("setValue", String::class.java).invoke(pref, (if (extra) Config.forceHoldExtra(ctx) else Config.nativeHoldDelay(ctx)).toString())
             val handler = java.lang.reflect.Proxy.newProxyInstance(
                 listener.classLoader, arrayOf(listener),
             ) { _, _, args ->
                 val ms = (args?.getOrNull(1) as? String)?.toIntOrNull()
                 if (ms == null || ms !in choices) false
                 else {
-                    Config.setDoublePressInterval(ctx, ms)
+                    if (!Config.putGlobalString(ctx, key, ms.toString())) return@newProxyInstance false
+                    if (!extra) Config.syncNativeHold(ctx)
                     true
                 }
             }
@@ -510,14 +519,15 @@ object SettingsHook {
             // Programmatically created BasePreference also needs its own card style enabled.
             setFieldDeep(pref, "mCardEnable", true)
             if (!addPref(category, pref)) return null
-            L.i("Settings", "double-press interval dropdown added to developer category")
+            L.i("Settings", "hold delay dropdown added to developer category")
             pref
         }.onFailure {
-            L.w("Settings", "double-press interval dropdown: ${it.cause ?: it}")
+            L.w("Settings", "hold delay dropdown: ${it.cause ?: it}")
         }.getOrNull()
     }
 
     private fun injectCopyDirectMenu(frag: Any) {
+        (frag.callNoArgs("getActivity") as? Activity)?.let { pages.add(it) }
         val ctx = prefContext(frag) ?: return
         val clipboard = findPref(frag, "enable_clipboard_pref") ?: return
         if (findPref(frag, "taplus_copy_direct_entry") != null) return

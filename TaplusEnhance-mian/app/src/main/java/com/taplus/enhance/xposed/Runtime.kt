@@ -7,6 +7,7 @@ import io.github.libxposed.api.XposedInterface
 object Runtime {
     const val TARGET = "com.miui.contentextension"
 
+    @Volatile internal var retired = false
     @Volatile var api: XposedInterface? = null
     @Volatile var app: Context? = null
 

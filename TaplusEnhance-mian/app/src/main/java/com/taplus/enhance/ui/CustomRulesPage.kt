@@ -25,6 +25,7 @@ import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -51,13 +52,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.lifecycle.setViewTreeViewModelStoreOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.taplus.enhance.config.Config
 import com.taplus.enhance.copydirect.CopyDirectCatalog
 import com.taplus.enhance.copydirect.CustomRules
 import com.taplus.enhance.copydirect.RuleFormat
@@ -68,6 +69,7 @@ import com.taplus.enhance.util.L
 import top.yukonga.miuix.kmp.basic.DropdownEntry
 import top.yukonga.miuix.kmp.basic.DropdownItem
 import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.glass.GlassIconButton
@@ -79,6 +81,7 @@ import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Add
 import top.yukonga.miuix.kmp.icon.extended.Download
 import top.yukonga.miuix.kmp.icon.extended.Link
+import top.yukonga.miuix.kmp.icon.extended.Settings
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /** Actions for the native DevModeFragment preference page. */
@@ -97,6 +100,11 @@ internal class CustomRulesPage(private val activity: Activity) {
     private var menuAnchorBounds by mutableStateOf<Rect?>(null)
     private var repoAnchorBounds by mutableStateOf<Rect?>(null)
     private var linkOnly = false
+    private var mirrorBounds by mutableStateOf<Rect?>(null)
+    private var mirrorEnabled by mutableStateOf(false)
+    private var mirrorUrl = ""
+    private lateinit var mirrorEdit: (Boolean) -> Unit
+    private var mirrorLoad: (Boolean) -> Unit = {}
     private var rules by mutableStateOf<List<RuleFormat.Entry>>(emptyList())
     /** 下载图标回调：由 SettingsHook 指向「规则仓库」二级页。 */
     var onOpenRepo: (() -> Unit)? = null
@@ -117,7 +125,7 @@ internal class CustomRulesPage(private val activity: Activity) {
         attachMenu(slot)
     }
 
-    /** 规则仓库页右上角：单个 🔗，用系统浏览器打开仓库。 */
+    /** 规则仓库页右上角的浏览器链接。 */
     fun attachRepoLink() {
         val bar = activity.javaClass.getMethod("getAppCompatActionBar").invoke(activity)
         val size = dp(44)
@@ -144,6 +152,7 @@ internal class CustomRulesPage(private val activity: Activity) {
         menuCompose = null
         menuLayer?.let { (it.parent as? ViewGroup)?.removeView(it) }
         menuLayer = null
+        mirrorBounds = null
         repoLoad?.cancel(true)
         repoLoad = null
         listCompose?.let { view ->
@@ -244,16 +253,47 @@ internal class CustomRulesPage(private val activity: Activity) {
                 }
             }
         }
+        mirrorEnabled = Config.globalString(activity, Config.RULE_MIRROR_ENABLED) == "true"
+        mirrorUrl = Config.globalString(activity, Config.RULE_MIRROR_URL).orEmpty()
+        fun editMirror(enableOnSave: Boolean) = attempt {
+            val input = android.widget.EditText(activity).apply {
+                isSingleLine = true
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+                hint = "https://"
+                setText(mirrorUrl)
+                setSelection(length())
+            }
+            val fields = FrameLayout(activity).apply {
+                setPadding(dp(24), 0, dp(24), 0)
+                addView(input, FrameLayout.LayoutParams(-1, -2))
+            }
+            val builder = dialogBuilder("镜像站地址")
+            builder.javaClass.getMethod("setView", View::class.java).invoke(builder, fields)
+            showDialog(builder, "保存") {
+                val address = RuleRepository.mirrorAddress(input.text.toString())
+                check(Config.putGlobalString(activity, Config.RULE_MIRROR_URL, address)) { "无法保存镜像设置" }
+                mirrorUrl = address
+                if (enableOnSave) {
+                    check(Config.putGlobalString(activity, Config.RULE_MIRROR_ENABLED, "true")) { "无法保存镜像设置" }
+                    mirrorEnabled = true
+                }
+                if (mirrorEnabled) mirrorLoad(true)
+            }
+        }
+        mirrorEdit = { editMirror(it) }
+        mirrorLoad = { enabled -> load(enabled) }
         mountList(container) {
-            RuleRepoList(entries.values.toList(), rules, loading, refreshing, failure, { load(refresh = true) },
-                onDetails = { entry -> attempt { editor(entry, readOnly = true) } },
-                onInstall = { entry -> attempt {
-                    val local = CustomRules.read(activity).firstOrNull { it.id == entry.id }
-                    if (local == null || entry.version > local.version) {
-                        CustomRules.merge(activity, listOf(entry.copy(enabled = local?.enabled ?: entry.enabled)))
-                        refresh()
-                    }
-                } })
+            Column(Modifier.fillMaxSize()) {
+                RuleRepoList(entries.values.toList(), rules, loading, refreshing, failure, { load(refresh = true) },
+                    onDetails = { entry -> attempt { editor(entry, readOnly = true) } },
+                    onInstall = { entry -> attempt {
+                        val local = CustomRules.read(activity).firstOrNull { it.id == entry.id }
+                        if (local == null || entry.version > local.version) {
+                            CustomRules.merge(activity, listOf(entry.copy(enabled = local?.enabled ?: entry.enabled)))
+                            refresh()
+                        }
+                    } })
+            }
         }
         refresh()
         load()
@@ -330,7 +370,8 @@ internal class CustomRulesPage(private val activity: Activity) {
             override fun dispatchTouchEvent(event: MotionEvent): Boolean {
                 if (event.actionMasked == MotionEvent.ACTION_DOWN && !menuOpen &&
                     menuAnchorBounds?.contains(event.x.toInt(), event.y.toInt()) != true &&
-                    repoAnchorBounds?.contains(event.x.toInt(), event.y.toInt()) != true) return false
+                    repoAnchorBounds?.contains(event.x.toInt(), event.y.toInt()) != true &&
+                    mirrorBounds?.let { b -> Rect(b.right - dp(150), b.top, b.right, b.bottom).contains(event.x.toInt(), event.y.toInt()) } != true) return false
                 return super.dispatchTouchEvent(event)
             }
         }
@@ -353,6 +394,30 @@ internal class CustomRulesPage(private val activity: Activity) {
                             ) {
                                 Icon(MiuixIcons.Regular.Add, "规则操作",
                                     Modifier.size(24.dp).glassPopupAnchorContent(anchor), tint = MiuixTheme.colorScheme.onSurface)
+                            }
+                        }
+                                                                        mirrorBounds?.let { bounds ->
+                            val ovWidth = (bounds.width() / androidx.compose.ui.platform.LocalDensity.current.density).dp
+                            Row(
+                                modifier = Modifier.absoluteOffset { IntOffset(bounds.left, bounds.top) }
+                                    .width(ovWidth).height(44.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.End,
+                            ) {
+                                GlassIconButton(onClick = { mirrorEdit(false) }, modifier = Modifier.size(40.dp), surfaceAlpha = 0f) {
+                                    Icon(MiuixIcons.Regular.Settings, "镜像设置", Modifier.size(22.dp), tint = MiuixTheme.colorScheme.onSurface)
+                                }
+                                Text("镜像下载", color = MiuixTheme.colorScheme.onSurface, modifier = Modifier.padding(end = 4.dp))
+                                Switch(checked = mirrorEnabled, onCheckedChange = { enabled ->
+                                    if (enabled && runCatching { RuleRepository.mirrorAddress(mirrorUrl) }.isFailure) {
+                                        mirrorEdit(true)
+                                    } else if (attempt {
+                                        check(Config.putGlobalString(activity, Config.RULE_MIRROR_ENABLED, enabled.toString())) { "无法保存镜像设置" }
+                                    }) {
+                                        mirrorEnabled = enabled
+                                        mirrorLoad(true)
+                                    }
+                                })
                             }
                         }
                         repoAnchorBounds?.let { bounds ->
@@ -396,6 +461,15 @@ internal class CustomRulesPage(private val activity: Activity) {
         menuCompose = compose
         val slotLocation = IntArray(2)
         val layerLocation = IntArray(2)
+        val titleLocation = IntArray(2)
+        fun findTitle(v: View): TextView? {
+            if (v is TextView && v.text?.toString()?.trim() == "规则仓库" && v.isShown) return v
+            if (v is ViewGroup) for (i in 0 until v.childCount) {
+                findTitle(v.getChildAt(i))?.let { return it }
+            }
+            return null
+        }
+
         positionListener = ViewTreeObserver.OnPreDrawListener {
             if (slot.isShown && slot.width > 0) {
                 slot.getLocationInWindow(slotLocation)
@@ -403,17 +477,28 @@ internal class CustomRulesPage(private val activity: Activity) {
                 val x = slotLocation[0] - layerLocation[0]
                 val y = slotLocation[1] - layerLocation[1]
                 val half = slot.width / 2
-                // EndView 右端是 ＋，左侧是云端仓库；仓库页只有一个 🔗，占满 EndView。
                 if (linkOnly) {
                     menuAnchorBounds = null
                     repoAnchorBounds = Rect(x, y, x + slot.width, y + slot.height)
+                    val title = findTitle(decor)
+                    if (title != null) {
+                        title.getLocationInWindow(titleLocation)
+                        val ty = titleLocation[1] - layerLocation[1] + (title.height - dp(40)) / 2
+                        // Match the content row's full width; Arrangement.End docks the controls
+                        // 16dp from the right, exactly like the earlier input-row version.
+                        val left = dp(16)
+                        val right = decor.width - layerLocation[0] - dp(16)
+                        mirrorBounds = Rect(left, ty, right, ty + dp(44))
+                    } else mirrorBounds = null
                 } else {
                     repoAnchorBounds = Rect(x, y, x + half, y + slot.height)
                     menuAnchorBounds = Rect(x + half, y, x + slot.width, y + slot.height)
+                    mirrorBounds = null
                 }
             } else {
                 menuAnchorBounds = null
                 repoAnchorBounds = null
+                mirrorBounds = null
             }
             true
         }.also { slot.viewTreeObserver.addOnPreDrawListener(it) }
@@ -424,21 +509,53 @@ internal class CustomRulesPage(private val activity: Activity) {
         attempt(perform)
     })
 
+    private fun ruleHeader(title: String, action: View) = FrameLayout(activity).apply {
+        val label = TextView(activity).apply {
+            id = android.R.id.title
+            text = title
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            val style = resources.getIdentifier("Miuix.AppCompat.TextAppearance.DialogTitle", "style", context.packageName)
+            if (style != 0) setTextAppearance(style)
+            isAccessibilityHeading = true
+        }
+        addView(label, FrameLayout.LayoutParams(-1, -2, Gravity.START or Gravity.CENTER_VERTICAL).apply {
+            marginEnd = dp(48)
+        })
+        addView(action, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.END or Gravity.CENTER_VERTICAL))
+    }
     private fun chooseExport(toFile: Boolean) {
             val rows = CustomRules.read(activity)
             if (rows.isEmpty()) { notify("没有可导出的规则"); return }
             val builder = dialogBuilder("选择要导出的规则")
             val selected = BooleanArray(rows.size)
             val items = rows.map { it.name as CharSequence }.toTypedArray()
-            val listener = DialogInterface.OnMultiChoiceClickListener { _, index, checked -> selected[index] = checked }
+            var allSelected by mutableStateOf(false)
+            lateinit var list: ListView
+            val listener = DialogInterface.OnMultiChoiceClickListener { _, index, checked ->
+                selected[index] = checked
+                allSelected = selected.all { it }
+            }
             builder.javaClass.getMethod("setMultiChoiceItems", Array<CharSequence>::class.java,
                 BooleanArray::class.java, DialogInterface.OnMultiChoiceClickListener::class.java)
                 .invoke(builder, items, selected, listener)
-            val actions = LinearLayout(activity).apply { gravity = Gravity.END; setPadding(dp(16), 0, dp(16), 0) }
-            val selectAll = Button(activity).apply { text = "全选" }
-            actions.addView(selectAll)
-            builder.javaClass.getMethod("setView", View::class.java).invoke(builder, actions)
-            val dialog = showDialog(builder, "导出") {
+            val selectAll = ComposeView(activity).apply {
+                setViewTreeLifecycleOwner(owners)
+                setViewTreeViewModelStoreOwner(owners)
+                setViewTreeSavedStateRegistryOwner(owners)
+                setContent {
+                    PortalTheme {
+                            com.taplus.enhance.popup.SelectAllIconButton(allSelected) {
+                                val checked = !allSelected
+                                selected.fill(checked)
+                                rows.indices.forEach { list.setItemChecked(it, checked) }
+                                allSelected = checked
+                            }
+                    }
+                }
+            }
+            val header = ruleHeader("选择要导出的规则", selectAll)
+            builder.javaClass.getMethod("setCustomTitle", View::class.java).invoke(builder, header)
+            val dialog = showDialog(builder, "导出", prepare = { it.decorView.setViewTreeLifecycleOwner(owners) }) {
                 val chosen = rows.filterIndexed { index, _ -> selected[index] }
                 require(chosen.isNotEmpty()) { "请至少选择一条规则" }
                 val json = RuleFormat.encode(chosen)
@@ -452,11 +569,7 @@ internal class CustomRulesPage(private val activity: Activity) {
                     notify("已复制 ${chosen.size} 条规则")
                 }
             }
-            selectAll.setOnClickListener {
-                val list = dialog.javaClass.getMethod("getListView").invoke(dialog) as ListView
-                selected.fill(true)
-                rows.indices.forEach { list.setItemChecked(it, true) }
-            }
+            list = dialog.javaClass.getMethod("getListView").invoke(dialog) as ListView
         }
 
         private fun editor(existing: RuleFormat.Entry?, readOnly: Boolean = false) {
@@ -517,20 +630,7 @@ internal class CustomRulesPage(private val activity: Activity) {
                     setBackgroundResource(background.resourceId)
                 }
             }
-            val header = FrameLayout(activity).apply {
-                val label = TextView(activity).apply {
-                    id = android.R.id.title
-                    text = title
-                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                    val style = resources.getIdentifier("Miuix.AppCompat.TextAppearance.DialogTitle", "style", context.packageName)
-                    if (style != 0) setTextAppearance(style)
-                    isAccessibilityHeading = true
-                }
-                addView(label, FrameLayout.LayoutParams(-1, -2, Gravity.START or Gravity.CENTER_VERTICAL).apply {
-                    marginEnd = dp(48)
-                })
-                addView(close, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.END or Gravity.CENTER_VERTICAL))
-            }
+            val header = ruleHeader(title, close)
             builder.javaClass.getMethod("setCustomTitle", View::class.java).invoke(builder, header)
             val scroll = EditorScrollView(activity).apply { addView(fields) }
             builder.javaClass.getMethod("setView", View::class.java).invoke(builder, scroll)

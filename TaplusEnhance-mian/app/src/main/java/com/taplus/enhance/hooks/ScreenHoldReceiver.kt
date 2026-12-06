@@ -53,7 +53,7 @@ internal object ScreenHoldReceiver {
             L.d("ScreenHold", "system hold received")
             runCatching {
                 fun skipped(reason: String) = L.d("ScreenHold", "system hold skipped: $reason")
-                if (!Config.get(self, Config.SCREEN_HOLD)) return@runCatching skipped("feature disabled")
+                if (Config.globalString(self, Config.SCREEN_HOLD) != "true") return@runCatching skipped("feature disabled")
                 if (!finished.getBoolean(null)) return@runCatching skipped("portal already active")
                 if (Settings.System.getInt(self.contentResolver, ScreenHoldHook.K_ENABLED, 0) != 1) {
                     return@runCatching skipped("system long press disabled")

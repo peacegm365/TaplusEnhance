@@ -29,8 +29,8 @@ object MediaCaptureHook {
 
     /** Register the receiver on the real app context. Called early from ModuleEntry. */
     @Synchronized
-    fun register(ctx: Context) {
-        if (registered) return
+    fun register(ctx: Context, strict: Boolean = false) {
+        if (registration != null) return
         val app = ctx.applicationContext ?: ctx
         try {
             val receiver = object : BroadcastReceiver() {
@@ -50,14 +50,21 @@ object MediaCaptureHook {
                 @Suppress("DEPRECATION")
                 app.registerReceiver(receiver, IntentFilter(ACTION))
             }
-            registered = true
+            registration = app to receiver
             L.i("Media", "receiver registered for $ACTION")
         } catch (t: Throwable) {
+            if (strict) throw t
             L.w("Media", "register failed: ${t.javaClass.simpleName}")
         }
     }
 
-    @Volatile private var registered = false
+    private var registration: Pair<Context, BroadcastReceiver>? = null
+
+    @Synchronized
+    internal fun unregister() {
+        registration?.let { (app, receiver) -> app.unregisterReceiver(receiver) }
+        registration = null
+    }
 
     fun isAnimated(mime: String): Boolean =
         mime.startsWith("video/") || mime == "image/gif" || mime == "image/webp" ||
@@ -65,7 +72,7 @@ object MediaCaptureHook {
 
     /** Read metadata only for an original URI supplied by the host's pick result. */
     internal fun fromHostSource(context: Context, uri: Uri): MediaCapture? =
-        MediaSource.read(context, uri)?.takeUnless { it.mime.startsWith("image/") && !it.animated }
+        MediaSource.read(context, uri)
 
     /** Share the original content URI through the system chooser. */
     fun share(context: Context, media: MediaCapture) {

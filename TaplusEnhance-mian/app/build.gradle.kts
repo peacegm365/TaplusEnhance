@@ -1,3 +1,5 @@
+import java.security.MessageDigest
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -10,7 +12,42 @@ val moduleBaseVersion = "1.0.0"
 val injectedVersionCode = providers.gradleProperty("moduleVersionCode").orNull?.toIntOrNull()
 val injectedVersionName = providers.gradleProperty("moduleVersionName").orNull
 
+// Fingerprint the independently reloadable process groups, not APK version/signing metadata.
+val reloadSources = fileTree("src/main").matching { exclude("**/taplus-reload.properties") }
+val reloadOutput = layout.buildDirectory.dir("generated/reloadResources")
+val generateReloadFingerprints = tasks.register("generateReloadFingerprints") {
+    inputs.files(reloadSources).withPathSensitivity(PathSensitivity.RELATIVE)
+    outputs.dir(reloadOutput)
+    doLast {
+        val base = file("src/main")
+        val sources = reloadSources.files.sortedBy { it.relativeTo(base).invariantSeparatorsPath }
+        fun fingerprint(include: (String) -> Boolean): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            for (source in sources) {
+                val path = source.relativeTo(base).invariantSeparatorsPath
+                if (!include(path)) continue
+                digest.update(path.toByteArray(Charsets.UTF_8))
+                digest.update(0.toByte())
+                digest.update(MessageDigest.getInstance("SHA-256").digest(source.readBytes()))
+            }
+            return digest.digest().joinToString("") { "%02x".format(it) }
+        }
+        fun shared(path: String) = path.endsWith("/Config.kt") || path.endsWith("/Reflect.kt") ||
+            path.endsWith("/Log.kt") || "/xposed/" in path || path.startsWith("resources/META-INF/xposed/")
+        val meta = reloadOutput.get().file("taplus-reload.properties").asFile
+        meta.parentFile.mkdirs()
+        meta.writeText(listOf(
+            "system=" + fingerprint { shared(it) || it.endsWith("/ScreenHoldHook.kt") },
+            "catcher=" + fingerprint { shared(it) || it.endsWith("/CatcherHook.kt") },
+            "portal=" + fingerprint { !it.endsWith("/CatcherHook.kt") },
+        ).joinToString("\n", postfix = "\n"))
+    }
+}
+
+tasks.named("preBuild").configure { dependsOn(generateReloadFingerprints) }
+
 android {
+    sourceSets.getByName("main").resources.directories.add(reloadOutput.get().asFile.absolutePath)
     namespace = "com.taplus.enhance"
     compileSdk {
         version = release(37) { minorApiLevel = 2 }

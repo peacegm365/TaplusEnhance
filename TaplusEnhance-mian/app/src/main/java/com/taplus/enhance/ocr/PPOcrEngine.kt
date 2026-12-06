@@ -2,6 +2,7 @@ package com.taplus.enhance.ocr
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Rect
 import com.taplus.enhance.util.L
 import java.io.File
 
@@ -22,31 +23,47 @@ object PPOcrEngine : OcrEngine {
     @Volatile private var modelDir: String? = null
     @Volatile private var library: Boolean? = null
 
-    override fun available(context: Context): Boolean = supported() && unpack() != null
+    private var nativeLoadFrozen = false
+
+    @Synchronized
+    internal fun freezeNativeLoad(): Boolean {
+        if (library == true) return false
+        nativeLoadFrozen = true
+        return true
+    }
+
+    @Synchronized
+    internal fun resumeNativeLoad() { nativeLoadFrozen = false }
+
+    override fun available(context: Context): Boolean = supported() && unpack(context) != null
 
     /**
      * Lines recognized in the image, or null when the engine is unusable.
      * A single pass on a small crop often misses text (detector resolution), so read
-     * the crop and an upscaled copy and keep the richer result — the same policy the system
-     * engine uses. Retry policy lives inside the engine; callers just get lines.
+     * a small crop again at higher resolution only when the first pass finds nothing.
      */
     override fun read(bitmap: Bitmap, context: Context): List<String>? {
         val source = bitmap.takeIf { !it.isRecycled } ?: return null
-        fun once(image: Bitmap) = recognizeOnce(image, context)
-        val direct = once(source)
-        val scaled = upscale(source)
-        val viaScale = scaled?.let { once(it) }
-        scaled?.recycle()
-        return listOfNotNull(direct, viaScale).maxByOrNull { it.sumOf { line -> line.length } }
+        val direct = recognizeOnce(source, context)
+        // Try a larger detector input only for small images where the first pass found no text.
+        if (direct != null || maxOf(source.width, source.height) >= targetSize(context)) return direct
+        val scaled = upscale(source) ?: return null
+        return try { recognizeOnce(scaled, context) } finally { scaled.recycle() }
     }
 
     /** Raw single-pass recognition, no retry. */
     fun recognizeOnce(bitmap: Bitmap?, context: Context?): List<String>? {
         val source = bitmap?.takeIf { !it.isRecycled } ?: return null
         if (!supported()) return null
-        val dir = unpack()?.absolutePath ?: return null
-        val lines = runCatching { nativeRecognize(source, dir, targetSize(context), "\n") }
-            .onFailure { L.w(TAG, "ppocr failed: ${it.javaClass.simpleName}") }.getOrNull() ?: return null
+        val dir = unpack(context ?: return null)?.absolutePath ?: return null
+        val software = if (source.config == Bitmap.Config.ARGB_8888) source else
+            runCatching { source.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: return null
+        val lines = try {
+            runCatching { nativeRecognize(software, dir, targetSize(context), null) }
+                .onFailure { L.w(TAG, "ppocr failed: ${it.javaClass.simpleName}") }.getOrNull()
+        } finally {
+            if (software !== source) software.recycle()
+        } ?: return null
         return lines.map { it.trim() }.filter { it.isNotBlank() }.takeIf { it.isNotEmpty() }
     }
 
@@ -55,7 +72,8 @@ object PPOcrEngine : OcrEngine {
         bitmap?.let { read(it, context ?: return null) }
 
     /** True when the native library is present; models are checked on first use. */
-    fun supported(): Boolean = library ?: runCatching {
+    @Synchronized
+    fun supported(): Boolean = if (nativeLoadFrozen) false else library ?: runCatching {
         System.loadLibrary("taplus_ocr")
         true
     }.getOrElse {
@@ -86,8 +104,8 @@ object PPOcrEngine : OcrEngine {
      * The module APK is loaded into the host process, so its assets are read as class
      * resources of this class, the same way the built-in rule catalog seeds its database.
      */
-    private fun unpack(): File? = runCatching {
-        val target = File(cacheDir, "$DIRECTORY/v1")
+    @Synchronized private fun unpack(context: Context): File? = runCatching {
+        val target = File(context.cacheDir, "$DIRECTORY/v1")
         if (FILES.all { File(target, it).length() > 0 }) return@runCatching target
         target.deleteRecursively()
         target.mkdirs()
@@ -102,18 +120,31 @@ object PPOcrEngine : OcrEngine {
         target
     }.onFailure { L.w(TAG, "model setup failed: ${it.javaClass.simpleName}") }.getOrNull()
 
-    private val cacheDir: File by lazy {
-        listOf(
-            File(System.getProperty("user.home"), ".taplus-ocr"),
-            File(android.os.Environment.getDownloadCacheDirectory(), "taplus-ocr"),
-            File(System.getProperty("java.io.tmpdir"), "taplus-ocr"),
-        ).firstOrNull { it.isDirectory || it.mkdirs() } ?: File(".")
+
+    internal fun readLocated(bitmap: Bitmap, context: Context): List<Pair<String, Rect>> {
+        if (bitmap.isRecycled || !supported()) return emptyList()
+        val dir = unpack(context)?.absolutePath ?: return emptyList()
+        val bounds = IntArray(200 * 4) // Same line limit as the native detector.
+        val software = if (bitmap.config == Bitmap.Config.ARGB_8888) bitmap else
+            runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: return emptyList()
+        val lines = try {
+            runCatching { nativeRecognize(software, dir, targetSize(context), bounds) }
+                .onFailure { L.w(TAG, "located OCR failed: ${it.javaClass.simpleName}") }
+                .getOrNull()
+        } finally {
+            if (software !== bitmap) software.recycle()
+        } ?: return emptyList()
+        return lines.mapIndexedNotNull { i, line ->
+            val text = line.trim().takeIf { it.isNotEmpty() } ?: return@mapIndexedNotNull null
+            val j = i * 4
+            text to Rect(bounds[j], bounds[j + 1], bounds[j + 2], bounds[j + 3])
+        }
     }
 
     private external fun nativeRecognize(
         bitmap: Bitmap,
         dir: String,
         targetSize: Int,
-        separator: String,
+        bounds: IntArray?,
     ): Array<String>?
 }

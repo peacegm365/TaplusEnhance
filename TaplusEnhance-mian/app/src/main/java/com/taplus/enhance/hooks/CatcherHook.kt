@@ -1,6 +1,7 @@
 package com.taplus.enhance.hooks
 
 import android.content.Context
+import android.os.IInterface
 import android.provider.Settings
 import com.taplus.enhance.config.Config
 import com.taplus.enhance.util.L
@@ -23,7 +24,7 @@ object CatcherHook {
 
         val svc = cl.cls(SVC) ?: run { L.w("Catcher", "$SVC missing"); return }
 
-        val contextField = svc.field("f52b")
+        val contextField = svc.field("b")
         val cfgClass = cl.cls(CFG_A)
         svc.methodsAny("getPageConfig").filter { it.parameterCount == 1 }.forEach { m ->
             api.hook(m).intercept { chain ->
@@ -32,6 +33,11 @@ object CatcherHook {
                 if (!Config.get(ctx, Config.CATCHER_JOBS)) return@intercept chain.proceed()
                 val templates = cfgClass?.let(::armHostJobs).orEmpty()
                 val result = chain.proceed()
+                if (ctx == null || templates.isEmpty() || result == null) {
+                    val token = chain.getArg(0)
+                    L.w("Catcher", "page configuration: package=${token.callNoArgs("getPkgName")} " +
+                        "context=${ctx != null} templates=${templates.size} nativeConfig=${result != null}")
+                }
                 runCatching {
                     val available = templates.ifEmpty { cfgClass?.let(::armHostJobs).orEmpty() }
                     completePageConfig(ctx, chain.getArg(0), m.returnType, result, available)
@@ -77,17 +83,37 @@ object CatcherHook {
         }
     }
 
+    /** Snapshot registrations under the registry's lock, then notify without holding the hub lock. */
+    internal fun refreshInjectedPages(cl: ClassLoader) {
+        runCatching {
+            val hubClass = requireNotNull(cl.cls("w.a"))
+            val hub = hubClass.field("f")?.get(null) ?: return
+            val registry = requireNotNull(hubClass.field("b")?.get(hub))
+            val callbacks = requireNotNull(registry.javaClass.method("c")).invoke(registry) as List<*>
+            val callbackType = requireNotNull(cl.cls("miui.contentcatcher.sdk.injector.IContentDecorateCallback"))
+            val paramType = requireNotNull(cl.cls("miui.contentcatcher.sdk.DecorateContentParam"))
+            val update = requireNotNull(callbackType.method("updateContent", paramType))
+            var notified = 0
+            for (callback in callbacks.filterIsInstance<IInterface>().distinctBy { it.asBinder() }) {
+                runCatching { update.invoke(callback, null) }
+                    .onSuccess { notified++ }
+                    .onFailure { L.w("Catcher", "AES page refresh skipped: ${(it.cause ?: it).javaClass.simpleName}") }
+            }
+            L.i("Catcher", "requested refresh of $notified existing AES page callbacks")
+        }.onFailure { L.w("Catcher", "AES refresh failed: $it") }
+    }
+
     private fun armHostJobs(cfg: Class<*>): List<Any> = runCatching {
-        val instance = cfg.getDeclaredField("f156g").apply { isAccessible = true }.get(null)
+        val instance = cfg.getDeclaredField("g").apply { isAccessible = true }.get(null)
             ?: return emptyList()
-        val jobs = instance.fieldDeep("f159c")?.get(instance) as? Iterable<*> ?: return emptyList()
+        val jobs = instance.fieldDeep("c")?.get(instance) as? Iterable<*> ?: return emptyList()
         buildList {
             for (job in jobs) {
-                if (job == null || job.fieldText("f169b") != Config.HOST) continue
-                val tag = job.fieldText("f170c")
+                if (job == null || job.fieldText("b") != Config.HOST) continue
+                val tag = job.fieldText("c")
                 if (tag != JOB_TEXT && tag != JOB_IMAGE) continue
-                job.fieldDeep("f168a")?.setBoolean(job, true)
-                val features = job.fieldDeep("f174g")?.get(job) as? Iterable<*> ?: continue
+                job.fieldDeep("a")?.setBoolean(job, true)
+                val features = job.fieldDeep("g")?.get(job) as? Iterable<*> ?: continue
                 for (feature in features) {
                     if (feature == null || feature.fieldText("name") !in PICK_FEATURES) continue
                     feature.javaClass.getField("enable").setBoolean(feature, true)
@@ -115,10 +141,18 @@ object CatcherHook {
         for (template in templates) {
             val name = template.fieldText("name") ?: continue
             if (!allowsPage(template, pkg, activity)) continue
-            val existing = features.indexOfFirst { it.fieldText("name") == name }
-            if (existing >= 0 && features[existing].javaClass.getField("enable").getBoolean(features[existing])) continue
-            val fallback = copyFeature(template)
-            if (existing >= 0) features[existing] = fallback else features.add(fallback)
+            val target = template.fieldText("target") ?: continue
+            val job = template.fieldText("jobTag") ?: continue
+            val existing = features.indexOfFirst {
+                it.fieldText("target") == target && it.fieldText("jobTag") == job && it.fieldText("name") == name
+            }
+            if (existing >= 0) {
+                val native = features[existing]
+                if (native.javaClass.getField("enable").getBoolean(native)) continue
+                features[existing] = copyFeature(native, fromTemplate = false)
+            } else {
+                features.add(copyFeature(template, fromTemplate = true))
+            }
             added += name
         }
         if (added.isEmpty()) return original
@@ -137,17 +171,17 @@ object CatcherHook {
         return allowed.isNullOrEmpty() || pkg in allowed || page in allowed
     }
 
-    private fun copyFeature(template: Any): Any {
-        val type = template.javaClass
+    private fun copyFeature(source: Any, fromTemplate: Boolean): Any {
+        val type = source.javaClass
         val copy = type.getConstructor().newInstance()
         for (name in listOf("name", "target", "jobTag")) {
-            type.getField(name).let { it.set(copy, it.get(template)) }
+            type.getField(name).let { it.set(copy, it.get(source)) }
         }
         val params = type.getField("mParams")
-        // reflectioninfo is populated by MIUI for a specific Activity; never reuse it for another page.
-        val fallback = HashMap(params.get(template) as Map<*, *>)
-        fallback.remove("reflectioninfo")
-        params.set(copy, fallback)
+        val copied = HashMap(params.get(source) as Map<*, *>)
+        // Keep native reflection info for this page, but never reuse a template's across pages.
+        if (fromTemplate) copied.remove("reflectioninfo")
+        params.set(copy, copied)
         type.getField("enable").setBoolean(copy, true)
         return copy
     }

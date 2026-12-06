@@ -1,19 +1,33 @@
 package com.taplus.enhance.hooks
 
+import com.taplus.enhance.xposed.HostWorkers
 import com.taplus.enhance.copydirect.joinWrappedWebUrls
+import com.taplus.enhance.copydirect.keepUrlWords
 import com.taplus.enhance.text.TextSegmenter
 import com.taplus.enhance.copydirect.CopyDirectEngine
 import android.content.ContentValues
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.drawable.BitmapDrawable
+import android.view.Gravity
+import androidx.compose.ui.graphics.asAndroidBitmap
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.Build
+import android.content.res.Configuration
+import android.provider.Settings
+import android.view.WindowInsets
+import android.view.WindowManager
 import android.provider.MediaStore
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
+import androidx.core.view.doOnPreDraw
 import android.view.MotionEvent
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 import com.taplus.enhance.popup.PopupWindow
 import com.taplus.enhance.popup.RecommendItem
 import com.taplus.enhance.popup.SheetBus
@@ -51,10 +65,15 @@ object PopupHook {
     private const val SAVE = "com.miui.contentextension.utils.SaveImageUtils"
     private const val IMGREC = "com.miui.contentextension.data.recognition.ImageRecognition"
 
+    /** Host RectScreenshot refuses a frame smaller than this on either side. */
+    private const val MIN_FRAME = 46f
+
     private val main = Handler(Looper.getMainLooper())
     private var popup: PopupWindow? = null
-    private data class ImageSource(val window: Any, val uri: Uri, val bitmap: Bitmap?, val rect: Rect?)
+    private data class ImageSource(val window: Any, val uri: Uri?, val bitmap: Bitmap?, val rect: Rect?, val sampleId: String?)
     private var imageSource: ImageSource? = null
+    private val imageWorker = HostWorkers.Worker()
+    private var imageRequest = 0
     private var exportingImage = false
 
     /** 当前 sheet 对应哪个宿主 MainFloatView 实例（识别回调用它过滤旧会话） */
@@ -86,7 +105,138 @@ object PopupHook {
         }, 6000L)
     }
 
-        private var imageOcrText: Pair<Any, String>? = null
+    private var imageOcrText: Pair<Any, String>? = null
+    private var nativeTextFrame: Pair<Any, Rect?>? = null
+    private fun usesNativeText(window: Any): Boolean {
+        val initial = nativeTextFrame ?: return false
+        return initial.first === window && window.fieldDeep("mPickedRect")?.get(window) == initial.second
+    }
+
+    private var initialFrame: Pair<Any, Rect?>? = null
+    private var hostGesture = false
+    private var touchStartedOnSheet = false
+    private var framePinch: FramePinch? = null
+
+    /** Two-finger scale only: the centre is fixed, so the frame resizes in place. */
+    private class FramePinch(
+        val window: Any, val view: View, val start: Rect, val picked: Rect,
+        val first: Int, val second: Int, val span: Float,
+    ) {
+        var bounds = start
+    }
+
+    private fun pinchFrame(cl: ClassLoader, window: Any, event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        val active = framePinch?.takeIf { it.window === window }
+        if (active != null) {
+            val first = event.findPointerIndex(active.first)
+            val second = event.findPointerIndex(active.second)
+            when (action) {
+                MotionEvent.ACTION_MOVE -> if (first >= 0 && second >= 0) {
+                    val span = hypot(event.getX(first) - event.getX(second), event.getY(first) - event.getY(second))
+                    if (active.span > 0f) {
+                        val next = scaleFrame(active.start, span / active.span, maxW = active.view.width,
+                            maxH = active.view.height)
+                        if (next != active.bounds && drawFrame(active.view, next)) active.bounds = next
+                    }
+                }
+                // Android lifts one finger with POINTER_UP before the final UP. Keep owning
+                // the stream so the last finger cannot drag the frame or overwrite the crop.
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    framePinch = null
+                    hostGesture = false
+                    touchStartedOnSheet = false
+                    val card = window.fieldDeep("mRecognitionCard")?.get(window)
+                    if (action == MotionEvent.ACTION_CANCEL || active.bounds == active.picked ||
+                        card == null ||
+                        !OcrFallbackHook.applyFrame(cl, window, card, active.picked, active.bounds)) {
+                        drawFrame(active.view, active.picked)
+                    } else {
+                        recognizedBitmap = null
+                        clearAnimatedImage()
+                        SheetBus.model.bitmap = PopupWindow.toImageBitmap(hostBitmap(cl))
+                        recognizeInitialImage(cl)
+                    }
+                }
+            }
+            return true
+        }
+        if (action != MotionEvent.ACTION_POINTER_DOWN || event.pointerCount != 2) return false
+        val view = window.fieldDeep("mScreenshotView")?.get(window) as? View ?: return false
+        val picked = window.fieldDeep("mPickedRect")?.get(window) as? Rect ?: return false
+        val shape = view.fieldDeep("shape")?.get(view) ?: return false
+        val rect = shape.javaClass.methodAny("getSelectionRect")?.invoke(shape) as? Rect ?: return false
+        val span = hypot(event.getX(0) - event.getX(1), event.getY(0) - event.getY(1))
+        if (!view.isShown || picked.isEmpty || rect.isEmpty || span <= 0f) return false
+        framePinch = FramePinch(window, view, Rect(rect), Rect(picked),
+            event.getPointerId(0), event.getPointerId(1), span)
+        return true
+    }
+
+    private fun scaleFrame(rect: Rect, scale: Float, maxW: Int, maxH: Int): Rect {
+        if (maxW <= 0 || maxH <= 0 || !scale.isFinite() || rect.isEmpty) return rect
+        val largest = minOf(maxW.toFloat() / rect.width(), maxH.toFloat() / rect.height())
+        val smallest = minOf(largest, maxOf(MIN_FRAME / rect.width(), MIN_FRAME / rect.height()))
+        val factor = scale.coerceIn(smallest, largest)
+        val w = (rect.width() * factor).roundToInt().coerceIn(1, maxW)
+        val h = (rect.height() * factor).roundToInt().coerceIn(1, maxH)
+        val x = (rect.exactCenterX() - w / 2f).roundToInt().coerceIn(0, maxW - w)
+        val y = (rect.exactCenterY() - h / 2f).roundToInt().coerceIn(0, maxH - h)
+        return Rect(x, y, x + w, y + h)
+    }
+
+    private fun drawFrame(view: View, bounds: Rect): Boolean = runCatching {
+        // Resize the existing shape so each pinch step doesn't allocate a full-screen mask bitmap.
+        val shape = view.fieldDeep("shape")?.get(view) ?: return false
+        val rect = shape.javaClass.methodAny("getSelectionRect")?.invoke(shape) as? Rect ?: return false
+        rect.set(bounds)
+        view.invalidate()
+        true
+    }.getOrDefault(false)
+
+    internal fun applyInitialText(cl: ClassLoader, window: Any, bounds: Rect, text: String) {
+        if (sheetFor !== window || SheetBus.model.closing || initialFrame?.first !== window) return
+        if (!updateInitialFrame(cl, window, bounds)) return
+        imageOcrText = window to text
+        SheetBus.model.text = text
+        endLoading(window, emptyList())
+    }
+
+    internal fun applyInitialPicture(cl: ClassLoader, window: Any, bounds: Rect) {
+        if (sheetFor !== window || SheetBus.model.closing || initialFrame?.first !== window) return
+        if (!updateInitialFrame(cl, window, bounds)) return
+        SheetBus.model.imageMode = true
+        recognizeInitialImage(cl)
+    }
+
+    private fun updateInitialFrame(cl: ClassLoader, window: Any, bounds: Rect): Boolean {
+        val initial = initialFrame?.second ?: return false
+        val card = window.fieldDeep("mRecognitionCard")?.get(window) ?: return false
+        return OcrFallbackHook.applyFrame(cl, window, card, initial, bounds)
+    }
+
+    private var recognizedBitmap: Bitmap? = null
+    private fun recognizeInitialImage(cl: ClassLoader, retry: Boolean = false) {
+        val window = sheetFor ?: return
+        if (usesNativeText(window)) return
+        val model = SheetBus.model
+        val input = model.bitmap?.asAndroidBitmap()?.takeUnless { it.isRecycled } ?: return
+        if (!retry && recognizedBitmap === input) return
+        val ctx = Runtime.ctx() ?: return
+        recognizedBitmap = input
+        val request = ++imageRequest
+        beginLoading()
+        imageWorker.execute {
+            val raw = OcrFallbackHook.readDisplayedImage(input, ctx, cl)
+            main.post {
+                if (request != imageRequest || sheetFor !== window || model.closing ||
+                    model.bitmap?.asAndroidBitmap() !== input) return@post
+                imageOcrText = window to raw
+                model.text = raw
+                endLoading(window, emptyList())
+            }
+        }
+    }
 
     /**
      * Segments with our own splitter, which keeps a link or a code run in one chip.
@@ -95,13 +245,12 @@ object PopupHook {
      */
     private fun segment(source: String?, hostWords: List<String>): List<String> {
         val raw = source.orEmpty()
-        if (raw.isEmpty()) return hostWords
+        if (raw.isBlank()) return keepUrlWords(null, hostWords)
         // OCR breaks a link with spaces inside one line; rejoin it before splitting so the
         // link stays a single chip and copies back as one URL.
         val text = runCatching { joinWrappedWebUrls(raw) }.getOrDefault(raw)
         val pieces = runCatching { TextSegmenter.segment(text) }.getOrNull().orEmpty()
-        if (pieces.isEmpty()) return hostWords
-        return pieces.map { it.text }
+        return if (pieces.isEmpty()) keepUrlWords(text, hostWords) else keepUrlWords(null, pieces.map { it.text })
     }
 
     /** 识别结束：只有当前会话的加载会被结束。 */
@@ -119,9 +268,83 @@ object PopupHook {
         }
     }
 
+    private fun gestureNavPortrait(window: Any?): Boolean {
+        val ctx = window?.fieldDeep("mContext")?.get(window) as? android.content.Context ?: return false
+        return ctx.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT &&
+            Settings.Global.getInt(ctx.contentResolver, "force_fsg_nav_bar", 0) == 1
+    }
+
+    internal fun reloadBlockReason(cl: ClassLoader): String? {
+        val service = cl.cls(SVC)
+        if (popup?.isVisible() == true || service?.field("sIsTaskFinished")?.getBoolean(null) == false ||
+            service?.field("sIsMainFloatViewShowing")?.getBoolean(null) == true ||
+            service?.field("sIsClipboardViewShowing")?.getBoolean(null) == true) return "close the portal popup first"
+        if (exportingImage) return "image export is still running"
+        if (pendingTranslations.isNotEmpty()) return "translation is still running"
+        return null
+    }
+
+    internal fun retire() {
+        main.removeCallbacksAndMessages(null)
+        removeSheet()
+        imageSource = null
+        SheetBus.onUiAction = {}
+    }
+
     fun install(api: XposedInterface, cl: ClassLoader) {
         val mainFloat = cl.cls(MAIN_FLOAT) ?: run {
             FLog.w("Init", "MainFloat missing"); return
+        }
+
+        // Extend only the main portal window behind the gesture bar; leave SystemUI visible.
+        mainFloat.methodAny("initWindow")?.let { method ->
+            api.hook(method).intercept { chain ->
+                val result = chain.proceed()
+                runCatching {
+                    val window = chain.getThisObject()
+                    if (gestureNavPortrait(window)) {
+                        val params = window?.fieldDeep("wmParams")?.get(window) as? WindowManager.LayoutParams
+                            ?: return@runCatching
+                        if (Build.VERSION.SDK_INT >= 30) {
+                            // Explicit fit-inset types replace the host's legacy LAYOUT_FULLSCREEN
+                            // behavior. Keep the screenshot origin at the top of the display.
+                            val bars = WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars()
+                            params.setFitInsetsTypes(params.fitInsetsTypes and bars.inv())
+                        } else {
+                            @Suppress("DEPRECATION")
+                            params.systemUiVisibility = params.systemUiVisibility or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        }
+                    }
+                }.onFailure { L.w("Popup", "gesture navigation insets: ${it.message}") }
+                result
+            }
+        }
+        mainFloat.methodAny("addNavBarDimToWindow")?.let { method ->
+            api.hook(method).intercept { chain ->
+                if (runCatching { gestureNavPortrait(chain.getThisObject()) }.getOrDefault(false)) null
+                else chain.proceed()
+            }
+        }
+
+        // The host crops off the bottom of the screenshot before setting it as a
+        // FILL background. Immersion makes the view taller, not the bitmap.
+        // Keep one bitmap pixel per view pixel, as RectFactory uses that mapping for crops.
+        mainFloat.methodAny("initScreenshotView")?.let { method ->
+            api.hook(method).intercept { chain ->
+                val result = chain.proceed()
+                runCatching {
+                    val window = chain.getThisObject()
+                    if (gestureNavPortrait(window)) {
+                        val view = window?.fieldDeep("mScreenshotView")?.get(window) as? View
+                            ?: return@runCatching
+                        val background = view.background as? BitmapDrawable ?: return@runCatching
+                        background.setTargetDensity(background.bitmap.density)
+                        background.gravity = Gravity.TOP or Gravity.LEFT
+                        view.invalidate()
+                    }
+                }.onFailure { L.w("Popup", "screenshot pixel alignment: ${it.message}") }
+                result
+            }
         }
 
         // 宿主同时创建气泡和大卡片窗口；在大卡片窗口挂载后预组合，
@@ -132,9 +355,12 @@ object PopupHook {
                 val self = chain.getThisObject()
                 main.post {
                     val root = self?.fieldDeep("mMainView")?.get(self) as? ViewGroup
-                    if (root != null && popup == null) {
-                        val candidate = PopupWindow()
-                        if (candidate.prepare(root)) popup = candidate
+                    if (!Runtime.retired && self != null && root != null && root.isAttachedToWindow) {
+                        if (popup == null) {
+                            val candidate = PopupWindow()
+                            if (candidate.prepare(root)) popup = candidate
+                        }
+                        watchNativeExpansion(cl, self, root)
                     }
                 }
                 result
@@ -169,21 +395,21 @@ object PopupHook {
         val imageWindowField = service?.field("mMainFloatView")
         service?.methodAny("startPickImageTask")?.let { method ->
             api.hook(method).intercept { chain ->
-                val raw = runCatching {
+                val bundle = runCatching {
                     val pick = pickField?.get(null) ?: return@runCatching null
                     val params = pick.javaClass.getMethod("getParams", String::class.java)
                         .invoke(pick, "image_pick") as? Map<*, *>
-                    val bundle = params?.get("image_pick_mode") as? android.os.Bundle ?: return@runCatching null
-                    bundle.getString("imgUrl").also { url ->
-                        if (url.isNullOrBlank()) L.i("AnimatedImage", "capture supplied no original image URI; using bitmap")
-                    }
+                    params?.get("image_pick_mode") as? android.os.Bundle
                 }.getOrNull()
+                val uri = bundle?.getString("imgUrl")?.let(AnimatedImageExport::source)
+                val captured = (bundle?.getParcelable("viewBitmap") as? Bitmap)
+                    ?: uri?.let { hostBitmap(cl) }
                 val result = chain.proceed()
                 imageSource = runCatching {
-                    val uri = raw?.let(AnimatedImageExport::source) ?: return@runCatching null
+                    if (uri == null && captured == null) return@runCatching null
                     val window = imageWindowField?.get(chain.getThisObject()) ?: return@runCatching null
                     val rect = (window.fieldDeep("mPickedRect")?.get(window) as? Rect)?.let { Rect(it) }
-                    ImageSource(window, uri, hostBitmap(cl), rect)
+                    ImageSource(window, uri, captured, rect, bundle?.getString(ViewGifCapture.PICK_ID))
                 }.getOrNull()
                 result
             }
@@ -197,7 +423,8 @@ object PopupHook {
                 val result = chain.proceed()
                 val self = chain.getThisObject()
                 FLog.w("Popup", "showMainFloat isText=$isText")
-                main.post { present(cl, self, isText) }
+                if (Looper.myLooper() === main.looper) present(cl, self, isText)
+                else main.post { present(cl, self, isText) }
                 result
             }
         } else FLog.w("Init", "showMainFloat missing")
@@ -212,8 +439,39 @@ object PopupHook {
             api.hook(m).intercept { chain ->
                 val event = chain.arg(0) as? MotionEvent
                 val p = popup
-                if (event == null || p == null || !p.isVisible()) chain.proceed()
-                else if (p.isCollapsed() || p.contains(event.rawX, event.rawY)) false
+                val window = chain.getThisObject()
+                if (event == null || window == null || window !== sheetFor || p == null || !p.isVisible()) {
+                    return@intercept chain.proceed()
+                }
+                if (SheetBus.model.closing) return@intercept true
+                if (pinchFrame(cl, window, event)) return@intercept true
+                val action = event.actionMasked
+                if (action == MotionEvent.ACTION_DOWN) {
+                    touchStartedOnSheet = p.contains(event.rawX, event.rawY)
+                    // A drag that starts on the host crop frame stays with the screenshot view.
+                    hostGesture = !touchStartedOnSheet && inSelectionFrame(event.rawX, event.rawY)
+                }
+                if (hostGesture) {
+                    val view = window.fieldDeep("mScreenshotView")?.get(window) as? View
+                    val consumed = view != null && runCatching {
+                        val origin = IntArray(2)
+                        view.getLocationOnScreen(origin)
+                        val local = MotionEvent.obtain(event)
+                        try {
+                            local.offsetLocation(event.rawX - origin[0] - event.x, event.rawY - origin[1] - event.y)
+                            view.dispatchTouchEvent(local)
+                        } finally {
+                            local.recycle()
+                        }
+                    }.getOrDefault(false)
+                    if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) hostGesture = false
+                    return@intercept consumed
+                }
+                if (touchStartedOnSheet) {
+                    if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) touchStartedOnSheet = false
+                    return@intercept false
+                }
+                if (p.isCollapsed() || p.contains(event.rawX, event.rawY)) false
                 else if (doublePressMode()) chain.proceed()
                 else if (event.actionMasked != MotionEvent.ACTION_DOWN) chain.proceed()
                 else if (inSelectionFrame(event.rawX, event.rawY)) false
@@ -231,17 +489,14 @@ object PopupHook {
 
         // Local image OCR exposes the original text before the host splits it into WordBeans.
         cl.cls(IMGREC)?.let { imageRecognition ->
-            imageRecognition.methodAny("doImageRecognize")?.let { method ->
-                api.hook(method).intercept { chain ->
-                    imageOcrText = null
-                    chain.proceed()
-                }
-            }
             imageRecognition.methodAny("processOcrResult")?.let { method ->
                 api.hook(method).intercept { chain ->
                     val window = sheetFor
                     val raw = chain.getArg(1) as? String
-                    if (window != null && !raw.isNullOrBlank()) imageOcrText = window to raw
+                    if (window != null && !usesNativeText(window) && recognizedBitmap == null && !raw.isNullOrBlank()) {
+                        imageOcrText = window to raw
+                        endLoading(window, emptyList())
+                    }
                     chain.proceed()
                 }
             }
@@ -329,8 +584,14 @@ object PopupHook {
                 main.postDelayed({
                     val bmp = hostBitmap(cl)
                     if (bmp != null) {
+                        val source = imageSource
+                        val window = sheetFor
+                        if (window != null && source?.window === window &&
+                            (window.fieldDeep("mPickedRect")?.get(window) != source.rect ||
+                                (source.bitmap != null && source.bitmap !== bmp))) clearAnimatedImage()
                         SheetBus.model.bitmap = PopupWindow.toImageBitmap(bmp)
                         SheetBus.model.imageLoading = false
+                        if (SheetBus.model.imageMode || SheetBus.model.text.isNullOrBlank() || recognizedBitmap != null) recognizeInitialImage(cl)
                         FLog.w("Popup", "image refresh ${bmp.width}x${bmp.height}")
                     }
                 }, 120L)
@@ -338,26 +599,36 @@ object PopupHook {
             }
         }
 
-        // 宿主收尾（点卡片外、返回键等都会走 hideMainFloatView）→ 我们的卡片同步播下滑动画
-        mainFloat.methodsAny("hideMainFloatView").forEach { m ->
-            api.hook(m).intercept { chain ->
-                if (popup != null) SheetBus.model.closing = true
-                chain.proceed()
+        // Keep the host window attached until our blurred exit has fully left the screen.
+        mainFloat.methodsAny("hideMainFloatView").forEach { method ->
+            api.hook(method).intercept { chain ->
+                val window = chain.getThisObject()
+                val p = popup
+                if (Looper.myLooper() === main.looper && window === sheetFor && p != null &&
+                    dismiss(p) { method.invoke(window) }) null else chain.proceed()
             }
         }
 
-        // 5) 宿主收尾 → 关掉我们的 sheet
         mainFloat.methodsAny("onDestroy").forEach { m ->
             api.hook(m).intercept { chain ->
-                if (imageSource?.window === chain.getThisObject()) imageSource = null
-                main.post { dismiss() }
+                val window = chain.getThisObject()
+                if (imageSource?.window === window) imageSource = null
+                val p = popup
+                if (p != null && (window === sheetFor || p.hasParent(window?.fieldDeep("mMainView")?.get(window)))) {
+                    if (Looper.myLooper() === main.looper) removeSheet()
+                    else main.post { if (popup === p) removeSheet() }
+                }
                 chain.proceed()
             }
         }
-        cl.cls(SVC)?.methodsAny("cancelTask")?.forEach { m ->
-            api.hook(m).intercept { chain ->
-                main.post { dismiss() }
-                chain.proceed()
+        service?.method("cancelTask")?.let { method ->
+            api.hook(method).intercept { chain ->
+                val self = chain.getThisObject()
+                val p = popup
+                val window = sheetFor
+                if (Looper.myLooper() === main.looper && window != null && p != null &&
+                    self === window.fieldDeep("mService")?.get(window) &&
+                    dismiss(p) { method.invoke(self) }) null else chain.proceed()
             }
         }
 
@@ -367,30 +638,86 @@ object PopupHook {
 
     // --------------------------------------------------------------- present
 
+    // Observe the host's actual expansion too: a native call site can bypass showMainFloat's hook.
+    private fun watchNativeExpansion(cl: ClassLoader, window: Any, root: ViewGroup) {
+        val service = cl.cls(SVC)?.field("sIsMainFloatViewShowing") ?: return
+        val card = window.fieldDeep("mRecognitionCard")?.get(window) ?: return
+        val textMode = card.javaClass.method("isCurrentInTextMode") ?: return
+        val tree = root.viewTreeObserver
+        val listener = object : ViewTreeObserver.OnPreDrawListener, View.OnAttachStateChangeListener {
+            private fun remove() {
+                if (tree.isAlive) tree.removeOnPreDrawListener(this)
+                root.removeOnAttachStateChangeListener(this)
+            }
+
+            override fun onPreDraw(): Boolean {
+                if (Runtime.retired || (sheetFor === window && popup?.isVisible() == true)) {
+                    remove()
+                } else if (root.isShown && service.getBoolean(null)) {
+                    remove()
+                    runCatching { present(cl, window, textMode.invoke(card) == true) }
+                        .onFailure { L.w("Popup", "native expansion fallback failed: $it") }
+                }
+                return true
+            }
+
+            override fun onViewAttachedToWindow(v: View) = Unit
+            override fun onViewDetachedFromWindow(v: View) = remove()
+        }
+        tree.addOnPreDrawListener(listener)
+        root.addOnAttachStateChangeListener(listener)
+    }
+
     private fun present(cl: ClassLoader, self: Any?, isText: Boolean) {
+        if (Runtime.retired || (self != null && sheetFor === self && popup?.isVisible() == true)) return
         val ctx = Runtime.ctx() ?: run { FLog.w("Popup", "no ctx"); return }
+        val root = self?.fieldDeep("mMainView")?.get(self) as? ViewGroup ?: return
+        // A preloaded sheet belongs to its original window, never to the next native pick.
+        popup?.takeUnless { it.hasParent(root) }?.let { removeSheet() }
         lastMainFloat = self
         sheetFor = self
-        val root = self?.fieldDeep("mMainView")?.get(self) as? ViewGroup ?: return
 
         val model = SheetBus.model
+        val nativeBounds = if (!isText) runCatching {
+            val pick = cl.cls(SVC)?.field("mCatcherResult")?.get(null) ?: return@runCatching null
+            val params = pick.javaClass.getMethod("getParams", String::class.java)
+                .invoke(pick, "image_pick") as? Map<*, *>
+            val bundle = params?.get("image_pick_mode") as? android.os.Bundle ?: return@runCatching null
+            if (!bundle.containsKey("viewBitmap") && bundle.getString("imgUrl").isNullOrBlank()) return@runCatching null
+            val bounds = OcrFallbackHook.nativeImageBounds(self, pick, bundle, ctx) ?: return@runCatching null
+            val field = self.fieldDeep("mPickedRect") ?: return@runCatching null
+            if (field.get(self) == bounds) return@runCatching null
+            field.set(self, Rect(bounds))
+            bounds
+        }.onFailure { L.w("Popup", "native image bounds unavailable: $it") }.getOrNull() else null
+        // Keep the initial bounds so late OCR cannot override a frame the user moved.
+        initialFrame = self to (self.fieldDeep("mPickedRect")?.get(self) as? Rect)?.let { Rect(it) }
         // OCR can move the initial frame before showMainFloat; only later edits invalidate the source.
         imageSource?.takeIf { it.window === self }?.let { source ->
             val initialRect = (self.fieldDeep("mPickedRect")?.get(self) as? Rect)?.let { Rect(it) }
             imageSource = source.copy(rect = initialRect)
         }
+        nativeTextFrame = null; imageOcrText = null; imageRequest++
         model.imageMode = !isText
         model.canRetry = false
-        val originalUri = imageSource?.takeIf { it.window === self }?.uri
-        if (originalUri != null) {
-            Thread {
-                val media = MediaCaptureHook.fromHostSource(ctx, originalUri)
-                if (media != null) main.post {
-                    if (sheetFor === self && SheetBus.model === model && !model.closing && model.media == null) {
-                        model.media = media
+        val source = imageSource?.takeIf { it.window === self }
+        val originalUri = source?.uri
+        if (source != null && (originalUri != null || source.sampleId != null)) {
+            imageWorker.execute {
+                val animation = originalUri?.let { AnimatedImageExport.preview(ctx, it) }
+                    ?: source.sampleId?.let(ViewGifCapture::await)?.let { AnimatedImageExport.preview(ctx, it) }
+                val media = originalUri?.let { MediaCaptureHook.fromHostSource(ctx, it) }
+                main.post {
+                    if (sheetFor !== self || SheetBus.model !== model || model.closing ||
+                        imageSource !== source || self.fieldDeep("mPickedRect")?.get(self) != source.rect ||
+                        (source.bitmap != null && source.bitmap !== hostBitmap(cl))) {
+                        animation?.file?.delete()
+                        return@post
                     }
+                    if (media != null && model.media == null) model.media = media
+                    if (animation != null) model.animatedImage = animation
                 }
-            }.start()
+            }
         }
 
         if (isText) {
@@ -400,14 +727,8 @@ object PopupHook {
                 svc?.field(if (clipboardMode) "sClipboardContent" else "sContent")?.get(null) as? String
             }.getOrNull().orEmpty()
             model.text = text
-            val cache = cl.cls("com.miui.contentextension.data.recognition.TextRecommendationUtils")
-            val cachedText = runCatching { cache?.field("sLastSegmentPassage")?.get(null) as? String }.getOrNull()
-            val cachedWords = if (model.words.isEmpty() && cachedText == text && text.isNotEmpty()) runCatching {
-                (cache?.field("sSegmentResult")?.get(null) as? List<*>)?.mapNotNull { bean ->
-                    bean?.javaClass?.getMethod("getWord")?.invoke(bean) as? String
-                }
-            }.getOrNull() else null
-            if (model.words.isEmpty()) model.setWords(segment(text, cachedWords.orEmpty()))
+            if (text.isNotBlank()) nativeTextFrame = initialFrame
+            if (text.isNotBlank()) model.setWords(segment(text, emptyList()))
             model.bitmap = PopupWindow.toImageBitmap(hostBitmap(cl))
             val needLoading = model.words.isEmpty() && text.isNotEmpty()
             model.loading = needLoading
@@ -430,10 +751,29 @@ object PopupHook {
         val p = popup ?: PopupWindow().also { popup = it }
         if (p.show(root)) {
             hideHostCard(self)
+            // RectFactory is shared, but it is the screenshot view's own shape that is drawn.
+            // Check once after the host's posted clear/initialization, not during a drag.
+            root.doOnPreDraw {
+                if (sheetFor === self && !model.closing) runCatching {
+                    val view = self.fieldDeep("mScreenshotView")?.get(self) as? View ?: return@runCatching
+                    val shapeField = view.fieldDeep("shape") ?: return@runCatching
+                    val drawn = shapeField.get(view)
+                    if (nativeBounds == null && drawn != null && (drawn.javaClass.methodAny("getSelectionRect")?.invoke(drawn) as? Rect)?.isEmpty == false) return@runCatching
+                    val bounds = self.fieldDeep("mPickedRect")?.get(self) as? Rect ?: return@runCatching
+                    val rect = Rect(bounds)
+                    if (!rect.intersect(0, 0, view.width, view.height)) return@runCatching
+                    val factory = self.fieldDeep("mShapeFactory")?.get(self) ?: return@runCatching
+                    factory.javaClass.methodAny("notifyShapeChanged")?.invoke(factory, rect, view)
+                }
+            }
+            if (!isText || model.text.isNullOrBlank() || imageSource?.window === self) main.post {
+                if (sheetFor === self && !model.closing) recognizeInitialImage(cl)
+            }
             main.postDelayed({ if (lastMainFloat === self) {
                 val bmp = hostBitmap(cl)
                 SheetBus.model.bitmap = PopupWindow.toImageBitmap(bmp)
                 SheetBus.model.imageLoading = false
+                if (!isText || model.text.isNullOrBlank() || imageSource?.window === self) recognizeInitialImage(cl)
             } }, 250L)
         } else {
             FLog.w("Popup", "show failed; keeping host card")
@@ -453,18 +793,36 @@ object PopupHook {
         }
     }
 
-    private fun dismiss() {
-        // 卡片正在退场时等 View 层动画播完再移除视图，避免突然消失
-        val p = popup ?: return
-        p.slideOutThen { if (popup === p) removeSheet() }
+    private fun dismiss(p: PopupWindow, finishHost: () -> Unit): Boolean {
+        SheetBus.model.closing = true
+        return p.slideOutThen {
+            if (popup === p) {
+                removeSheet()
+                finishHost()
+            }
+        }
+    }
+
+    private fun clearAnimatedImage() {
+        val model = SheetBus.model
+        model.animatedImage?.file?.delete()
+        model.animatedImage = null
     }
 
     private fun removeSheet() {
         popup?.hide()
+        clearAnimatedImage()
         popup = null
         lastMainFloat = null
         sheetFor = null
+        recognizedBitmap = null
         imageOcrText = null
+        framePinch = null
+        hostGesture = false
+        touchStartedOnSheet = false
+        initialFrame = null
+        nativeTextFrame = null
+        imageRequest++
         loadingToken++
         SheetBus.model = com.taplus.enhance.popup.SheetModel()
     }
@@ -484,7 +842,6 @@ object PopupHook {
                     FLog.w("Popup", "close hideMainFloatView: ${it.message}")
                     cancelTask(cl)
                 }
-                dismiss()
             }
 
             action == "copy" -> invoke(
@@ -502,7 +859,6 @@ object PopupHook {
             action == "share" -> {
                 shareText(ctx, model.selectedText().ifEmpty { model.text.orEmpty() })
                 cancelTask(cl)
-                dismiss()
             }
 
             action == "shareImage" || action == "save" -> exportImage(cl, ctx, share = action == "shareImage")
@@ -511,11 +867,7 @@ object PopupHook {
                 model.loading = true
                 // 重试前先重置本地 OCR 引擎（卡死的 binder 单例），否则重试还是会卡住
                 OcrFallbackHook.resetLocalOcr(cl)
-                beginLoading()
-                runCatching {
-                    cl.cls(IMGREC)?.methodsAny("doImageRecognize")?.firstOrNull()
-                        ?.invoke(null, hostBitmap(cl))
-                }.onFailure { FLog.w("Popup", "retry: ${it.message}") }
+                recognizeInitialImage(cl, retry = true)
             }
 
 
@@ -529,7 +881,6 @@ object PopupHook {
                 val media = model.media ?: return
                 MediaCaptureHook.share(ctx, media)
                 cancelTask(cl)
-                dismiss()
             }
 
             action.startsWith("word:") ->
@@ -576,19 +927,23 @@ object PopupHook {
         }.getOrDefault(false)
         if (viaAi) {
             cancelTask(cl)
-            dismiss()
             return
         }
         runCatching {
             val obs = stringObserver(cl, ctx, "translate")
-            cl.cls(THIRD)?.methodsAny("doTextTranslate")?.firstOrNull()?.invoke(null, words, obs)
+            val translate = cl.cls(THIRD)?.methodsAny("doTextTranslate")?.firstOrNull() ?: return
+            if (obs != null) pendingTranslations.add(obs)
+            try { translate.invoke(null, words, obs) }
+            catch (t: Throwable) {
+                if (obs != null) pendingTranslations.remove(obs)
+                throw t
+            }
         }.onFailure { FLog.w("Popup", "translate: ${it.message}") }
     }
 
     private fun scan(cl: ClassLoader, ctx: android.content.Context, code: Int) {
         if (ImageScanAction.launch(ctx, code) { hostBitmap(cl) }) {
             cancelTask(cl)
-            dismiss()
         }
     }
 
@@ -605,7 +960,6 @@ object PopupHook {
             FLog.w("Popup", "rec opened")
         }.onFailure { FLog.w("Popup", "rec: ${it.message}") }
         cancelTask(cl)
-        dismiss()
     }
 
     // ------------------------------------------------------------- host data
@@ -635,19 +989,21 @@ object PopupHook {
         android.provider.Settings.System.getInt(ctx.contentResolver, "support_long_press_mode", 1) == 2
     }.getOrDefault(false)
 
-    /** 触点是否落在宿主选框上（含四周把手余量）：是就不算「点外面」，交给宿主拖框处理 */
-    private fun inSelectionFrame(rawX: Float, rawY: Float): Boolean {
-        val rect = runCatching {
-            val factory = Class.forName("com.miui.contentextension.screenshot.partial.RectFactory")
-            val instance = factory.getMethod("getInstance").invoke(null)
-            instance.javaClass.getMethod("getTrimmingFrame").invoke(instance) as? android.graphics.Rect
-        }.getOrNull() ?: return false
-        if (rect == null || rect.isEmpty) return false
-        val density = Runtime.ctx()?.resources?.displayMetrics?.density ?: 3f
-        val handle = 36f * density
-        return rawX >= rect.left - handle && rawX <= rect.right + handle &&
-            rawY >= rect.top - handle && rawY <= rect.bottom + handle
+    private fun withFrameHandle(view: View, rect: Rect, x: Float, y: Float): Boolean {
+        val handle = 36f * view.resources.displayMetrics.density
+        return x >= rect.left - handle && x <= rect.right + handle &&
+            y >= rect.top - handle && y <= rect.bottom + handle
     }
+
+    /** 触点是否落在宿主选框上（含四周把手余量）：是就不算「点外面」，交给宿主拖框处理 */
+    private fun inSelectionFrame(rawX: Float, rawY: Float): Boolean = runCatching {
+        val window = sheetFor ?: return false
+        val view = window.fieldDeep("mScreenshotView")?.get(window) as? View ?: return false
+        val rect = window.fieldDeep("mPickedRect")?.get(window) as? Rect ?: return false
+        val origin = IntArray(2)
+        view.getLocationOnScreen(origin)
+        view.isShown && !rect.isEmpty && withFrameHandle(view, rect, rawX - origin[0], rawY - origin[1])
+    }.getOrDefault(false)
 
     private fun cancelTask(cl: ClassLoader) {
         runCatching {
@@ -679,20 +1035,23 @@ object PopupHook {
                     arrayOf(android.content.Context::class.java, Integer.TYPE, Integer.TYPE), ctx, bmp.width, bmp.height)
             }
         }
-        fun close() { cancelTask(cl); dismiss() }
+        fun close() { cancelTask(cl) }
         val source = imageSource
+        val uri = source?.uri
+        val animation = SheetBus.model.animatedImage
         val bitmap = hostBitmap(cl)
         val rect = window.fieldDeep("mPickedRect")?.get(window) as? Rect
-        if (source == null || source.window !== window || source.rect != rect ||
+        if (source == null || (uri == null && animation == null) || source.window !== window || source.rect != rect ||
             (source.bitmap != null && source.bitmap !== bitmap)) {
             fallback()
             close()
             return
         }
-        exportingImage = true
         val model = SheetBus.model
-        Thread {
-            val output = AnimatedImageExport.export(ctx, source.uri)
+        exportingImage = true
+        imageWorker.execute {
+            val output = if (animation != null) AnimatedImageExport.export(ctx, animation)
+                else uri?.let { AnimatedImageExport.export(ctx, it) }
             main.post {
                 exportingImage = false
                 if (lastMainFloat !== window || SheetBus.model !== model || model.closing ||
@@ -700,16 +1059,21 @@ object PopupHook {
                     output?.let { runCatching { ctx.contentResolver.delete(it.uri, null, null) } }
                     return@post
                 }
+                if (output == null && animation != null) {
+                    android.widget.Toast.makeText(ctx, "动图导出失败", android.widget.Toast.LENGTH_SHORT).show()
+                    return@post
+                }
                 if (output == null) fallback()
                 else if (share) shareImageUri(ctx, output.uri, output.mime)
                 else android.widget.Toast.makeText(ctx, when {
                     output.mime.startsWith("video/") -> "已保存原始视频"
+                    animation?.sampled == true -> "已保存 GIF"
                     output.animated -> "已保存原始动图"
                     else -> "已保存原图"
                 }, android.widget.Toast.LENGTH_SHORT).show()
                 close()
             }
-        }.start()
+        }
     }
 
     /** 图片分享：把宿主当前位图写进 MediaStore， uri 交给系统分享面板。 */
@@ -753,11 +1117,15 @@ object PopupHook {
             .onFailure { FLog.w("Popup", "$name: ${it.message}") }
     }
 
+    private val pendingTranslations = java.util.concurrent.ConcurrentHashMap.newKeySet<Any>()
+
     /** 宿主 Observer：模块不带 rxjava，用动态代理实现接口，拿到 url 就开浏览器。 */
     private fun stringObserver(cl: ClassLoader, ctx: android.content.Context, kind: String): Any? {
         val iface = runCatching { Class.forName("io.reactivex.Observer", false, cl) }.getOrNull() ?: return null
-        return java.lang.reflect.Proxy.newProxyInstance(iface.classLoader, arrayOf(iface)) { _, method, args ->
+        return java.lang.reflect.Proxy.newProxyInstance(iface.classLoader, arrayOf(iface)) { self, method, args ->
             when (method.name) {
+                "hashCode" -> return@newProxyInstance System.identityHashCode(self)
+                "equals" -> return@newProxyInstance self === args?.firstOrNull()
                 "onNext" -> {
                     val url = args?.getOrNull(0) as? String
                     if (!url.isNullOrEmpty()) {
@@ -771,7 +1139,10 @@ object PopupHook {
                         }.onFailure { FLog.w("Popup", "$kind open: ${it.message}") }
                     }
                 }
-                "onError" -> FLog.w("Popup", "$kind error")
+                "onError", "onComplete" -> {
+                    pendingTranslations.remove(self)
+                    if (method.name == "onError") FLog.w("Popup", "$kind error")
+                }
             }
             null
         }

@@ -39,6 +39,7 @@ class MediaShareActivity : ComponentActivity() {
         val incoming = intent
         val uri = runCatching {
             IntentCompat.getParcelableExtra(incoming, Intent.EXTRA_STREAM, Uri::class.java)
+                ?: incoming.clipData?.takeIf { it.itemCount == 1 }?.getItemAt(0)?.uri
         }.getOrNull()
         if (incoming.action != Intent.ACTION_SEND || uri?.scheme != "content" ||
             checkUriPermission(uri, Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION) !=

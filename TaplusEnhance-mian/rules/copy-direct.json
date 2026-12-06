@@ -556,6 +556,22 @@
       "placement": "section"
     },
     {
+      "name": "腾讯地图",
+      "category": "copy_address_enabled",
+      "pkg": "com.tencent.map",
+      "key": "copy_app_check_tencent_map",
+      "triggers": [
+        "(?=.*(地址|省|市|镇)).{10,}"
+      ],
+      "extract": [],
+      "template": "qqmap://map/search?keyword=${input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "encodeInput": true,
+      "placement": "section"
+    },
+    {
       "name": "抖音",
       "category": "copy_link_enabled",
       "pkg": "com.ss.android.ugc.aweme",

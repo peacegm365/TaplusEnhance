@@ -2,6 +2,9 @@ package com.taplus.enhance.hooks
 
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.ImageDecoder
+import android.graphics.drawable.AnimatedImageDrawable
+import android.os.Build
 import android.net.Uri
 import android.media.MediaMetadataRetriever
 import android.os.SystemClock
@@ -27,7 +30,7 @@ internal object AnimatedImageExport {
         }
     }
 
-    fun export(ctx: Context, source: Uri): Export? = runCatching {
+    private fun <T> withSource(ctx: Context, source: Uri, read: (File) -> T?): T? = runCatching {
         val file = File.createTempFile("taplus_anim_", ".tmp", ctx.cacheDir)
         try {
             if (source.scheme == "data") {
@@ -50,40 +53,92 @@ internal object AnimatedImageExport {
                     connection.disconnect()
                 }
             }
-            val animation = animationExtension(file)
-            val ext = animation ?: stillImageExtension(file) ?: if (isMp4Video(file)) "mp4" else return null
-            val video = ext == "mp4"
-            val mime = when (ext) {
-                "mp4" -> "video/mp4"
-                "apng" -> "image/png"
-                "jpg" -> "image/jpeg"
-                else -> "image/$ext"
-            }
-            val resolver = ctx.contentResolver
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, "Taplus_${System.currentTimeMillis()}.$ext")
-                put(MediaStore.Images.Media.MIME_TYPE, mime)
-                if (android.os.Build.VERSION.SDK_INT >= 29) {
-                    put(MediaStore.Images.Media.RELATIVE_PATH, if (video) "Movies/Taplus" else "Pictures/Taplus")
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
-                }
-            }
-            val collection = if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-            val uri = resolver.insert(collection, values) ?: return null
-            try {
-                checkNotNull(resolver.openOutputStream(uri)).use { out -> file.inputStream().use { it.copyTo(out) } }
-                if (android.os.Build.VERSION.SDK_INT >= 29) {
-                    resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
-                }
-                Export(uri, mime, animation != null)
-            } catch (e: Exception) {
-                runCatching { resolver.delete(uri, null, null) }
-                throw e
-            }
+            read(file)
         } finally {
             file.delete()
         }
     }.onFailure { L.w("AnimatedImage", "original unavailable: ${it.javaClass.simpleName}") }.getOrNull()
+
+    fun export(ctx: Context, source: Uri): Export? = withSource(ctx, source) { file ->
+        val animation = animationExtension(file)
+        val ext = animation ?: stillImageExtension(file) ?: if (isMp4Video(file)) "mp4" else return@withSource null
+        save(ctx, ext, animation != null) { out -> file.inputStream().use { it.copyTo(out) } }
+    }
+
+    class Preview(val file: File, val extension: String, val drawable: AnimatedImageDrawable, val sampled: Boolean = false)
+
+    fun preview(ctx: Context, frames: ViewGifCapture.Frames): Preview? = samplePreview(ctx) { file ->
+        file.outputStream().buffered().use { GifFrames.write(it, frames.width, frames.height, frames.pixels, frames.delays) }
+    }
+
+    private fun samplePreview(ctx: Context, write: (File) -> Unit): Preview? = runCatching {
+        val file = File.createTempFile("taplus_preview_", ".gif", ctx.cacheDir)
+        var keep = false
+        try {
+            write(file)
+            val drawable = ImageDecoder.decodeDrawable(ImageDecoder.createSource(file)) { _, info, _ ->
+                require(info.size.width in 1..240 && info.size.height in 1..240)
+            } as? AnimatedImageDrawable
+                ?: return@runCatching null
+            Preview(file, "gif", drawable, sampled = true).also { keep = true }
+        } finally {
+            if (!keep) file.delete()
+        }
+    }.onFailure { L.w("AnimatedImage", "sampled GIF unavailable: $it") }.getOrNull()
+
+    fun preview(ctx: Context, source: Uri): Preview? {
+        if (Build.VERSION.SDK_INT < 28) return null
+        return withSource(ctx, source) { file ->
+            val ext = animationExtension(file) ?: return@withSource null
+            val copy = File.createTempFile("taplus_preview_", ".tmp", ctx.cacheDir)
+            var keep = false
+            try {
+                file.copyTo(copy, overwrite = true)
+                val image = ImageDecoder.decodeDrawable(ImageDecoder.createSource(copy)) { decoder, info, _ ->
+                    val sample = (maxOf(info.size.width, info.size.height) - 1) / 1024 + 1
+                    if (sample > 1) decoder.setTargetSampleSize(sample)
+                } as? AnimatedImageDrawable ?: return@withSource null
+                Preview(copy, ext, image).also { keep = true }
+            } finally {
+                if (!keep) copy.delete()
+            }
+        }
+    }
+
+    fun export(ctx: Context, preview: Preview): Export? = runCatching {
+        preview.file.inputStream().use { input -> save(ctx, preview.extension, true) { input.copyTo(it) } }
+    }.onFailure { L.w("AnimatedImage", "preview export failed: ${it.javaClass.simpleName}") }.getOrNull()
+
+    private fun save(ctx: Context, ext: String, animated: Boolean, write: (java.io.OutputStream) -> Unit): Export? {
+        val video = ext == "mp4"
+        val mime = when (ext) {
+            "mp4" -> "video/mp4"
+            "apng" -> "image/png"
+            "jpg" -> "image/jpeg"
+            else -> "image/$ext"
+        }
+        val resolver = ctx.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "Taplus_${System.currentTimeMillis()}.$ext")
+            put(MediaStore.Images.Media.MIME_TYPE, mime)
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, if (video) "Movies/Taplus" else "Pictures/Taplus")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+        }
+        val collection = if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        val uri = resolver.insert(collection, values) ?: return null
+        return try {
+            checkNotNull(resolver.openOutputStream(uri)).buffered().use(write)
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
+            }
+            Export(uri, mime, animated)
+        } catch (e: Exception) {
+            runCatching { resolver.delete(uri, null, null) }
+            throw e
+        }
+    }
 
     private fun stillImageExtension(file: File): String? {
         val options = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }

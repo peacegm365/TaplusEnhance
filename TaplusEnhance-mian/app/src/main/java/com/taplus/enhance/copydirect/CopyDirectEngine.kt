@@ -61,13 +61,13 @@ object CopyDirectEngine {
     fun recognize(ctx: Context, text: String): Hit? = matches(ctx, text, forBubble = false, fromClipboard = false).firstOrNull()
 
     fun bubbleHits(
-        ctx: Context, text: String, fromClipboard: Boolean = true, fromOcr: Boolean = false, searchText: String? = text,
+        ctx: Context, text: String, fromClipboard: Boolean = true, searchText: String? = text,
     ): List<Hit> {
         // Clipboard bubbles are only requested after the host shows its native clipboard window.
         if (text.isBlank()) return emptyList()
         // OCR text is one batch: match the whole text and hand every candidate URL to rules.
-        val inputs = if (fromOcr) sequenceOf(joinWrappedWebUrls(text)) else sequenceOf(text)
-        val regular = inputs.flatMap { matches(ctx, it, forBubble = true, fromClipboard = fromClipboard) }
+        val normalized = joinWrappedWebUrls(text)
+        val regular = matches(ctx, normalized, forBubble = true, fromClipboard = fromClipboard)
                     // Several rules can target one app with different payloads; keep the first hit per app.
             .distinctBy { it.appName }.toList()
         val query = searchText?.takeIf { it.isNotBlank() } ?: return regular
