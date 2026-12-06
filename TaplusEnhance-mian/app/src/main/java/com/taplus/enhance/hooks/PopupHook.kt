@@ -70,6 +70,8 @@ object PopupHook {
 
     private val main = Handler(Looper.getMainLooper())
     private var popup: PopupWindow? = null
+    /** 点 X 的即时关闭：让宿主隐藏/取消任务的 hook 直接放行，不再等退出动画。 */
+    @Volatile private var closeNow = false
     private data class ImageSource(val window: Any, val uri: Uri?, val bitmap: Bitmap?, val rect: Rect?, val sampleId: String?)
     private var imageSource: ImageSource? = null
     private val imageWorker = HostWorkers.Worker()
@@ -604,7 +606,7 @@ object PopupHook {
             api.hook(method).intercept { chain ->
                 val window = chain.getThisObject()
                 val p = popup
-                if (Looper.myLooper() === main.looper && window === sheetFor && p != null &&
+                if (!closeNow && Looper.myLooper() === main.looper && window === sheetFor && p != null &&
                     dismiss(p) { method.invoke(window) }) null else chain.proceed()
             }
         }
@@ -626,7 +628,7 @@ object PopupHook {
                 val self = chain.getThisObject()
                 val p = popup
                 val window = sheetFor
-                if (Looper.myLooper() === main.looper && window != null && p != null &&
+                if (!closeNow && Looper.myLooper() === main.looper && window != null && p != null &&
                     self === window.fieldDeep("mService")?.get(window) &&
                     dismiss(p) { method.invoke(self) }) null else chain.proceed()
             }
@@ -834,13 +836,19 @@ object PopupHook {
         val model = SheetBus.model
         when {
             action == "close" -> {
-                // 先播卡片下滑动画，再由宿主淡出并 cancelTask
-                model.closing = true
+                // 点 X 立即关闭：不再等退出动画。先标记让宿主隐藏/取消任务的 hook 直接放行，
+                // 同步让宿主解除全屏触摸拦截，再立刻移除卡片与选框。
+                closeNow = true
+                SheetBus.model.closing = true
                 runCatching {
                     sheetFor?.javaClass?.getMethod("hideMainFloatView")?.invoke(sheetFor)
                 }.onFailure {
                     FLog.w("Popup", "close hideMainFloatView: ${it.message}")
                     cancelTask(cl)
+                } finally {
+                    // 让宿主这一帧完成隐藏/解锁，下一帧再拆我们的卡片，避免过早清空引用打断宿主收尾。
+                    main.post { removeSheet() }
+                    closeNow = false
                 }
             }
 
