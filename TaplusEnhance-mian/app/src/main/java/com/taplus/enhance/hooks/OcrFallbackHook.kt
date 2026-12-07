@@ -247,9 +247,9 @@ object OcrFallbackHook {
                     val screen = Rect(0, 0, input.width, input.height)
                     val centerY = if (forced) points.sumOf { it.y.toDouble() }.div(points.size).toInt() else 0
                     val radius = (96 * ctx.resources.displayMetrics.density).roundToInt()
-                    // Keep complete lines, but don't OCR the rest of the screen to frame this paragraph.
-                    val probe = if (forced) Rect(0, (centerY - radius).coerceAtLeast(0), input.width,
-                        (centerY + radius).coerceAtMost(input.height)).takeUnless { it.isEmpty } ?: return@execute else screen
+                    // Include both fingers and their surrounding lines, even for a wide gesture.
+                    val probe = if (forced) Rect(0, (floor(points.minOf { it.y }).toInt() - radius).coerceAtLeast(0), input.width,
+                        (ceil(points.maxOf { it.y }).toInt() + radius).coerceAtMost(input.height)).takeUnless { it.isEmpty } ?: return@execute else screen
                     val local = if (probe != screen) Bitmap.createBitmap(input, probe.left, probe.top, probe.width(), probe.height()) else input
                     if (local !== input) cropped = local
                     val lines = if (forced && activeEngine(ctx) === PPOcrEngine) {
@@ -271,8 +271,7 @@ object OcrFallbackHook {
                         Selection(hit.text, rect)
                     } else hit
                     val picture = if (forced && applied == null) {
-                        val center = PointF(points.sumOf { it.x.toDouble() }.div(points.size).toFloat(), centerY.toFloat())
-                        findImageFrame(input, points) ?: touchFrame(ctx, input, listOf(center), compact = true)
+                        findImageFrame(input, points) ?: touchFrame(ctx, input, points, compact = true)
                     } else null
                     val recognized = applied?.text ?: if (forced || hasNativeText) "" else parseOcrText(result)
                     main.post {
@@ -433,7 +432,7 @@ object OcrFallbackHook {
             for (x in 0 until width) pixels[y * width + x] = row[x * step]
         }
         val frame = ImageBounds.find(pixels, width, height, points.map { it.x.toInt() / step to it.y.toInt() / step }, irregular) ?: return null
-        return Rect(frame.left * step, frame.top * step, frame.right * step, frame.bottom * step)
+        return Rect(frame.left * step, frame.top * step, minOf(shot.width, frame.right * step), minOf(shot.height, frame.bottom * step))
     }
 
     private fun Any.discardDouyinPlaybackLabel(): Boolean {
@@ -558,7 +557,9 @@ object OcrFallbackHook {
             val height = minOf(a.height(), b.height())
             val overlap = minOf(a.right, b.right) - maxOf(a.left, b.left)
             val gap = maxOf(a.top, b.top) - minOf(a.bottom, b.bottom)
-            return overlap >= minOf(a.width(), b.width()) * 0.5f &&
+            val aligned = overlap >= minOf(a.width(), b.width()) * 0.5f ||
+                (strict && overlap >= 0 && kotlin.math.abs(a.left - b.left) <= height)
+            return aligned &&
                 gap >= -height * 0.3f && gap <= height * (if (strict) 1.1f else 0.8f)
         }
         val seed = if (strict) {

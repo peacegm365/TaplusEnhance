@@ -201,6 +201,8 @@ object PopupHook {
     internal fun applyInitialText(cl: ClassLoader, window: Any, bounds: Rect, text: String) {
         if (sheetFor !== window || SheetBus.model.closing || initialFrame?.first !== window) return
         if (!updateInitialFrame(cl, window, bounds)) return
+        imageRequest++ // Discard OCR already queued for the provisional frame.
+        nativeTextFrame = window to Rect(bounds)
         imageOcrText = window to text
         SheetBus.model.text = text
         endLoading(window, emptyList())
@@ -231,6 +233,7 @@ object PopupHook {
         val request = ++imageRequest
         beginLoading()
         imageWorker.execute {
+            if (request != imageRequest || input.isRecycled) return@execute
             val raw = OcrFallbackHook.readDisplayedImage(input, ctx, cl)
             main.post {
                 if (request != imageRequest || sheetFor !== window || model.closing ||
@@ -585,7 +588,9 @@ object PopupHook {
         cl.cls(IMG_CARD)?.methodsAny("refresh")?.forEach { m ->
             api.hook(m).intercept { chain ->
                 val result = chain.proceed()
+                val expectedWindow = sheetFor
                 main.postDelayed({
+                    if (expectedWindow != null && sheetFor !== expectedWindow || SheetBus.model.closing) return@postDelayed
                     val bmp = hostBitmap(cl)
                     if (bmp != null) {
                         val source = imageSource

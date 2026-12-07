@@ -83,7 +83,9 @@ internal object ImageBounds {
         // Letterboxed video: find flat dark bands from inside the picture outwards.
         // A centered player button may interrupt a band; it isn't the picture boundary.
         val samples = IntArray(32)
+        val levels = IntArray(height) { -2 }
         fun bandLevel(y: Int): Int {
+            if (levels[y] != -2) return levels[y]
             for (i in samples.indices) {
                 val x = (2 * i + 1) * width / (2 * samples.size)
                 val c = pixels[y * width + x]
@@ -91,7 +93,8 @@ internal object ImageBounds {
             }
             samples.sort()
             val level = samples[16]
-            return if (level <= 64 && samples.count { kotlin.math.abs(it - level) <= 7 } >= 26) level else -1
+            return (if (level <= 64 && samples.count { kotlin.math.abs(it - level) <= 7 } >= 26) level else -1)
+                .also { levels[y] = it }
         }
         fun innerEdge(start: Int, dir: Int): Pair<Int, Int>? {
             val depth = (width / 48).coerceIn(3, 10)
