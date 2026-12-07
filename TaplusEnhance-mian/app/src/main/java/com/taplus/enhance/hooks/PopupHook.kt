@@ -630,7 +630,7 @@ object PopupHook {
                 val self = chain.getThisObject()
                 val p = popup
                 val window = sheetFor
-                if (!closeNow && Looper.myLooper() === main.looper && window != null && p != null &&
+                if (!closeNow && Looper.myLooper() === main.looper && window != null && p != null && p !== exitingSheet &&
                     self === window.fieldDeep("mService")?.get(window) &&
                     dismiss(p) { method.invoke(self) }) null else chain.proceed()
             }

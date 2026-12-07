@@ -65,7 +65,7 @@ object Config {
     /** 设置页显示顺序即这里的顺序。 */
     val SWITCHES: List<SwitchMeta> = listOf(
         SwitchMeta(SCREEN_HOLD, "强制抓取", "普通抓取未取得内容时，识别长按位置的屏幕内容", false),
-        SwitchMeta(SUPPRESS_APP_HOLD, "屏蔽手势", "阻止触发传送门的长按传给应用", false),
+        SwitchMeta(SUPPRESS_APP_HOLD, "屏蔽手势", "等待普通抓取后取消仍在进行的长按，无法撤销应用已触发的响应", false),
         SwitchMeta(PP_OCR, "PP-OCRv5 引擎", "使用内置模型，在设备上识别中英文；关闭时使用系统 OCR", false),
         SwitchMeta(
             CATCHER_JOBS,

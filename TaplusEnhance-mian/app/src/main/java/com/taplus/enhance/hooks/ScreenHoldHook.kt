@@ -267,18 +267,18 @@ internal object ScreenHoldHook {
             allowed(pending.target.app.packageName)
 
 
-        private val blockAppHold = Runnable {
-            val pending = hold ?: return@Runnable
-            runCatching {
-                if (suppressEnabled() && stillHolding(pending)) suppress(pending)
-            }.onFailure { L.w("ScreenHold", "gesture suppression failed: ${it.javaClass.simpleName}") }
-        }
-
         private val fire = Runnable {
             val pending = hold ?: return@Runnable
+            val valid = runCatching { stillHolding(pending) }.getOrDefault(false)
             reset()
+            if (!valid) return@Runnable
+            // Reclaim the gesture only after the native capture has had its turn. Dispatch
+            // in the same callback so the CANCEL from pilfer can't delete the forced pick.
             runCatching {
-                if (forceEnabled() && stillHolding(pending)) send(pending)
+                if (suppressEnabled()) suppress(pending)
+            }.onFailure { L.w("ScreenHold", "gesture suppression failed: ${it.javaClass.simpleName}") }
+            runCatching {
+                if (forceEnabled()) send(pending)
             }.onFailure { L.w("ScreenHold", "request failed: ${it.javaClass.simpleName}") }
         }
 
@@ -338,14 +338,13 @@ internal object ScreenHoldHook {
         private fun schedule(eventTime: Long) {
             val nativeDelay = Settings.System.getInt(settings, "support_long_press_time_out", Config.nativeHoldDelay(ctx))
                 .takeIf { it > 0 } ?: Config.nativeHoldDelay(ctx)
-            val nativeDeadline = eventTime + nativeDelay
-            if (suppressEnabled()) handler.postAtTime(blockAppHold, nativeDeadline)
-            if (forceEnabled()) handler.postAtTime(fire, nativeDeadline + Config.forceHoldExtra(ctx))
+            if (suppressEnabled() || forceEnabled()) {
+                handler.postAtTime(fire, eventTime + nativeDelay + Config.forceHoldExtra(ctx))
+            }
         }
 
         fun reset() {
             handler.removeCallbacks(fire)
-            handler.removeCallbacks(blockAppHold)
             hold = null
             firstId = -1
             secondId = -1

@@ -369,6 +369,12 @@ object OcrFallbackHook {
                             !(content.get(null) as? String).isNullOrBlank() ||
                             allowText.invoke(self, pick) != true) return@runCatching
                         parsePoints.invoke(self, bundle)
+                        if (bundle.getBoolean(ScreenHoldReceiver.FORCE_LOCAL)) {
+                            // A screen pick has no source bitmap. Let initImageCard crop this task's
+                            // screenshot instead of reusing either of the previous task's images.
+                            svc.method("setBitmap", Bitmap::class.java)?.invoke(null, null)
+                            svc.method("setBackupBitmap", Bitmap::class.java)?.invoke(null, null)
+                        }
                         // Service is already in text mode; create its native text bubble even with no OCR result.
                         startImage.invoke(self)
                     }.onFailure { L.w("Ocr", "empty text bubble unavailable: ${it.javaClass.simpleName}") }
