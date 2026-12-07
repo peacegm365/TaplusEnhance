@@ -339,7 +339,13 @@ internal object ScreenHoldHook {
             val nativeDelay = Settings.System.getInt(settings, "support_long_press_time_out", Config.nativeHoldDelay(ctx))
                 .takeIf { it > 0 } ?: Config.nativeHoldDelay(ctx)
             val nativeDeadline = eventTime + nativeDelay
-            if (suppressEnabled()) handler.postAtTime(blockAppHold, nativeDeadline)
+            if (suppressEnabled()) {
+                // 双指模式第二指按下已确定是传送门手势（普通点击是单指），且开着强制抓取时
+                // 内容来自截图、不依赖原生取文，因此立即抢占触摸，赶在响应快的应用自身长按之前。
+                // 单指模式或没开强制抓取时仍等原生超时：前者免误伤普通点击，后者免打断原生取文。
+                val at = if (mode == 2 && forceEnabled()) eventTime else nativeDeadline
+                handler.postAtTime(blockAppHold, at)
+            }
             if (forceEnabled()) handler.postAtTime(fire, nativeDeadline + Config.forceHoldExtra(ctx))
         }
 
