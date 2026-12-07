@@ -358,10 +358,10 @@ class PopupWindow {
             return ((1f - (1f + x) * kotlin.math.exp(-x)) / end).coerceIn(0f, 1f)
         }
 
-        private val ENTER_CURVE = TimeInterpolator { spring(it, 9f) }
-        private val EXIT_CURVE = TimeInterpolator { 1f - spring(1f - it, 6f) }
-        private const val ENTRY_MS = 260L
-        private const val EXIT_MS = 180L
+        private val ENTER_CURVE = TimeInterpolator { spring(it, 8f) }
+        private val EXIT_CURVE = TimeInterpolator { 1f - spring(1f - it, 5f) }
+        private const val ENTRY_MS = 320L
+        private const val EXIT_MS = 230L
 
         fun toImageBitmap(b: Bitmap?): ImageBitmap? {
             if (b == null || b.isRecycled || b.width <= 0 || b.height <= 0) return null

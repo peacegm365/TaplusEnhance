@@ -809,7 +809,7 @@ object PopupHook {
             main.postDelayed({
                 exitingSheet = null
                 if (popup === p) removeSheet()
-            }, 200L)
+            }, 260L)
             try { finishHost() } finally { closeNow = false }
             return true
         }
