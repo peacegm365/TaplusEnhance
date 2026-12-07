@@ -675,10 +675,10 @@ object PopupHook {
     private fun present(cl: ClassLoader, self: Any?, isText: Boolean) {
         val visiblePopup = popup
         if (self != null && sheetFor === self && visiblePopup != null && visiblePopup.isVisible()) {
-            // 复用同一个 MainFloatView 的强制抓取：宿主位图可能已被上一次的双指缩放裁剪写回缓存，
-            // showMainFloatView 不会再走一遍完整展示。这里发现位图变化就刷新，不再 whole-return，
-            // 否则弹窗会一直停在上一张图，只有手动拖框触发图片卡 refresh 才更新。
-            val fresh = hostBitmap(cl)
+            // 复用同一个 MainFloatView：宿主的 initImageCard 只在 sBitmap==null 时才 setBitmap，
+            // 上次双指缩放写回的位图会一直残留。这里按当前截图+选框重建位图（宿主拖框也是这么做的），
+            // 否则不拖框就永远显示上一次抓取的图。
+            val fresh = refreshedHostBitmap(cl, self)
             val shown = SheetBus.model.bitmap?.asAndroidBitmap()
             if (fresh != null && !fresh.isRecycled && fresh !== shown) {
                 SheetBus.model.bitmap = PopupWindow.toImageBitmap(fresh)
@@ -688,6 +688,7 @@ object PopupHook {
                 recognizedBitmap = null
                 nativeTextFrame = null; imageOcrText = null; imageRequest++
                 if (!isText || SheetBus.model.text.isNullOrBlank()) main.post { recognizeInitialImage(cl) }
+                FLog.w("Popup", "reused window bitmap regenerated ${fresh.width}x${fresh.height}")
             }
             return
         }
@@ -1022,6 +1023,25 @@ object PopupHook {
             if (b != null && !b.isRecycled && b.width > 0) return b
         }
         return null
+    }
+
+    /**
+     * 从当前截图+选框重建位图并写回宿主缓存，等价于宿主拖框时的 setBitmap(partialBitmap)。
+     * 用于复用同一窗口的新抓取：宿主 initImageCard 只在 sBitmap==null 时才重建，导致旧图残留。
+     */
+    private fun refreshedHostBitmap(cl: ClassLoader, window: Any): Bitmap? {
+        val shot = window.fieldDeep("mScreenShot")?.get(window) as? Bitmap ?: return hostBitmap(cl)
+        if (shot.isRecycled) return hostBitmap(cl)
+        val fresh = runCatching {
+            val factory = window.fieldDeep("mShapeFactory")?.get(window) ?: return@runCatching null
+            factory.javaClass.method("getPartialBitmap", Bitmap::class.java)
+                ?.invoke(factory, shot) as? Bitmap
+        }.getOrNull()
+        if (fresh != null && !fresh.isRecycled && fresh.width > 0) {
+            runCatching { cl.cls(SVC)?.method("setBitmap", Bitmap::class.java)?.invoke(null, fresh) }
+            return fresh
+        }
+        return hostBitmap(cl)
     }
 
     private fun searchInBrowser(ctx: android.content.Context, text: String) {
