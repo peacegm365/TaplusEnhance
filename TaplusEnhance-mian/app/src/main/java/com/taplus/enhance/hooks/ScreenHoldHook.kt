@@ -260,8 +260,6 @@ internal object ScreenHoldHook {
         private var mode = 0
         private var firstId = -1
         private var secondId = -1
-        /** 我们自己 pilferPointers 抢占触摸会引来 ACTION_CANCEL；这次 CANCEL 不能 reset，否则会取消已排队的强制抓取。 */
-        private var pilfered = false
         private fun stillHolding(pending: Hold): Boolean = enabled() &&
             Settings.System.getInt(settings, "support_long_press_mode", 1) == mode &&
             target(pending.x, pending.y) == pending.target &&
@@ -272,10 +270,7 @@ internal object ScreenHoldHook {
         private val blockAppHold = Runnable {
             val pending = hold ?: return@Runnable
             runCatching {
-                if (suppressEnabled() && stillHolding(pending)) {
-                    suppress(pending)
-                    pilfered = true
-                }
+                if (suppressEnabled() && stillHolding(pending)) suppress(pending)
             }.onFailure { L.w("ScreenHold", "gesture suppression failed: ${it.javaClass.simpleName}") }
         }
 
@@ -328,11 +323,7 @@ internal object ScreenHoldHook {
                     if (moved(e, firstId, pending.x, pending.y) ||
                         pending.second?.let { moved(e, secondId, it.x, it.y) } == true) reset()
                 }
-                MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
-                    // 抢占触摸会引来 CANCEL/UP；保住已排队的强制抓取请求，不 reset。
-                    if (pilfered && hold != null) return
-                    reset()
-                }
+                MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> reset()
             }
         }
 
@@ -348,13 +339,7 @@ internal object ScreenHoldHook {
             val nativeDelay = Settings.System.getInt(settings, "support_long_press_time_out", Config.nativeHoldDelay(ctx))
                 .takeIf { it > 0 } ?: Config.nativeHoldDelay(ctx)
             val nativeDeadline = eventTime + nativeDelay
-            if (suppressEnabled()) {
-                // 双指模式第二指按下已确定是传送门手势（普通点击是单指），且开着强制抓取时
-                // 内容来自截图、不依赖原生取文，因此立即抢占触摸，赶在响应快的应用自身长按之前。
-                // 单指模式或没开强制抓取时仍等原生超时：前者免误伤普通点击，后者免打断原生取文。
-                val at = if (mode == 2 && forceEnabled()) eventTime else nativeDeadline
-                handler.postAtTime(blockAppHold, at)
-            }
+            if (suppressEnabled()) handler.postAtTime(blockAppHold, nativeDeadline)
             if (forceEnabled()) handler.postAtTime(fire, nativeDeadline + Config.forceHoldExtra(ctx))
         }
 
@@ -364,7 +349,6 @@ internal object ScreenHoldHook {
             hold = null
             firstId = -1
             secondId = -1
-            pilfered = false
         }
 
 
