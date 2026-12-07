@@ -260,6 +260,8 @@ internal object ScreenHoldHook {
         private var mode = 0
         private var firstId = -1
         private var secondId = -1
+        /** 我们自己 pilferPointers 抢占触摸会引来 ACTION_CANCEL；这次 CANCEL 不能 reset，否则会取消已排队的强制抓取。 */
+        private var pilfered = false
         private fun stillHolding(pending: Hold): Boolean = enabled() &&
             Settings.System.getInt(settings, "support_long_press_mode", 1) == mode &&
             target(pending.x, pending.y) == pending.target &&
@@ -270,7 +272,10 @@ internal object ScreenHoldHook {
         private val blockAppHold = Runnable {
             val pending = hold ?: return@Runnable
             runCatching {
-                if (suppressEnabled() && stillHolding(pending)) suppress(pending)
+                if (suppressEnabled() && stillHolding(pending)) {
+                    suppress(pending)
+                    pilfered = true
+                }
             }.onFailure { L.w("ScreenHold", "gesture suppression failed: ${it.javaClass.simpleName}") }
         }
 
@@ -323,7 +328,11 @@ internal object ScreenHoldHook {
                     if (moved(e, firstId, pending.x, pending.y) ||
                         pending.second?.let { moved(e, secondId, it.x, it.y) } == true) reset()
                 }
-                MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> reset()
+                MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                    // 抢占触摸会引来 CANCEL/UP；保住已排队的强制抓取请求，不 reset。
+                    if (pilfered && hold != null) return
+                    reset()
+                }
             }
         }
 
@@ -355,6 +364,7 @@ internal object ScreenHoldHook {
             hold = null
             firstId = -1
             secondId = -1
+            pilfered = false
         }
 
 
