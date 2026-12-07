@@ -57,7 +57,7 @@ android {
         applicationId = "io.github.peacegm365.TaplusEnhance"
         minSdk = 26
         targetSdk = 35
-        versionCode = injectedVersionCode ?: 1
+        versionCode = injectedVersionCode ?: 2
         versionName = injectedVersionName ?: "$moduleBaseVersion-alpha"
         // PP-OCRv5 ships an arm64-only native library; other ABIs use the system engine.
         ndk {
