@@ -673,7 +673,25 @@ object PopupHook {
     }
 
     private fun present(cl: ClassLoader, self: Any?, isText: Boolean) {
-        if (Runtime.retired || (self != null && sheetFor === self && popup?.isVisible() == true)) return
+        val visiblePopup = popup
+        if (self != null && sheetFor === self && visiblePopup != null && visiblePopup.isVisible()) {
+            // 复用同一个 MainFloatView 的强制抓取：宿主位图可能已被上一次的双指缩放裁剪写回缓存，
+            // showMainFloatView 不会再走一遍完整展示。这里发现位图变化就刷新，不再 whole-return，
+            // 否则弹窗会一直停在上一张图，只有手动拖框触发图片卡 refresh 才更新。
+            val fresh = hostBitmap(cl)
+            val shown = SheetBus.model.bitmap?.asAndroidBitmap()
+            if (fresh != null && !fresh.isRecycled && fresh !== shown) {
+                SheetBus.model.bitmap = PopupWindow.toImageBitmap(fresh)
+                SheetBus.model.imageLoading = false
+                clearAnimatedImage()
+                imageSource = null
+                recognizedBitmap = null
+                nativeTextFrame = null; imageOcrText = null; imageRequest++
+                if (!isText || SheetBus.model.text.isNullOrBlank()) main.post { recognizeInitialImage(cl) }
+            }
+            return
+        }
+        if (Runtime.retired) return
         val ctx = Runtime.ctx() ?: run { FLog.w("Popup", "no ctx"); return }
         val root = self?.fieldDeep("mMainView")?.get(self) as? ViewGroup ?: return
         // A preloaded sheet belongs to its original window, never to the next native pick.
