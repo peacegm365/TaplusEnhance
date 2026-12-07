@@ -673,26 +673,7 @@ object PopupHook {
     }
 
     private fun present(cl: ClassLoader, self: Any?, isText: Boolean) {
-        val visiblePopup = popup
-        if (self != null && sheetFor === self && visiblePopup != null && visiblePopup.isVisible()) {
-            // 复用同一个 MainFloatView：宿主的 initImageCard 只在 sBitmap==null 时才 setBitmap，
-            // 上次双指缩放写回的位图会一直残留。这里按当前截图+选框重建位图（宿主拖框也是这么做的），
-            // 否则不拖框就永远显示上一次抓取的图。
-            val fresh = refreshedHostBitmap(cl, self)
-            val shown = SheetBus.model.bitmap?.asAndroidBitmap()
-            if (fresh != null && !fresh.isRecycled && fresh !== shown) {
-                SheetBus.model.bitmap = PopupWindow.toImageBitmap(fresh)
-                SheetBus.model.imageLoading = false
-                clearAnimatedImage()
-                imageSource = null
-                recognizedBitmap = null
-                nativeTextFrame = null; imageOcrText = null; imageRequest++
-                if (!isText || SheetBus.model.text.isNullOrBlank()) main.post { recognizeInitialImage(cl) }
-                FLog.w("Popup", "reused window bitmap regenerated ${fresh.width}x${fresh.height}")
-            }
-            return
-        }
-        if (Runtime.retired) return
+        if (Runtime.retired || (self != null && sheetFor === self && popup?.isVisible() == true)) return
         val ctx = Runtime.ctx() ?: run { FLog.w("Popup", "no ctx"); return }
         val root = self?.fieldDeep("mMainView")?.get(self) as? ViewGroup ?: return
         // A preloaded sheet belongs to its original window, never to the next native pick.
@@ -1023,25 +1004,6 @@ object PopupHook {
             if (b != null && !b.isRecycled && b.width > 0) return b
         }
         return null
-    }
-
-    /**
-     * 从当前截图+选框重建位图并写回宿主缓存，等价于宿主拖框时的 setBitmap(partialBitmap)。
-     * 用于复用同一窗口的新抓取：宿主 initImageCard 只在 sBitmap==null 时才重建，导致旧图残留。
-     */
-    private fun refreshedHostBitmap(cl: ClassLoader, window: Any): Bitmap? {
-        val shot = window.fieldDeep("mScreenShot")?.get(window) as? Bitmap ?: return hostBitmap(cl)
-        if (shot.isRecycled) return hostBitmap(cl)
-        val fresh = runCatching {
-            val factory = window.fieldDeep("mShapeFactory")?.get(window) ?: return@runCatching null
-            factory.javaClass.method("getPartialBitmap", Bitmap::class.java)
-                ?.invoke(factory, shot) as? Bitmap
-        }.getOrNull()
-        if (fresh != null && !fresh.isRecycled && fresh.width > 0) {
-            runCatching { cl.cls(SVC)?.method("setBitmap", Bitmap::class.java)?.invoke(null, fresh) }
-            return fresh
-        }
-        return hostBitmap(cl)
     }
 
     private fun searchInBrowser(ctx: android.content.Context, text: String) {
