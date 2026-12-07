@@ -1,0 +1,1039 @@
+{
+  "schemaVersion": 1,
+  "sections": [
+    {
+      "key": "copy_password_enabled",
+      "title": "应用直达",
+      "summary": "识别应用链接或口令时，提供打开对应应用的快捷操作",
+      "presentation": "page"
+    },
+    {
+      "key": "copy_address_enabled",
+      "title": "查看地点",
+      "summary": "识别到地址时，提供打开地图的快捷操作",
+      "presentation": "page"
+    },
+    {
+      "key": "copy_tracking_number_enabled",
+      "title": "快递单号查询",
+      "summary": "识别到快递单号时，提供打开快递应用的快捷操作",
+      "presentation": "page"
+    },
+    {
+      "key": "copy_link_enabled",
+      "title": "访问网盘",
+      "summary": "识别网盘分享链接时，提供打开网盘的快捷操作",
+      "presentation": "page"
+    },
+    {
+      "key": "copy_website_enabled",
+      "title": "打开网址",
+      "summary": "识别到网址时，使用系统浏览器打开",
+      "presentation": "switch"
+    }
+  ],
+  "rules": [
+    {
+      "name": "123网盘",
+      "category": "copy_link_enabled",
+      "pkg": "com.mfcloudcalculate.networkdisk",
+      "key": "copy_app_check_hypercopy_com.mfcloudcalculate.networkdisk",
+      "triggers": [
+        "123pan\\.com",
+        "123pan\\.cn",
+        "www\\.123\\d{3}\\.com"
+      ],
+      "extract": [
+        "\\/(?:s|123pan)\\/([^#&?.\\/]+)",
+        "(?:[?&]pwd=|(?:提取码|访问码|密码)\\s*[:：]?\\s*)([^#&?\\s]+)"
+      ],
+      "template": "pan://umeng.com/share/list?sharePwd=${r2}&_sdk_=umeng&action=share_list&shareKey=${r1}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": true,
+      "optional": [
+        "r2"
+      ],
+      "linkLabel": true,
+      "placement": "section"
+    },
+    {
+      "name": "哔哩哔哩",
+      "category": "copy_password_enabled",
+      "pkg": "tv.danmaku.bili",
+      "key": "copy_app_check_hypercopy_tv.danmaku.bili",
+      "triggers": [
+        ".*[tm].bilibili.com/(opus/|dynamic/)?\\d+.*"
+      ],
+      "extract": [
+        ".*[tm].bilibili.com/(opus/|dynamic/)?(\\d+).*"
+      ],
+      "template": "bilibili://following/detail/${r1_2}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": true,
+      "placement": "section"
+    },
+    {
+      "name": "哔哩哔哩国际版",
+      "category": "copy_password_enabled",
+      "pkg": "com.bilibili.app.in",
+      "key": "copy_app_check_hypercopy_com.bilibili.app.in",
+      "triggers": [
+        ".*bilibili\\.com.*"
+      ],
+      "extract": [
+        ".*\\/video\\/(BV[0-9A-Za-z]+).*"
+      ],
+      "template": "bilibili://video/${p1}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": true,
+      "placement": "section"
+    },
+    {
+      "name": "哔哩哔哩",
+      "category": "copy_password_enabled",
+      "pkg": "tv.danmaku.bili",
+      "key": "copy_app_check_hypercopy_tv.danmaku.bili",
+      "triggers": [
+        ".*live.bilibili.com/(h5/)?\\d+.*"
+      ],
+      "extract": [
+        ".*live.bilibili.com/(h5/)?(\\d+).*"
+      ],
+      "template": "bilibili://live/${r1_2}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": true,
+      "placement": "section"
+    },
+    {
+      "name": "哔哩哔哩",
+      "category": "copy_password_enabled",
+      "pkg": "tv.danmaku.bili",
+      "key": "copy_app_check_hypercopy_tv.danmaku.bili",
+      "triggers": [
+        ".*bilibili\\.com.*"
+      ],
+      "extract": [
+        ".*\\/video\\/((?:BV[0-9A-Za-z]+|av[0-9]+)).*"
+      ],
+      "template": "bilibili://video/${p1}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": true,
+      "placement": "section"
+    },
+    {
+      "name": "哔哩哔哩",
+      "category": "copy_password_enabled",
+      "pkg": "tv.danmaku.bili",
+      "key": "copy_app_check_hypercopy_tv.danmaku.bili",
+      "triggers": [
+        "https?://b23\\.tv/[A-Za-z0-9_-]+/?"
+      ],
+      "extract": [],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "Telegram",
+      "category": "copy_password_enabled",
+      "pkg": "org.telegram.messenger",
+      "key": "copy_app_check_hypercopy_org.telegram.messenger",
+      "triggers": [
+        ".*t\\.me\\/.*"
+      ],
+      "extract": [
+        "https?:\\/\\/(?:www\\.)?t\\.me\\/([^\\/?#\\s]+)"
+      ],
+      "template": "tg:resolve?domain=${r1}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "Telegram",
+      "category": "copy_password_enabled",
+      "pkg": "org.telegram.messenger.web",
+      "key": "copy_app_check_hypercopy_org.telegram.messenger",
+      "triggers": [
+        ".*t\\.me\\/.*"
+      ],
+      "extract": [
+        "https?:\\/\\/(?:www\\.)?t\\.me\\/([^\\/?#\\s]+)"
+      ],
+      "template": "tg:resolve?domain=${r1}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "X",
+      "category": "copy_password_enabled",
+      "pkg": "com.twitter.android",
+      "key": "copy_app_check_hypercopy_com.twitter.android",
+      "triggers": [
+        ".*x\\.com.*|.*twitter\\.com.*"
+      ],
+      "extract": [
+        ".*(.+).*"
+      ],
+      "template": "${input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "中国移动云盘",
+      "category": "copy_link_enabled",
+      "pkg": "com.chinamobile.mcloud",
+      "key": "copy_app_check_hypercopy_com.chinamobile.mcloud",
+      "triggers": [
+        "yun\\.139\\.com"
+      ],
+      "extract": [
+        ".(.+)."
+      ],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "linkLabel": true,
+      "placement": "section"
+    },
+    {
+      "name": "京东",
+      "category": "copy_password_enabled",
+      "pkg": "com.jingdong.app.mall",
+      "key": "copy_app_check_jingdong",
+      "triggers": [
+        ".*[/.]3\\.cn.*|.*[/.]jd\\.com.*"
+      ],
+      "extract": [],
+      "template": "openapp.jdmobile://virtual?params={'category':'jump','des':'m','url':'${url:input}'}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "夸克",
+      "category": "copy_link_enabled",
+      "pkg": "com.quark.browser",
+      "key": "copy_app_check_hypercopy_com.quark.browser",
+      "triggers": [
+        "pan\\.quark\\.cn"
+      ],
+      "extract": [
+        ".*(.+).*"
+      ],
+      "template": "qklink://www.uc.cn/b20b84fd735a8dd3f7541129bacc4e9a?action=open_url&url=${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "linkLabel": true,
+      "placement": "section"
+    },
+    {
+      "name": "夸克网盘",
+      "category": "copy_link_enabled",
+      "pkg": "com.quark.clouddrive",
+      "key": "copy_app_check_hypercopy_com.quark.clouddrive",
+      "triggers": [
+        "pan\\.quark\\.cn"
+      ],
+      "extract": [
+        ".*(.+).*"
+      ],
+      "template": "",
+      "intent": false,
+      "action": "android.intent.action.MAIN",
+      "parse": false,
+      "linkLabel": true,
+      "placement": "section"
+    },
+    {
+      "name": "微博",
+      "category": "copy_password_enabled",
+      "pkg": "com.sina.weibo",
+      "key": "copy_app_check_hypercopy_com.sina.weibo",
+      "triggers": [
+        ".*weibo\\.com.*"
+      ],
+      "extract": [
+        ".*weibo\\.com/\\d+/(\\d+).*"
+      ],
+      "template": "sinaweibo://detail?mblogid=${p1}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": true,
+      "placement": "section"
+    },
+    {
+      "name": "拼多多",
+      "category": "copy_password_enabled",
+      "pkg": "com.xunmeng.pinduoduo",
+      "key": "copy_app_check_hypercopy_com.xunmeng.pinduoduo",
+      "triggers": [
+        ".*yangkeduo\\.com.*"
+      ],
+      "extract": [],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "淘宝",
+      "category": "copy_password_enabled",
+      "pkg": "com.taobao.taobao",
+      "key": "copy_app_check_taobao",
+      "triggers": [
+        "[_\\$￥₳€£][a-zA-Z0-9]{6,20}[_\\$￥₳€£]"
+      ],
+      "extract": [
+        "([_\\$￥₳€£][a-zA-Z0-9]{6,20}[_\\$￥₳€£])"
+      ],
+      "template": "",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "淘宝",
+      "category": "copy_password_enabled",
+      "pkg": "com.taobao.taobao",
+      "key": "copy_app_check_taobao",
+      "triggers": [
+        ".tb\\.cn.*"
+      ],
+      "extract": [
+        ".*(.+).*"
+      ],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "百度网盘",
+      "category": "copy_link_enabled",
+      "pkg": "com.baidu.netdisk",
+      "key": "copy_app_check_baidu_wangpang",
+      "triggers": [
+        "pan\\.baidu\\.com",
+        "yun\\.baidu\\.com"
+      ],
+      "extract": [
+        ".(.+)."
+      ],
+      "template": "",
+      "intent": false,
+      "action": "android.intent.action.MAIN",
+      "parse": false,
+      "linkLabel": true,
+      "placement": "section"
+    },
+    {
+      "name": "美团",
+      "category": "copy_password_enabled",
+      "pkg": "com.sankuai.meituan",
+      "key": "copy_app_check_hypercopy_com.sankuai.meituan",
+      "triggers": [
+        ".*dpurl\\.cn.*"
+      ],
+      "extract": [
+        ".*(.+).*"
+      ],
+      "template": "imeituan://www.meituan.com/web?notitlebar=1&url=${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "迅雷",
+      "category": "copy_link_enabled",
+      "pkg": "com.xunlei.downloadprovider",
+      "key": "copy_app_check_xunlei",
+      "triggers": [
+        "pan\\.xunlei\\.com"
+      ],
+      "extract": [
+        ".(.+)."
+      ],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "linkLabel": true,
+      "placement": "section"
+    },
+    {
+      "name": "酷安",
+      "category": "copy_password_enabled",
+      "pkg": "com.coolapk.market",
+      "key": "copy_app_check_hypercopy_com.coolapk.market",
+      "triggers": [
+        "https?://(?:www\\.)?coolapk\\.com/.+"
+      ],
+      "extract": [
+        "https?://(.+)"
+      ],
+      "template": "intent://${raw:r1}#Intent;scheme=coolmarket;package=com.coolapk.market;end",
+      "intent": true,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "闲鱼",
+      "category": "copy_password_enabled",
+      "pkg": "com.taobao.idlefish",
+      "key": "copy_app_check_hypercopy_com.taobao.idlefish",
+      "triggers": [
+        ".*m\\.tb\\.cn.*"
+      ],
+      "extract": [
+        ".*(https:.*) .*"
+      ],
+      "template": "fleamarket://2.taobao.com/onepiece?h5Url=${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": true,
+      "placement": "section"
+    },
+    {
+      "name": "阿里云盘",
+      "category": "copy_link_enabled",
+      "pkg": "com.alicloud.databox",
+      "key": "copy_app_check_hypercopy_com.alicloud.databox",
+      "triggers": [
+        "aliyundrive\\.com",
+        "alipan\\.com"
+      ],
+      "extract": [
+        ".(.+)."
+      ],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "linkLabel": true,
+      "placement": "section"
+    },
+    {
+      "name": "菜鸟",
+      "category": "copy_tracking_number_enabled",
+      "pkg": "com.cainiao.wireless",
+      "key": "copy_app_check_cainiao",
+      "triggers": [
+        "\\b(?:SF|YT|YTO|ZTO|STO|YD|EMS|JD|JDB|JDC|JDD|JDG|JT|DPK|DPL|HTKY)\\d{9,20}\\b",
+        "\\b[A-Z]{2}\\d{9}[A-Z]{2}\\b",
+        "\\b50\\d{11}\\b",
+        "\\b7\\d{12,13}\\b",
+        "\\b43\\d{13}\\b",
+        "\\b46\\d{13}\\b",
+        "\\b79\\d{13}\\b",
+        "\\b777\\d{12}\\b",
+        "\\b77203\\d{10}\\b",
+        "\\b7353\\d{10}\\b",
+        "\\b43415\\d{10}\\b",
+        "\\b31250\\d{10}\\b",
+        "\\b268\\d{9}\\b",
+        "\\b368\\d{9}\\b",
+        "\\b58\\d{10}\\b"
+      ],
+      "extract": [
+        "\\b([A-Z]{2}\\d{9}[A-Z]{2}|\\d{9,22})\\b"
+      ],
+      "template": "guoguo://go/query_package_pro",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "extras": {
+        "operationType": "1",
+        "mailNo": "${match}"
+      },
+      "wholeBubble": true,
+      "subtitle": "用菜鸟查询快递",
+      "placement": "section"
+    },
+    {
+      "name": "快递100",
+      "category": "copy_tracking_number_enabled",
+      "pkg": "com.Kingdee.Express",
+      "key": "copy_app_check_hypercopy_com.Kingdee.Express",
+      "triggers": [
+        "\\b(?:SF|YT|YTO|ZTO|STO|YD|EMS|JD|JDB|JDC|JDD|JDG|JT|DPK|DPL|HTKY)\\d{9,20}\\b",
+        "\\b[A-Z]{2}\\d{9}[A-Z]{2}\\b",
+        "\\b50\\d{11}\\b",
+        "\\b7\\d{12,13}\\b",
+        "\\b43\\d{13}\\b",
+        "\\b46\\d{13}\\b",
+        "\\b79\\d{13}\\b",
+        "\\b777\\d{12}\\b",
+        "\\b77203\\d{10}\\b",
+        "\\b7353\\d{10}\\b",
+        "\\b43415\\d{10}\\b",
+        "\\b31250\\d{10}\\b",
+        "\\b268\\d{9}\\b",
+        "\\b368\\d{9}\\b",
+        "\\b58\\d{10}\\b"
+      ],
+      "extract": [
+        "\\b([A-Z]{2}\\d{9}[A-Z]{2}|\\d{9,22})\\b"
+      ],
+      "template": "",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "wholeBubble": true,
+      "subtitle": "用快递100查询快递",
+      "placement": "section"
+    },
+    {
+      "name": "迅雷",
+      "category": "copy_link_enabled",
+      "pkg": "com.xunlei.downloadprovider",
+      "key": "copy_app_check_xunlei",
+      "triggers": [
+        "magnet:\\?xt=urn:btih:[A-Za-z0-9]{32,40}"
+      ],
+      "extract": [
+        "(magnet:\\?xt=urn:btih:[^\\s]+)"
+      ],
+      "template": "${input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "linkLabel": true,
+      "placement": "section"
+    },
+    {
+      "name": "高德地图",
+      "category": "copy_address_enabled",
+      "pkg": "com.autonavi.minimap",
+      "key": "copy_app_check_gaode",
+      "triggers": [
+        "(?=.*(地址|省|市|镇)).{10,}"
+      ],
+      "extract": [
+        "(.+)"
+      ],
+      "template": "androidamap://poi?keywords=${input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "encodeInput": true,
+      "placement": "section"
+    },
+    {
+      "name": "百度地图",
+      "category": "copy_address_enabled",
+      "pkg": "com.baidu.BaiduMap",
+      "key": "copy_app_check_hypercopy_com.baidu.BaiduMap",
+      "triggers": [
+        "(?=.*(地址|省|市|镇)).{10,}"
+      ],
+      "extract": [],
+      "template": "baidumap://map/place/search?query=${input}&src=MPOoem.xiaomi.copy.push",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "encodeInput": true,
+      "placement": "section"
+    },
+    {
+      "name": "腾讯地图",
+      "category": "copy_address_enabled",
+      "pkg": "com.tencent.map",
+      "key": "copy_app_check_tencent_map",
+      "triggers": [
+        "(?=.*(地址|省|市|镇)).{10,}"
+      ],
+      "extract": [],
+      "template": "qqmap://map/search?keyword=${input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "encodeInput": true,
+      "placement": "section"
+    },
+    {
+      "name": "抖音",
+      "category": "copy_link_enabled",
+      "pkg": "com.ss.android.ugc.aweme",
+      "key": "copy_app_check_hypercopy_com.ss.android.ugc.aweme",
+      "triggers": [
+        "(?i)https?://v\\.douyin\\.com/[A-Za-z0-9_-]+/?"
+      ],
+      "extract": [],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "linkLabel": true,
+      "placement": "section"
+    },
+    {
+      "name": "快手",
+      "category": "copy_link_enabled",
+      "pkg": "com.smile.gifmaker",
+      "key": "copy_app_check_hypercopy_com.smile.gifmaker",
+      "triggers": [
+        "(?i)https?://v\\.kuaishou\\.(?:com|cn)/[A-Za-z0-9+_-]{6,15}/?"
+      ],
+      "extract": [],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "linkLabel": true,
+      "placement": "section"
+    },
+    {
+      "name": "WPS",
+      "category": "copy_link_enabled",
+      "pkg": "cn.wps.moffice_eng",
+      "key": "copy_app_check_hypercopy_cn.wps.moffice_eng",
+      "triggers": [
+        "https://(?:(?:[a-zA-Z0-9-]+\\.)?kdocs\\.cn/[lp]/[a-zA-Z0-9]+(?:\\?[^\\s]*)?|ability\\.wps\\.cn[^\\s]*|lingxi\\.wps\\.cn(?:/[a-zA-Z0-9]+(?:/[a-zA-Z0-9]+)?)?|(?:[a-zA-Z0-9-]+\\.)?kdocs\\.cn/3rd/lingxi/(?:share|chat)/[a-zA-Z0-9]+)"
+      ],
+      "extract": [],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "linkLabel": true,
+      "placement": "section"
+    },
+    {
+      "name": "小米社区",
+      "category": "copy_password_enabled",
+      "pkg": "com.xiaomi.vipaccount",
+      "key": "copy_app_check_hypercopy_com.xiaomi.vipaccount",
+      "triggers": [
+        "(?i)https?://web\\.vip\\.miui\\.com/[^\\s]*[?&]postId=\\d+"
+      ],
+      "extract": [
+        "[?&]postId=(\\d+)"
+      ],
+      "template": "mio://web.vip.miui.com/page/info/mio/mio/detail?postId=${r1}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": true,
+      "placement": "section"
+    },
+    {
+      "name": "小红书",
+      "category": "copy_password_enabled",
+      "pkg": "com.xingin.xhs",
+      "key": "copy_app_check_hypercopy_com.xingin.xhs",
+      "triggers": [
+        "(?i)https?://(?:www\\.)?xiaohongshu\\.com/(?:discovery/item|explore)/[a-f0-9]{24}"
+      ],
+      "extract": [
+        "(?i)https?://(?:www\\.)?xiaohongshu\\.com/(?:discovery/item|explore)/([a-f0-9]{24})"
+      ],
+      "template": "xhsdiscover://item/${r1}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": true,
+      "placement": "section"
+    },
+    {
+      "name": "抖音极速版",
+      "category": "copy_password_enabled",
+      "pkg": "com.ss.android.ugc.aweme.lite",
+      "key": "copy_app_check_hypercopy_com.ss.android.ugc.aweme.lite",
+      "triggers": [
+        "(?i)https?://v\\.douyin\\.com/[A-Za-z0-9_-]+/?"
+      ],
+      "extract": [],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "GitHub",
+      "category": "copy_password_enabled",
+      "pkg": "com.github.android",
+      "key": "copy_app_check_hypercopy_com.github.android",
+      "triggers": [
+        "(?i)https?://github\\.com/[\\w.-]+/[\\w.-]+"
+      ],
+      "extract": [],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "YouTube",
+      "category": "copy_password_enabled",
+      "pkg": "com.google.android.youtube",
+      "key": "copy_app_check_hypercopy_com.google.android.youtube",
+      "triggers": [
+        "(?i)https?://(?:(?:www\\.|m\\.)?youtube\\.com/(?:watch\\?v=|shorts/)|youtu\\.be/)[\\w-]{11}"
+      ],
+      "extract": [],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "知乎",
+      "category": "copy_password_enabled",
+      "pkg": "com.zhihu.android",
+      "key": "copy_app_check_hypercopy_com.zhihu.android",
+      "triggers": [
+        "(?i)https?://(?:www\\.)?zhihu\\.com/(?:question|answer)/\\d+"
+      ],
+      "extract": [],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "浏览器",
+      "category": "copy_website_enabled",
+      "pkg": "",
+      "key": "",
+      "triggers": [
+        "https?://[^\\s]+"
+      ],
+      "extract": [
+        "(https?://[^\\s]+)"
+      ],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "browser": true,
+      "clipboard": false,
+      "subtitle": "打开网址",
+      "linkLabel": true,
+      "placement": "section"
+    },
+    {
+      "name": "Steam 社区",
+      "category": "copy_password_enabled",
+      "pkg": "com.valvesoftware.android.steam.community",
+      "key": "copy_app_check_taplus_com.valvesoftware.android.steam.community",
+      "triggers": [
+        "https?://(?:store\\.steampowered\\.com|steamcommunity\\.com)/[^\\s]*"
+      ],
+      "extract": [],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "ChatGPT",
+      "category": "copy_password_enabled",
+      "pkg": "com.openai.chatgpt",
+      "key": "copy_app_check_taplus_com.openai.chatgpt",
+      "triggers": [
+        "https?://(?:chatgpt\\.com|chat\\.openai\\.com)/[^\\s]*"
+      ],
+      "extract": [],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "Discord",
+      "category": "copy_password_enabled",
+      "pkg": "com.discord",
+      "key": "copy_app_check_taplus_com.discord",
+      "triggers": [
+        "https?://(?:discord\\.com|discord\\.gg)/[^\\s]+"
+      ],
+      "extract": [],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "1688",
+      "category": "copy_password_enabled",
+      "pkg": "com.alibaba.wireless",
+      "key": "copy_app_check_taplus_com.alibaba.wireless",
+      "triggers": [
+        "https?://(?:m|www)\\.1688\\.com/[^\\s]+"
+      ],
+      "extract": [],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "Gmail",
+      "category": "copy_password_enabled",
+      "pkg": "com.google.android.gm",
+      "key": "copy_app_check_taplus_com.google.android.gm",
+      "triggers": [
+        "https?://mail\\.google\\.com/[^\\s]*"
+      ],
+      "extract": [],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "QQ邮箱",
+      "category": "copy_password_enabled",
+      "pkg": "com.tencent.androidqqmail",
+      "key": "copy_app_check_taplus_com.tencent.androidqqmail",
+      "triggers": [
+        "https?://mail\\.qq\\.com/[^\\s]*"
+      ],
+      "extract": [],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "酷狗音乐",
+      "category": "copy_password_enabled",
+      "pkg": "com.kugou.android",
+      "key": "copy_app_check_taplus_com.kugou.android",
+      "triggers": [
+        "https?://(?:m|www)\\.kugou\\.com/(?:mixsong|song)[^\\s]*"
+      ],
+      "extract": [],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "Steam 社区",
+      "category": "copy_password_enabled",
+      "pkg": "com.valvesoftware.android.steam.community",
+      "key": "copy_app_check_taplus_com.valvesoftware.android.steam.community",
+      "triggers": [
+        "https?://s\\.team/[^\\s]*"
+      ],
+      "extract": [],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "酷安",
+      "category": "copy_password_enabled",
+      "pkg": "com.coolapk.market",
+      "key": "copy_app_check_taplus_com.coolapk.market",
+      "triggers": [
+        "https?://(?:www\\.)?coolapk\\.com/[^\\s]+"
+      ],
+      "extract": [],
+      "template": "${url:input}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "小黑盒",
+      "category": "copy_password_enabled",
+      "pkg": "com.max.xiaoheihe",
+      "key": "copy_app_check_taplus_com.max.xiaoheihe",
+      "triggers": [
+        "heybox://[^\\s]+"
+      ],
+      "extract": [],
+      "template": "heybox://${match}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "网易BUFF",
+      "category": "copy_password_enabled",
+      "pkg": "com.netease.buff",
+      "key": "copy_app_check_taplus_com.netease.buff",
+      "triggers": [
+        "buff://[^\\s]+"
+      ],
+      "extract": [],
+      "template": "buff://${match}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "小米商城",
+      "category": "copy_password_enabled",
+      "pkg": "com.xiaomi.shop",
+      "key": "copy_app_check_taplus_com.xiaomi.shop",
+      "triggers": [
+        "mishop://[^\\s]+"
+      ],
+      "extract": [],
+      "template": "mishop://${match}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "慢慢买",
+      "category": "copy_password_enabled",
+      "pkg": "com.manmanbuy.bijia",
+      "key": "copy_app_check_taplus_com.manmanbuy.bijia",
+      "triggers": [
+        "manmanbuy://[^\\s]+"
+      ],
+      "extract": [],
+      "template": "manmanbuy://${match}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "中国联通",
+      "category": "copy_password_enabled",
+      "pkg": "com.sinovatech.unicom.ui",
+      "key": "copy_app_check_taplus_com.sinovatech.unicom.ui",
+      "triggers": [
+        "chinaunicom://[^\\s]+"
+      ],
+      "extract": [],
+      "template": "chinaunicom://${match}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "工商银行",
+      "category": "copy_password_enabled",
+      "pkg": "com.icbc",
+      "key": "copy_app_check_taplus_com.icbc",
+      "triggers": [
+        "com\\.icbc\\.androidclient://[^\\s]+"
+      ],
+      "extract": [],
+      "template": "com.icbc.androidclient://${match}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "小米运动健康",
+      "category": "copy_password_enabled",
+      "pkg": "com.mi.health",
+      "key": "copy_app_check_taplus_com.mi.health",
+      "triggers": [
+        "mihealth://[^\\s]+"
+      ],
+      "extract": [],
+      "template": "mihealth://${match}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "中国移动云盘",
+      "category": "copy_link_enabled",
+      "pkg": "com.chinamobile.mcloud",
+      "key": "copy_app_check_taplus_com.chinamobile.mcloud",
+      "triggers": [
+        "mcloud://[^\\s]+"
+      ],
+      "extract": [],
+      "template": "mcloud://${match}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "百度网盘",
+      "category": "copy_link_enabled",
+      "pkg": "com.baidu.netdisk",
+      "key": "copy_app_check_taplus_com.baidu.netdisk",
+      "triggers": [
+        "bdnetdisk://[^\\s]+"
+      ],
+      "extract": [],
+      "template": "bdnetdisk://${match}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "美团",
+      "category": "copy_password_enabled",
+      "pkg": "com.sankuai.meituan",
+      "key": "copy_app_check_taplus_com.sankuai.meituan",
+      "triggers": [
+        "imeituan://[^\\s]+"
+      ],
+      "extract": [],
+      "template": "imeituan://${match}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    },
+    {
+      "name": "迅雷",
+      "category": "copy_link_enabled",
+      "pkg": "com.xunlei.downloadprovider",
+      "key": "copy_app_check_taplus_com.xunlei.downloadprovider",
+      "triggers": [
+        "thunder://[^\\s]+",
+        "ed2k://[^\\s]+"
+      ],
+      "extract": [],
+      "template": "${match}",
+      "intent": false,
+      "action": "android.intent.action.VIEW",
+      "parse": false,
+      "placement": "section"
+    }
+  ]
+}

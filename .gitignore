@@ -1,0 +1,19 @@
+# Gradle / IDE / local build state
+.gradle/
+.kotlin/
+.cxx/
+.idea/
+build/
+_build/
+_out/
+__pycache__/
+local.properties
+*.iml
+*.log
+*.tmp
+*.jks
+*.keystore
+.operit/
+
+# Signing material stays local
+keystore/

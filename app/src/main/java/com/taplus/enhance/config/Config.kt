@@ -1,0 +1,249 @@
+package com.taplus.enhance.config
+
+import android.content.Context
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.util.Log
+import java.util.concurrent.ConcurrentHashMap
+
+/** 设置页一行：key + 标题 + 副标题 + 默认值。 */
+data class SwitchMeta(
+    val key: String,
+    val title: String,
+    val summary: String,
+    val default: Boolean,
+    /** 需要 KSU/Magisk 附加模块连接后才显示、才生效。 */
+)
+
+/**
+ * 模块开关。
+ *
+ * 值存放在 Settings.Global：宿主 com.miui.contentextension（持 WRITE_SECURE_SETTINGS）与
+ * com.miui.contentcatcher（system uid）读的是同一份，不需要跨进程共享文件，也不需要 root。
+ *
+ * 每个进程各自缓存一份，并对每个 key 注册 ContentObserver —— 任一侧改动后另一侧缓存失效，
+ * 下一次读取就是新值（catcher 侧在下一个页面 onResume 时生效，不需要重启手机）。
+ */
+object Config {
+    const val TAG = "TaplusEnhance"
+    const val HOST = "com.miui.contentextension"
+    const val CATCHER = "com.miui.contentcatcher"
+
+    private const val PREFIX = "taplus_enh_"
+
+    const val SCREEN_HOLD = PREFIX + "screen_hold"
+    const val SUPPRESS_APP_HOLD = PREFIX + "suppress_app_hold"
+    const val CATCHER_JOBS = PREFIX + "catcher_jobs"
+    const val INVOKE_KEEPALIVE = PREFIX + "invoke_keepalive"
+    const val BLACKLIST_OFF = PREFIX + "blacklist_off"
+    const val PAGE_CONFIG = PREFIX + "page_config"
+    const val VALID_AREA = PREFIX + "valid_area"
+    const val KEYBOARD_GUARD = PREFIX + "keyboard_guard"
+    const val TASK_QUEUE = PREFIX + "task_queue"
+    const val PC_MODE = PREFIX + "pc_mode"
+    const val FLIP_TINY = PREFIX + "flip_tiny"
+    const val CTA_BYPASS = PREFIX + "cta_bypass"
+    const val ANALYTICS_OFF = PREFIX + "analytics_off"
+    /** 内置 PP-OCRv5 引擎开关；与其它开关一样存在 Settings.Global。 */
+    const val PP_OCR = PREFIX + "pp_ocr"
+    /** 当前外部文字 OCR 引擎 id（OcrEngine.id）；空/unset 表示用内置 PP-OCRv5。 */
+    const val OCR_ENGINE = PREFIX + "ocr_engine"
+    /** 双指长按的第二指落下间隔(ms)，由重打包 AES 的 Bridge 读取。 */
+    const val NATIVE_HOLD_DELAY = PREFIX + "native_hold_delay"
+    val NATIVE_HOLD_CHOICES = (200..400 step 50).toList()
+    private const val NATIVE_HOLD_DEFAULT = 200
+    const val FORCE_HOLD_EXTRA = PREFIX + "force_hold_extra"
+    val FORCE_HOLD_EXTRA_CHOICES = (50..200 step 50).toList()
+    const val RULE_MIRROR_ENABLED = PREFIX + "rule_mirror_enabled"
+    const val RULE_MIRROR_URL = PREFIX + "rule_mirror_url"
+    const val DOUBLE_PRESS_INTERVAL = PREFIX + "double_press_interval"
+    private const val DOUBLE_PRESS_DEFAULT = 200
+    val DOUBLE_PRESS_CHOICES = listOf(100, 150, 200, 300, 400)
+
+    /** 设置页显示顺序即这里的顺序。 */
+    val SWITCHES: List<SwitchMeta> = listOf(
+        SwitchMeta(SCREEN_HOLD, "强制抓取", "普通抓取未取得内容时，识别长按位置的屏幕内容", false),
+        SwitchMeta(SUPPRESS_APP_HOLD, "屏蔽手势", "等待普通抓取后取消仍在进行的长按，无法撤销应用已触发的响应", false),
+        SwitchMeta(PP_OCR, "PP-OCRv5 引擎", "使用内置模型，在设备上识别中英文；关闭时使用系统 OCR", false),
+        SwitchMeta(
+            CATCHER_JOBS,
+            "抓取任务常开",
+            "保持文字和图片抓取任务启用，并为未配置的页面添加手势监听",
+            true,
+        ),
+        SwitchMeta(
+            INVOKE_KEEPALIVE,
+            "呼出订阅保活",
+            "注册服务时重新启用文字和图片订阅，并记录触发情况",
+            true,
+        ),
+        SwitchMeta(
+            BLACKLIST_OFF,
+            "禁用云控黑名单",
+            "禁用云控黑名单",
+            true,
+        ),
+        SwitchMeta(
+            PAGE_CONFIG,
+            "禁用云控限制",
+            "忽略云控配置对应用、页面及触发方式的限制",
+            true,
+        ),
+        SwitchMeta(
+            VALID_AREA,
+            "解除展示禁区",
+            "忽略屏幕上下区域的触发限制",
+            true,
+        ),
+        SwitchMeta(
+            KEYBOARD_GUARD,
+            "键盘弹出也可呼出",
+            "键盘显示时也允许触发传送门",
+            true,
+        ),
+        SwitchMeta(
+            TASK_QUEUE,
+            "解除任务占用",
+            "识别进行中时仍允许新的触发请求",
+            true,
+        ),
+        SwitchMeta(
+            PC_MODE,
+            "平板桌面模式下也允许呼出",
+            "桌面模式下允许触发传送门",
+            false,
+        ),
+        SwitchMeta(
+            FLIP_TINY,
+            "旁路翻盖小屏判定",
+            "允许在翻盖设备的小屏上触发传送门",
+            false,
+        ),
+        SwitchMeta(
+            CTA_BYPASS,
+            "跳过 CTA / 隐私弹窗",
+            "已同意过的设备不需要它；打开后不再弹 CTA 与隐私页",
+            false,
+        ),
+        SwitchMeta(
+            ANALYTICS_OFF,
+            "关闭埋点上报",
+            "吞掉 Analy 的 track* 上报",
+            false,
+        ),
+    )
+
+    private val defaults: Map<String, Boolean> = SWITCHES.associate { it.key to it.default }
+    private val cache = ConcurrentHashMap<String, Boolean>()
+
+    @Volatile private var observerResolver: android.content.ContentResolver? = null
+    private var observersRetired = false
+    private val bindLock = Any()
+    private val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            cache.clear()
+        }
+    }
+
+    /** 读开关：本进程缓存优先，取不到 Context 时按默认值走，绝不抛。 */
+    fun get(ctx: Context?, key: String): Boolean {
+        cache[key]?.let { return it }
+        if (ctx == null) return defaults[key] ?: false
+        val value = runCatching {
+            Settings.Global.getString(ctx.contentResolver, key)?.toBooleanStrictOrNull()
+        }.onFailure { Log.w(TAG, "read $key failed: $it") }.getOrNull() ?: (defaults[key] ?: false)
+        cache[key] = value
+        bindObservers(ctx)
+        return value
+    }
+
+    fun nativeHoldDelay(ctx: Context): Int = globalString(ctx, NATIVE_HOLD_DELAY)?.toIntOrNull()
+        ?.takeIf { it in NATIVE_HOLD_CHOICES } ?: NATIVE_HOLD_DEFAULT
+
+    fun forceHoldExtra(ctx: Context): Int = globalString(ctx, FORCE_HOLD_EXTRA)?.toIntOrNull()
+        ?.takeIf { it in FORCE_HOLD_EXTRA_CHOICES } ?: 100
+
+    // The OEM catcher reads this setting when it creates its activity listener.
+    fun syncNativeHold(ctx: Context) = runCatching {
+        val key = "support_long_press_time_out"
+        val resolver = ctx.contentResolver
+        val delay = nativeHoldDelay(ctx)
+        if (Settings.System.getInt(resolver, key, -1) != delay) {
+            check(Settings.System.putInt(resolver, key, delay))
+        }
+    }.onFailure { Log.w(TAG, "native hold timing unavailable", it) }.let { Unit }
+
+    fun set(ctx: Context?, key: String, value: Boolean) {
+        val c = ctx ?: return
+        cache[key] = value
+        runCatching {
+            Settings.Global.putString(c.contentResolver, key, value.toString())
+        }.onFailure { Log.e(TAG, "write $key failed: $it") }
+    }
+
+    /** 读宿主自己的开关（宿主没写过的 key 取默认值）。 */
+    fun globalString(ctx: Context?, key: String): String? = ctx?.let {
+        runCatching { Settings.Global.getString(it.contentResolver, key) }
+            .onFailure { Log.w(TAG, "read $key failed: $it") }.getOrNull()
+    }
+
+    /**
+     * 写 Settings.Global。宿主持 WRITE_SECURE_SETTINGS；catcher 是 system uid。
+     * 失败只记日志（例如宿主被撤销该权限时），不影响其它开关。
+     */
+    fun putGlobalString(ctx: Context?, key: String, value: String): Boolean {
+        val c = ctx ?: return false
+        return runCatching { Settings.Global.putString(c.contentResolver, key, value) }.getOrElse {
+            Log.e(TAG, "write $key failed: $it")
+            false
+        }
+    }
+
+    /** 双指间隔读写（ms）；打开设置页时将旧版已移除的档位恢复到默认 200。 */
+    fun doublePressInterval(ctx: Context?): Int {
+        val raw = globalString(ctx, DOUBLE_PRESS_INTERVAL) ?: return DOUBLE_PRESS_DEFAULT
+        val saved = raw.toIntOrNull()
+        if (saved != null && saved in DOUBLE_PRESS_CHOICES) return saved
+        setDoublePressInterval(ctx, DOUBLE_PRESS_DEFAULT)
+        return DOUBLE_PRESS_DEFAULT
+    }
+
+    fun setDoublePressInterval(ctx: Context?, ms: Int) {
+        if (ms in DOUBLE_PRESS_CHOICES) putGlobalString(ctx, DOUBLE_PRESS_INTERVAL, ms.toString())
+    }
+
+
+    fun aesBridgeAvailable(ctx: Context?): Boolean {
+        val c = ctx ?: return false
+        return runCatching {
+            val info = c.packageManager.getApplicationInfo(CATCHER, 0)
+            val path = info.sourceDir ?: return false
+            val zip = java.util.zip.ZipFile(path)
+            zip.use { it.getEntry("classes2.dex") != null }
+        }.onFailure { Log.w(TAG, "aes bridge detect failed: $it") }.getOrDefault(false)
+    }
+
+    internal fun retireObservers() = synchronized(bindLock) {
+        observerResolver?.unregisterContentObserver(observer)
+        observerResolver = null
+        observersRetired = true
+        cache.clear()
+    }
+
+    private fun bindObservers(ctx: Context) {
+        if (observerResolver != null) return
+        synchronized(bindLock) {
+            if (observersRetired || observerResolver != null) return
+            SWITCHES.forEach { s ->
+                runCatching {
+                    ctx.contentResolver.registerContentObserver(
+                        Settings.Global.getUriFor(s.key), false, observer,
+                    )
+                }
+            }
+            observerResolver = ctx.contentResolver
+        }
+    }
+}
