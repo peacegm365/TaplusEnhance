@@ -70,6 +70,8 @@ object PopupHook {
 
     private val main = Handler(Looper.getMainLooper())
     private var popup: PopupWindow? = null
+    /** 点 X 后正在播放退出动画的卡片：onDestroy 不要提前拆它，等动画回调自己 removeSheet。 */
+    private var exitingSheet: PopupWindow? = null
     /** 点 X 的即时关闭：让宿主隐藏/取消任务的 hook 直接放行，不再等退出动画。 */
     @Volatile private var closeNow = false
     private data class ImageSource(val window: Any, val uri: Uri?, val bitmap: Bitmap?, val rect: Rect?, val sampleId: String?)
@@ -616,7 +618,7 @@ object PopupHook {
                 val window = chain.getThisObject()
                 if (imageSource?.window === window) imageSource = null
                 val p = popup
-                if (p != null && (window === sheetFor || p.hasParent(window?.fieldDeep("mMainView")?.get(window)))) {
+                if (p != null && p !== exitingSheet && (window === sheetFor || p.hasParent(window?.fieldDeep("mMainView")?.get(window)))) {
                     if (Looper.myLooper() === main.looper) removeSheet()
                     else main.post { if (popup === p) removeSheet() }
                 }
@@ -795,8 +797,22 @@ object PopupHook {
         }
     }
 
-    private fun dismiss(p: PopupWindow, finishHost: () -> Unit): Boolean {
+    private fun dismiss(p: PopupWindow, immediate: Boolean = false, finishHost: () -> Unit): Boolean {
         SheetBus.model.closing = true
+        if (immediate) {
+            // 点 X：先启动卡片退出动画（保留视觉），再立刻让宿主隐藏、解除全屏触摸拦截并收掉选框；
+            // 卡片视图等动画播完再拆，closeNow 让宿主隐藏的 hook 直接放行、不被这里再次拦截。
+            closeNow = true
+            exitingSheet = p
+            p.slideOutThen { }
+            // 不依赖动画结束回调（cancel 会吞掉 onEnd）：按退场时长兜底拆除卡片视图。
+            main.postDelayed({
+                exitingSheet = null
+                if (popup === p) removeSheet()
+            }, 200L)
+            try { finishHost() } finally { closeNow = false }
+            return true
+        }
         return p.slideOutThen {
             if (popup === p) {
                 removeSheet()
@@ -812,7 +828,9 @@ object PopupHook {
     }
 
     private fun removeSheet() {
+        val p = popup
         popup?.hide()
+        if (exitingSheet === p) exitingSheet = null
         clearAnimatedImage()
         popup = null
         lastMainFloat = null
@@ -836,19 +854,23 @@ object PopupHook {
         val model = SheetBus.model
         when {
             action == "close" -> {
-                // 点 X 立即关闭：不再等退出动画。先标记让宿主隐藏/取消任务的 hook 直接放行，
-                // 同步让宿主解除全屏触摸拦截，再立刻移除卡片与选框。
-                closeNow = true
-                SheetBus.model.closing = true
-                try {
-                    sheetFor?.javaClass?.getMethod("hideMainFloatView")?.invoke(sheetFor)
-                } catch (t: Throwable) {
-                    FLog.w("Popup", "close hideMainFloatView: ${t.message}")
-                    cancelTask(cl)
-                } finally {
-                    // 让宿主这一帧完成隐藏/解锁，下一帧再拆我们的卡片，避免过早清空引用打断宿主收尾。
-                    main.post { removeSheet() }
-                    closeNow = false
+                // 点 X：立即解除屏幕锁定，卡片退出动画照常播放；选框随宿主隐藏一起消失。
+                val p = popup
+                val w = sheetFor
+                if (p != null && w != null && Looper.myLooper() === main.looper) {
+                    dismiss(p, immediate = true) { w.javaClass.getMethod("hideMainFloatView").invoke(w) }
+                } else {
+                    closeNow = true
+                    SheetBus.model.closing = true
+                    try {
+                        sheetFor?.javaClass?.getMethod("hideMainFloatView")?.invoke(sheetFor)
+                    } catch (t: Throwable) {
+                        FLog.w("Popup", "close hideMainFloatView: ${t.message}")
+                        cancelTask(cl)
+                    } finally {
+                        closeNow = false
+                        main.post { removeSheet() }
+                    }
                 }
             }
 
