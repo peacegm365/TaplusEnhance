@@ -51,4 +51,18 @@ internal object TextSegmenter {
     private val connectors = setOf('-'.code, '_'.code, '\''.code, '’'.code)
 
     fun rebuild(pieces: List<Piece>): String = pieces.joinToString("") { it.text }
+
+    /** Preserve original separators inside each selected range, without copying skipped words. */
+    fun selected(source: String, pieces: List<Piece>, selected: List<Boolean>): String {
+        if (pieces.isEmpty() || pieces.size != selected.size) return ""
+        if (selected.all { it }) return source
+        return buildString {
+            for ((i, piece) in pieces.withIndex()) {
+                if (!selected[i]) continue
+                if (i > 0 && selected[i - 1]) append(source, pieces[i - 1].end, piece.start)
+                else if (isNotEmpty()) append(' ')
+                append(piece.text)
+            }
+        }
+    }
 }

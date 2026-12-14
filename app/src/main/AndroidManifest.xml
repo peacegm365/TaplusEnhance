@@ -8,6 +8,20 @@
         android:icon="@drawable/ic_module"
         android:allowBackup="false"
         android:hasCode="true">
+        <service
+            android:name=".accessibility.TextCaptureService"
+            android:enabled="@bool/supports_text_capture"
+            android:exported="true"
+            android:label="@string/capture_label"
+            android:process=":capture"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/text_capture" />
+        </service>
         <activity
             android:name=".ui.MediaShareActivity"
             android:exported="true"

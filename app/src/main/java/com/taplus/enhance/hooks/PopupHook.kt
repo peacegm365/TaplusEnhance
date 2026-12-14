@@ -198,13 +198,13 @@ object PopupHook {
         true
     }.getOrDefault(false)
 
-    internal fun applyInitialText(cl: ClassLoader, window: Any, bounds: Rect, text: String) {
+    internal fun applyInitialText(cl: ClassLoader, window: Any, bounds: Rect, text: String, original: Boolean) {
         if (sheetFor !== window || SheetBus.model.closing || initialFrame?.first !== window) return
         if (!updateInitialFrame(cl, window, bounds)) return
         imageRequest++ // Discard OCR already queued for the provisional frame.
         nativeTextFrame = window to Rect(bounds)
         imageOcrText = window to text
-        SheetBus.model.text = text
+        if (original) SheetBus.model.setOriginal(text) else SheetBus.model.text = text
         endLoading(window, emptyList())
     }
 
@@ -267,8 +267,10 @@ object PopupHook {
             loadingToken++
             val model = SheetBus.model
             val raw = imageOcrText?.takeIf { it.first === window }?.second ?: model.text
-            val displayWords = segment(raw ?: model.text.orEmpty(), words)
-            if (model.words != displayWords) model.setWords(displayWords)
+            if (!model.hasOriginal(raw)) {
+                val displayWords = segment(raw ?: model.text.orEmpty(), words)
+                if (model.words != displayWords) model.setWords(displayWords)
+            }
             model.loading = false
             model.canRetry = model.words.isEmpty()
             FLog.w("Popup", "segments=${words.size}")
@@ -737,7 +739,8 @@ object PopupHook {
             }.getOrNull().orEmpty()
             model.text = text
             if (text.isNotBlank()) nativeTextFrame = initialFrame
-            if (text.isNotBlank()) model.setWords(segment(text, emptyList()))
+            if (OcrFallbackHook.isOriginal(self)) model.setOriginal(text)
+            else if (text.isNotBlank()) model.setWords(segment(text, emptyList()))
             model.bitmap = PopupWindow.toImageBitmap(hostBitmap(cl))
             val needLoading = model.words.isEmpty() && text.isNotEmpty()
             model.loading = needLoading

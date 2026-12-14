@@ -1,10 +1,22 @@
 package com.taplus.enhance.ui
 
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.res.Resources
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import com.taplus.enhance.config.Config
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.ThemeController
+
+/** Compose's accessibility delegate resolves state strings using IDs from the module APK. */
+internal fun Context.forModuleCompose(): Context {
+    val module = runCatching { packageManager.getResourcesForApplication(Config.MODULE) }.getOrNull() ?: return this
+    return object : ContextWrapper(this) {
+        override fun getResources(): Resources = module
+    }
+}
 
 /** Both the settings content and floating cards must follow the host's night configuration. */
 @Composable

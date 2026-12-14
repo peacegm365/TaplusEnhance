@@ -64,7 +64,7 @@ class ModuleEntry : XposedModule() {
 
     private fun unchanged(ctx: android.content.Context?, keys: List<String>): Boolean = runCatching {
         val current = ownFingerprints ?: return false
-        val path = ctx?.packageManager?.getApplicationInfo("io.github.peacegm365.TaplusEnhance", 0)?.sourceDir
+        val path = ctx?.packageManager?.getApplicationInfo(Config.MODULE, 0)?.sourceDir
             ?: return false
         java.util.zip.ZipFile(path).use { apk ->
             val entry = apk.getEntry("taplus-reload.properties") ?: return false

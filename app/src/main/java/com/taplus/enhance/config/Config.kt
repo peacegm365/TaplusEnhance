@@ -28,6 +28,7 @@ data class SwitchMeta(
  */
 object Config {
     const val TAG = "TaplusEnhance"
+    const val MODULE = "io.github.peacegm365.TaplusEnhance"
     const val HOST = "com.miui.contentextension"
     const val CATCHER = "com.miui.contentcatcher"
 

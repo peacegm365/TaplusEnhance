@@ -22,6 +22,7 @@ import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.ViewConfiguration
+import com.taplus.enhance.accessibility.CaptureRequest
 import com.taplus.enhance.config.Config
 import com.taplus.enhance.util.L
 import io.github.libxposed.api.XposedInterface
@@ -91,12 +92,12 @@ internal object ScreenHoldHook {
                 fun usable() = !retired && bootProperty.invoke(null, "sys.boot_completed", false) == true &&
                     users.isUserUnlocked && power.isInteractive && !keys.isKeyguardLocked
                 val globalLock = requireNotNull(lock.get(self))
-                fun canCapture(hold: Hold): Boolean {
-                    val info = ctx.packageManager.getActivityInfo(hold.target.app, PackageManager.GET_META_DATA)
+                fun canCapture(app: ComponentName): Boolean {
+                    val info = ctx.packageManager.getActivityInfo(app, PackageManager.GET_META_DATA)
                     return info.metaData?.getBoolean("catcher_not_fetch") != true
                 }
                 var monitor: GestureMonitor? = null // Access only on inputHandler.
-                val observer = Observer(ctx, inputHandler, ::usable, target = { x, y ->
+                fun targetAt(x: Float, y: Float): Target? =
                     if (!usable()) null else synchronized(globalLock) {
                         val dc = getDisplay.invoke(self) ?: return@synchronized null
                         val win = hit.invoke(dc, x, y) ?: return@synchronized null
@@ -106,10 +107,10 @@ internal object ScreenHoldHook {
                         if (currentUser != 0 || userId.invoke(null, uid.getInt(win)) != currentUser) return@synchronized null
                         Target(win, app, currentUser)
                     }
-                }, canSuppress = { monitor != null }, suppress = { hold ->
-                    if (canCapture(hold) && usable()) monitor?.takeOver?.invoke()
+                val observer = Observer(ctx, inputHandler, ::usable, target = ::targetAt, canSuppress = { monitor != null }, suppress = { hold ->
+                    if (canCapture(hold.target.app) && usable()) monitor?.takeOver?.invoke()
                 }, send = { hold ->
-                    if (canCapture(hold)) {
+                    if (canCapture(hold.target.app)) {
                         val intent = Intent(ACTION).setClassName(Config.HOST, SERVICE)
                             .putExtra("target", hold.target.app).putExtra("at", SystemClock.uptimeMillis())
                             .putExtra("x", hold.x).putExtra("y", hold.y)
@@ -128,6 +129,14 @@ internal object ScreenHoldHook {
                 }
                 register.invoke(self, proxy, 0)
                 val resolver = ctx.contentResolver
+                // Native empty picks do not necessarily pass through the hold observer.
+                // Recheck both touch points against the same non-secure app window.
+                val gate = if (android.os.Build.VERSION.SDK_INT >= 34) CaptureRequest.gate { app, points ->
+                    val first = targetAt(points.first().x, points.first().y)
+                    first?.app == app && (points.size == 1 || targetAt(points[1].x, points[1].y) == first) &&
+                        Settings.System.getInt(resolver, K_ENABLED, 0) == 1 &&
+                        observer.allowed(app.packageName) && canCapture(app)
+                } else null
                 fun refreshMonitor() {
                     if (retired) return
                     observer.reset()
@@ -165,6 +174,7 @@ internal object ScreenHoldHook {
                     inputHandler.post {
                         observer.reset()
                         runCatching { ctx.unregisterReceiver(screen) }
+                        if (gate != null) runCatching { ctx.unregisterReceiver(gate) }
                         runCatching { resolver.unregisterContentObserver(changes) }
                         val old = monitor
                         monitor = null
@@ -173,6 +183,10 @@ internal object ScreenHoldHook {
                         }.onFailure { L.w("ScreenHold", "detach input observer failed: $it") }
                     }
                 }
+                if (gate != null) runCatching {
+                    ctx.registerReceiver(gate, IntentFilter(CaptureRequest.CHECK),
+                        "android.permission.READ_FRAME_BUFFER", main, Context.RECEIVER_EXPORTED)
+                }.onFailure { L.w("ScreenHold", "window check unavailable: ${it.javaClass.simpleName}") }
                 runCatching {
                     ctx.registerReceiver(screen, IntentFilter().apply {
                         addAction(Intent.ACTION_SCREEN_OFF)
@@ -357,7 +371,7 @@ internal object ScreenHoldHook {
 
         private fun enabled() = usable() && (forceEnabled() || suppressEnabled()) && Settings.System.getInt(settings, K_ENABLED, 0) == 1
 
-        private fun allowed(pkg: String): Boolean {
+        fun allowed(pkg: String): Boolean {
             if (pkg == "com.miui.personalassistant" || pkg == "com.android.systemui" || pkg == "com.miui.home") return false
             val raw = Settings.Global.getString(settings, "taplus_blacklist").orEmpty()
             if (raw.isBlank()) return true
