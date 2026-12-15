@@ -3,6 +3,7 @@ package com.taplus.enhance.hooks
 import android.app.Activity
 import android.os.Bundle
 import android.content.Context
+import android.content.Intent
 import android.content.ClipData
 import android.util.AttributeSet
 import android.view.DragEvent
@@ -12,6 +13,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.widget.CompoundButton
 import android.widget.FrameLayout
+import com.taplus.enhance.accessibility.CaptureRequest
 import com.taplus.enhance.config.Config
 import com.taplus.enhance.config.SwitchMeta
 import com.taplus.enhance.copydirect.CopyDirectCatalog
@@ -195,15 +197,15 @@ object SettingsHook {
             api.hook(method).intercept { chain ->
                 val act = chain.getThisObject() as? Activity
                 customPages.remove(act)?.dispose()
-                refreshDirectPages.remove(act)
+                refreshPages.remove(act)
                 chain.proceed()
             }
         }
         cl.cls("miuix.appcompat.app.AppCompatActivity")?.method("onPostResume")?.let { method ->
             api.hook(method).intercept { chain ->
                 val result = chain.proceed()
-                refreshDirectPages[chain.getThisObject() as? Activity]?.let { refresh ->
-                    runCatching(refresh).onFailure { L.w("Settings", "refresh copy direct pages: $it") }
+                refreshPages[chain.getThisObject() as? Activity]?.let { refresh ->
+                    runCatching(refresh).onFailure { L.w("Settings", "refresh settings: $it") }
                 }
                 result
             }
@@ -403,7 +405,7 @@ object SettingsHook {
     /** 规则仓库二级页的 category 标识 */
     private const val CATEGORY_RULE_REPO = "taplus_rule_repo"
     private val customPages = WeakHashMap<Activity, CustomRulesPage>()
-    private val refreshDirectPages = WeakHashMap<Activity, () -> Unit>()
+    private val refreshPages = WeakHashMap<Activity, () -> Unit>()
     private val customRuleEdits = WeakHashMap<Any, (String) -> Unit>()
     private data class SecondaryDragRow(val key: String, val move: (String, String) -> Unit)
     private fun sortTouchListener(entry: SecondaryDragRow): View.OnTouchListener {
@@ -576,6 +578,7 @@ object SettingsHook {
             if (meta.key == Config.SCREEN_HOLD) {
                 addHoldDelay(ctx, cat, order++, extra = false)
                 addHoldDelay(ctx, cat, order++, extra = true)
+                if (android.os.Build.VERSION.SDK_INT >= 34) addAccessibilityEntry(ctx, cat, order++)
             }
         }
         L.i("Settings", "embedded ${added.size} switches")
@@ -628,6 +631,30 @@ object SettingsHook {
             cls.getMethod("setOnPreferenceChangeListener", listener).invoke(pref, handler)
             pref.takeIf { addPref(parent, it) }
         }.onFailure { L.w("Settings", "browser dropdown: ${it.cause ?: it}") }.getOrNull()
+    }
+
+    private fun addAccessibilityEntry(ctx: Context, category: Any, order: Int) {
+        val cls = textPrefCls ?: return
+        val row = newPref(cls, category.callNoArgs("getContext") as? Context ?: ctx) ?: return
+        setKey(row, "taplus_accessibility_entry")
+        setAny(row, "setTitle", CharSequence::class.java, "无障碍文字抓取")
+        fun refresh() {
+            val enabled = runCatching { CaptureRequest.enabled(ctx) }.getOrDefault(false)
+            val summary = if (enabled) "已开启。普通抓取未命中时读取触点原文，开启「强制抓取」后可回退到 OCR"
+                else "未开启。点此进入系统辅助功能，在「已下载的应用」中开启「传送门增强 · 文字抓取」"
+            setAny(row, "setSummary", CharSequence::class.java, summary)
+        }
+        refresh()
+        if (ctx is Activity) refreshPages[ctx] = ::refresh
+        setAny(row, "setPersistent", BOOL, false)
+        setAny(row, "setOrder", INT, order)
+        bindClick(cls, row) {
+            runCatching {
+                ctx.startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }.isSuccess
+        }
+        addPref(category, row)
     }
 
     private fun addHoldDelay(ctx: Context, category: Any, order: Int, extra: Boolean): Any? {
@@ -807,7 +834,7 @@ object SettingsHook {
         if (categoryKey == RuleFormat.PAGE) {
             val act = frag.callNoArgs("getActivity") as? Activity ?: return
             val page = customPages.getOrPut(act) { CustomRulesPage(act) }
-            refreshDirectPages[act] = page::refresh
+            refreshPages[act] = page::refresh
             return
         }
         val catalog = CopyDirectCatalog.read(ctx)
@@ -886,7 +913,7 @@ object SettingsHook {
                 }
                 applyOrder()
             }
-            refreshDirectPages[act] = refresh
+            refreshPages[act] = refresh
             refresh()
             L.i("Settings", "copy direct category entries embedded")
             return

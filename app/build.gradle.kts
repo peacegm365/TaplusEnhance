@@ -37,7 +37,8 @@ val generateReloadFingerprints = tasks.register("generateReloadFingerprints") {
         val meta = reloadOutput.get().file("taplus-reload.properties").asFile
         meta.parentFile.mkdirs()
         meta.writeText(listOf(
-            "system=" + fingerprint { shared(it) || it.endsWith("/ScreenHoldHook.kt") || it.endsWith("/BackTapHook.kt") || it.endsWith("/HomeGestureHook.kt") },
+            "system=" + fingerprint { shared(it) || it.endsWith("/ScreenHoldHook.kt") ||
+                it.endsWith("/CaptureRequest.kt") || it.endsWith("/BackTapHook.kt") || it.endsWith("/HomeGestureHook.kt") },
             "catcher=" + fingerprint { shared(it) || it.endsWith("/CatcherHook.kt") },
             "portal=" + fingerprint { !it.endsWith("/CatcherHook.kt") },
         ).joinToString("\n", postfix = "\n"))
@@ -113,6 +114,8 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+
     // Xposed/LSPosed 现代 API，仅编译期，不打包进 APK
     compileOnly("io.github.libxposed:api:102.0.0")
 

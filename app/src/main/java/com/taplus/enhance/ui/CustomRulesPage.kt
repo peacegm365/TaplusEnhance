@@ -86,6 +86,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /** Actions for the native DevModeFragment preference page. */
 internal class CustomRulesPage(private val activity: Activity) {
+    private val composeContext by lazy { activity.forModuleCompose() }
     private val loader = activity.classLoader
     private val clipboard get() = activity.getSystemService(ClipboardManager::class.java)
     private var toolbarSlot: View? = null
@@ -304,7 +305,7 @@ internal class CustomRulesPage(private val activity: Activity) {
         // The host lays out its list behind the native action bar. Mirror its visible bottom edge.
         repeat(container.childCount) { container.getChildAt(it).visibility = View.INVISIBLE }
         activity.window.decorView.setViewTreeLifecycleOwner(owners)
-        val compose = ComposeView(activity).apply {
+        val compose = ComposeView(composeContext).apply {
             setViewTreeLifecycleOwner(owners)
             setViewTreeViewModelStoreOwner(owners)
             setViewTreeSavedStateRegistryOwner(owners)
@@ -377,7 +378,7 @@ internal class CustomRulesPage(private val activity: Activity) {
         }
         // WindowRecomposer resolves its lifecycle at DecorView, not at the nested ComposeView.
         decor.setViewTreeLifecycleOwner(owners)
-        val compose = ComposeView(activity).apply {
+        val compose = ComposeView(composeContext).apply {
             setViewTreeLifecycleOwner(owners)
             setViewTreeViewModelStoreOwner(owners)
             setViewTreeSavedStateRegistryOwner(owners)
@@ -538,7 +539,7 @@ internal class CustomRulesPage(private val activity: Activity) {
             builder.javaClass.getMethod("setMultiChoiceItems", Array<CharSequence>::class.java,
                 BooleanArray::class.java, DialogInterface.OnMultiChoiceClickListener::class.java)
                 .invoke(builder, items, selected, listener)
-            val selectAll = ComposeView(activity).apply {
+            val selectAll = ComposeView(composeContext).apply {
                 setViewTreeLifecycleOwner(owners)
                 setViewTreeViewModelStoreOwner(owners)
                 setViewTreeSavedStateRegistryOwner(owners)
@@ -598,7 +599,7 @@ internal class CustomRulesPage(private val activity: Activity) {
                 "作者名（可选）" to author, "版本号" to version, "版本名" to versionName,
                 "规则说明（可选）" to desc,
             )
-            val form = ComposeView(activity).apply {
+            val form = ComposeView(composeContext).apply {
                 setViewTreeLifecycleOwner(owners)
                 setViewTreeViewModelStoreOwner(owners)
                 setViewTreeSavedStateRegistryOwner(owners)

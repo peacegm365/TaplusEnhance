@@ -2,4 +2,7 @@
 <resources>
     <string name="app_name">小米传送门增强</string>
     <string name="app_description">小米传送门增强模块</string>
+    <bool name="supports_text_capture">false</bool>
+    <string name="capture_label">传送门增强 · 文字抓取</string>
+    <string name="capture_description">仅在你长按触发传送门且普通抓取没有取得内容时，读取触点附近的界面文字和位置，交给传送门处理。未命中时沿用原有识别方式。不会监听界面变化或代你操作。可随时在此关闭。</string>
 </resources>

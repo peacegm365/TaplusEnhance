@@ -111,6 +111,7 @@ import top.yukonga.miuix.kmp.icon.extended.SelectAll
 import top.yukonga.miuix.kmp.icon.extended.Share
 import top.yukonga.miuix.kmp.icon.extended.Translate
 import com.taplus.enhance.ui.PortalTheme
+import com.taplus.enhance.text.TextSegmenter
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import kotlin.math.max
 import kotlin.math.min
@@ -176,8 +177,18 @@ class SheetModel {
     val words = mutableStateListOf<String>()
     val selected = mutableStateListOf<Boolean>()
     val recommends = mutableStateListOf<RecommendItem>()
+    private var original: Pair<String, List<TextSegmenter.Piece>>? = null
+    internal fun hasOriginal(source: String?) = source != null && original?.first == source
+
+    internal fun setOriginal(source: String, singleHan: Boolean) {
+        val pieces = TextSegmenter.segment(source, singleHan)
+        text = source
+        setWords(pieces.map { it.text })
+        original = source to pieces
+    }
 
     fun setWords(list: List<String>) {
+        original = null
         finishDragSelect()
         words.clear()
         words.addAll(list)
@@ -232,6 +243,7 @@ class SheetModel {
         this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'
 
     fun selectedText(): String {
+        original?.takeIf { it.first == text }?.let { return TextSegmenter.selected(it.first, it.second, selected) }
         val sb = StringBuilder()
         words.forEachIndexed { i, w ->
             if (selected.getOrElse(i) { false }) {

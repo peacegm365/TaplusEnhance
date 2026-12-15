@@ -20,6 +20,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.ComposeView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import com.taplus.enhance.ui.forModuleCompose
 import com.taplus.enhance.util.FLog
 
 /** 在宿主截图视图上方只加入底部卡片；屏幕其余区域仍由宿主处理。 */
@@ -51,7 +52,8 @@ class PopupWindow(private val screenshotView: View?) {
         return runCatching {
             val own = ComposeOwners().also { it.create() }
             owners = own
-            val view = ComposeView(parent.context)
+            val composeContext = parent.context.forModuleCompose()
+            val view = ComposeView(composeContext)
             composeView = view
             root = parent
             floating = parent.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -67,7 +69,7 @@ class PopupWindow(private val screenshotView: View?) {
                 RelativeLayout.LayoutParams(-1, -2).apply { addRule(RelativeLayout.ALIGN_PARENT_BOTTOM) })
             val density = parent.resources.displayMetrics.density
             fun px(dp: Float) = (dp * density + 0.5f).toInt()
-            val buttons = ComposeView(parent.context).apply {
+            val buttons = ComposeView(composeContext).apply {
                 setTreeOwners(this, own)
                 setContent {
                     SheetControls(collapsed, ::toggle) { SheetBus.onUiAction("close") }

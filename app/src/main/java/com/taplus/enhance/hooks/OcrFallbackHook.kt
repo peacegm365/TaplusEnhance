@@ -11,6 +11,9 @@ import android.view.View
 import androidx.core.view.doOnPreDraw
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import com.taplus.enhance.accessibility.CaptureRequest
+import com.taplus.enhance.accessibility.LabelRows
 import com.taplus.enhance.config.Config
 import com.taplus.enhance.copydirect.repairOcrShareUrl
 import com.taplus.enhance.ocr.OcrEngines
@@ -24,7 +27,7 @@ import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
 
-/** Local OCR for a host pick with a touch point but no native text. */
+/** Local selection for host picks without native content. */
 object OcrFallbackHook {
     private const val SVC =
         "com.miui.contentextension.services.TextContentExtensionService"
@@ -52,6 +55,7 @@ object OcrFallbackHook {
         PortalIntentBall.dismiss()
         main.removeCallbacksAndMessages(null)
         resetDelegate = null
+        originalWindow = null
         ready = null
     }
 
@@ -105,6 +109,13 @@ object OcrFallbackHook {
     private val ocrWorker = HostWorkers.Worker()
     private val forceFrameWorker = HostWorkers.Worker()
     private data class Selection(val text: String?, val rect: Rect)
+    private class Fallback(val pick: Any, val target: ComponentName, val points: List<PointF>) {
+        // Produced and consumed on the same serial worker.
+        var hit: CaptureRequest.Hit? = null
+    }
+
+    private var originalWindow: Any? = null
+    internal fun isOriginal(window: Any) = originalWindow === window
     private var ready: Pair<Any, Selection>? = null // Main thread only
     private fun stageSelection(window: Any, selection: Selection) {
         // The host reads mPickedRect in its posted showMainFloat runnable. Set it
@@ -236,7 +247,33 @@ object OcrFallbackHook {
             result
         }
 
-        fun submit(self: Any, pick: Any, bundle: Bundle, imageWindow: Any) {
+        fun Bundle.hasImage() = containsKey("viewBitmap") || !getString("imgUrl").isNullOrBlank()
+
+        // Check the touch before TaplusSplashFloatView covers the right side of the app.
+        // The portal can prepare its screenshot while we wait for the reply on the worker.
+        fun begin(self: Any, pick: Any, bundle: Bundle, onHit: ((Fallback) -> Unit)? = null): Fallback? {
+            if (Runtime.retired || bundle.getBoolean(BackTapHook.PICK) || bundle.getBoolean(ScreenHoldReceiver.BALL_FALLBACK) ||
+                bundle.hasImage() || !bundle.getCharSequence("viewContent").isNullOrBlank() ||
+                !(content.get(null) as? CharSequence).isNullOrBlank() ||
+                pick.pickBundle("image_pick", "image_pick_mode")?.hasImage() == true) return null
+            val points = touchPoints(pick, bundle).map { PointF(it.x, it.y) }
+            if (points.isEmpty()) return null
+            val ctx = self.selfCtx() ?: Runtime.ctx() ?: return null
+            val top = topActivity.invoke(null, ctx) as? ComponentName ?: return null
+            if (top.packageName != pick.callNoArgs("getInjectorToken")?.callNoArgs("getPkgName")) return null
+            val fallback = Fallback(pick, top, points)
+            val until = SystemClock.uptimeMillis() + CaptureRequest.TIMEOUT_MS
+            ocrWorker.execute {
+                if (catcherResult.get(null) !== pick) return@execute
+                fallback.hit = runCatching {
+                    CaptureRequest.query(ctx, top, points, until)?.takeUnless { isDouyinPlaybackLabel(top.packageName, it.text) }
+                }.onFailure { L.w("Capture", "fallback: ${it.javaClass.simpleName}") }.getOrNull()
+                if (onHit != null && fallback.hit != null) main.post { onHit(fallback) }
+            }
+            return fallback
+        }
+
+        fun submit(self: Any, pick: Any, bundle: Bundle, imageWindow: Any, fallback: Fallback?) {
             if (Runtime.retired) return
             val forced = bundle.getBoolean(ScreenHoldReceiver.FORCE_LOCAL)
             val backTap = bundle.getBoolean(BackTapHook.PICK)
@@ -244,23 +281,24 @@ object OcrFallbackHook {
             // text for this gesture, our forced capture must stand down entirely — otherwise
             // both paths fight over the bubble and it flickers. Native text is in sContent
             // before showMainFloat runs, while a forced pick is submitted with empty content.
-            if (forced && !bundle.getBoolean(ScreenHoldReceiver.BALL_FALLBACK) && !(content.get(null) as? String).isNullOrBlank()) {
+            if (forced && !bundle.getBoolean(ScreenHoldReceiver.BALL_FALLBACK) && !(content.get(null) as? CharSequence).isNullOrBlank()) {
                 L.d("ScreenHold", "forced pick yielded to native text capture")
                 return
             }
-            val hasImage = bundle.containsKey("viewBitmap") || !bundle.getString("imgUrl").isNullOrBlank()
+            val hasImage = bundle.hasImage()
             val ballFallback = bundle.getBoolean(ScreenHoldReceiver.BALL_FALLBACK)
             val shot = imageWindow.fieldDeep("mScreenShot")?.get(imageWindow) as? Bitmap
             val ctx = self.selfCtx() ?: Runtime.ctx() ?: return
-            if (!hasImage && !backTap && !ballFallback && !screenFallbackEnabled(ctx)) return
+            val screenPick = !hasImage && !backTap && !ballFallback
+            val allowOcr = screenPick && screenFallbackEnabled(ctx)
+            if (screenPick && !allowOcr && (forced || fallback == null)) return
             val source = pick.callNoArgs("getInjectorToken")?.callNoArgs("getPkgName") as? String ?: return
             val top = topActivity.invoke(null, ctx) as? ComponentName
             if (!ballFallback && (top == null || top.packageName != source)) return
             val points = touchPoints(pick, bundle)
-            val hasNativeText = isTextMode() && !(content.get(null) as? String).isNullOrBlank()
+            val hasNativeText = isTextMode() && !(content.get(null) as? CharSequence).isNullOrBlank()
             // Keep real image picks and native single-finger text unchanged.
-            val useTouchFrame = !hasImage && (!hasNativeText || points.size == 2)
-            if (!forced && !backTap && useTouchFrame && !hasNativeText && shot != null && points.isNotEmpty()) {
+            if (allowOcr && !forced && !hasNativeText && shot != null && points.isNotEmpty()) {
                 touchFrame(ctx, shot, points)?.let { ready = imageWindow to Selection(null, it) }
             }
 
@@ -326,7 +364,7 @@ object OcrFallbackHook {
                             if (Runtime.retired || catcherResult.get(null) !== pick) return
                             val readyShot = imageWindow.fieldDeep("mScreenShot")?.get(imageWindow) as? Bitmap
                             if (readyShot != null && !readyShot.isRecycled) {
-                                submit(self, pick, bundle, imageWindow)
+                                submit(self, pick, bundle, imageWindow, null)
                             } else if (android.os.SystemClock.uptimeMillis() < deadline) {
                                 main.postDelayed({ waitForScreenshot() }, 50L)
                             } else {
@@ -435,61 +473,78 @@ object OcrFallbackHook {
                     if (catcherResult.get(null) !== pick || input.isRecycled) return@execute
                     val screen = Rect(0, 0, input.width, input.height)
                     val density = ctx.resources.displayMetrics.density
-                    val radius = (96 * density).roundToInt()
-                    val vertical = forced && verticalTextGesture(points, TOUCH_REACH_DP * density)
-                    val probe = if (forced) ForcedCaptureEngine.textBand(input, points, density)
-                        .takeUnless { it.isEmpty } ?: return@execute else screen
-                    val useLocated = forced && activeEngine(ctx) === PPOcrEngine
-                    fun located(local: Bitmap, area: Rect): Selection? =
-                        if (useLocated) locatedText(local, ctx, area, points) else null
-                    fun systemHit(result: Any?, area: Rect): Selection? = result
-                        ?.takeIf { useTouchFrame && points.isNotEmpty() }
-                        ?.let { recognizeNear(it, ctx, area, points, strict = forced) }
-
-                    val local = if (probe != screen) Bitmap.createBitmap(input, probe.left, probe.top, probe.width(), probe.height()) else input
-                    if (local !== input) cropped = local
-                    val localHit = located(local, probe)
-                    val result = if (localHit == null && (!useLocated || android.os.SystemClock.uptimeMillis() < deadline))
-                        systemOcr(local, ctx, cl) else null
-                    var hit = localHit ?: systemHit(result, probe)
-                    // If the full-width band missed, retry around the finger column.
-                    if (hit == null && vertical && catcherResult.get(null) === pick && android.os.SystemClock.uptimeMillis() < deadline) {
-                        val column = Rect(probe).apply {
-                            left = maxOf(0, floor(points.minOf { it.x }).toInt() - radius)
-                            right = minOf(input.width, ceil(points.maxOf { it.x }).toInt() + radius)
+                    val semantic = fallback?.takeIf { it.target == top && it.points == points }?.hit?.let {
+                        if (!it.bounds.intersect(screen)) return@let null
+                        if (it.row) {
+                            val pad = (3 * density).roundToInt()
+                            if (!runCatching { LabelRows.tighten(input, it.bounds, points, pad) }.getOrDefault(false)) return@let null
                         }
-                        if (!column.isEmpty && column.width() < probe.width()) {
-                            val focused = Bitmap.createBitmap(input, column.left, column.top, column.width(), column.height())
-                            try {
-                                hit = located(focused, column) ?: if (android.os.SystemClock.uptimeMillis() < deadline) {
-                                    systemHit(systemOcr(focused, ctx, cl), column)
-                                } else null
-                            } finally { focused.recycle() }
-                        }
+                        Selection(it.text, it.bounds)
                     }
-                    val applied = if (forced) hit?.refine(input, density) else hit
-                    val selection = if (forced && applied == null) {
-                        outline?.get()
-                        val bounds = frame ?: touchFrame(ctx, input, points, compact = true) ?: return@execute
-                        Selection(null, bounds)
-                    } else applied
-                    val recognized = selection?.text ?: if (forced || hasNativeText) "" else parseOcrText(result)
+                    var result: Any? = null
+                    val selection = semantic ?: run {
+                        if (!allowOcr) return@execute
+                        val radius = (96 * density).roundToInt()
+                        val vertical = forced && verticalTextGesture(points, TOUCH_REACH_DP * density)
+                        val probe = if (forced) ForcedCaptureEngine.textBand(input, points, density)
+                            .takeUnless { it.isEmpty } ?: return@execute else screen
+                        val useLocated = forced && activeEngine(ctx) === PPOcrEngine
+                        fun located(local: Bitmap, area: Rect): Selection? =
+                            if (useLocated) locatedText(local, ctx, area, points) else null
+                        fun systemHit(result: Any?, area: Rect): Selection? = result
+                            ?.takeIf { points.isNotEmpty() }
+                            ?.let { recognizeNear(it, ctx, area, points, strict = forced) }
+
+                        val local = if (probe != screen) Bitmap.createBitmap(input, probe.left, probe.top, probe.width(), probe.height()) else input
+                        if (local !== input) cropped = local
+                        val localHit = located(local, probe)
+                        result = if (localHit == null && (!useLocated || android.os.SystemClock.uptimeMillis() < deadline))
+                            systemOcr(local, ctx, cl) else null
+                        var hit = localHit ?: systemHit(result, probe)
+                        // If the full-width band missed, retry around the finger column.
+                        if (hit == null && vertical && catcherResult.get(null) === pick && android.os.SystemClock.uptimeMillis() < deadline) {
+                            val column = Rect(probe).apply {
+                                left = maxOf(0, floor(points.minOf { it.x }).toInt() - radius)
+                                right = minOf(input.width, ceil(points.maxOf { it.x }).toInt() + radius)
+                            }
+                            if (!column.isEmpty && column.width() < probe.width()) {
+                                val focused = Bitmap.createBitmap(input, column.left, column.top, column.width(), column.height())
+                                try {
+                                    hit = located(focused, column) ?: if (android.os.SystemClock.uptimeMillis() < deadline) {
+                                        systemHit(systemOcr(focused, ctx, cl), column)
+                                    } else null
+                                } finally { focused.recycle() }
+                            }
+                        }
+                        val applied = if (forced) hit?.refine(input, density) else hit
+                        if (forced && applied == null) {
+                            outline?.get()
+                            val bounds = frame ?: touchFrame(ctx, input, points, compact = true) ?: return@execute
+                            Selection(null, bounds)
+                        } else applied
+                    }
+                    val recognized = selection?.text ?: if (forced) "" else parseOcrText(result)
                     main.post {
                         runCatching {
                             if (Runtime.retired || (pending != null && classifying !== pending)) return@runCatching
-                            if (!screenFallbackEnabled(ctx) || catcherResult.get(null) !== pick || topActivity.invoke(null, ctx) != top ||
+                            if ((forced || semantic == null) && !screenFallbackEnabled(ctx)) return@runCatching
+                            if (catcherResult.get(null) !== pick || topActivity.invoke(null, ctx) != top ||
                                 mainFloat.get(self) !== imageWindow || finished.getBoolean(null)) return@runCatching
+                            if (semantic != null && (!(content.get(null) as? CharSequence).isNullOrBlank() ||
+                                pick.pickBundle("image_pick", "image_pick_mode")?.hasImage() == true)) return@runCatching
                             if (selection != null) {
-                                if (forced) isText.setBoolean(null, selection.text != null)
-                                if (!showing.getBoolean(null)) {
-                                    stageSelection(imageWindow, selection)
-                                    finishBubble(true)
-                                    if (selection.text == null) enqueuePictureText(input, selection.rect)
-                                } else if (!forced) PopupHook.applyInitialText(cl, imageWindow, selection.rect, recognized)
+                                if (showing.getBoolean(null)) {
+                                    if (!forced) PopupHook.applyInitialText(cl, imageWindow, selection.rect, recognized, semantic != null)
+                                    return@runCatching
+                                }
+                                originalWindow = if (semantic != null) imageWindow else null
+                                if (forced || semantic != null) isText.setBoolean(null, selection.text != null)
+                                stageSelection(imageWindow, selection)
+                                finishBubble(true)
+                                if (selection.text == null) enqueuePictureText(input, selection.rect)
                             }
                             if (recognized.isNotBlank()) splashFloat?.get(self)?.let { splash ->
-                                val searchText = if (hasNativeText) null else recognized
-                                CopyDirectBubbleHook.onOcrText(splash, recognized, searchText)
+                                CopyDirectBubbleHook.onOcrText(splash, recognized, recognized)
                             }
                         }.onFailure { L.w("Ocr", "local selection expired: ${it.javaClass.simpleName}") }
                     }
@@ -516,7 +571,8 @@ object OcrFallbackHook {
                 if (selection.text != null && chain.getArg(0) == true) {
                     val ctx = self.selfCtx() ?: Runtime.ctx() ?: return@runCatching
                     content.set(null, selection.text)
-                    segment.invoke(null, ctx, selection.text, true)
+                    // The sheet segments verbatim text locally, without the host recommendation API.
+                    if (!isOriginal(window)) segment.invoke(null, ctx, selection.text, true)
                 }
             }.onFailure { L.w("Ocr", "apply local selection failed: ${it.javaClass.simpleName}") }
             chain.proceed()
@@ -524,12 +580,15 @@ object OcrFallbackHook {
         svc.methodAny("destroyFloatView")?.let { method ->
             api.hook(method).intercept { chain ->
                 PortalIntentBall.dismiss()
+                originalWindow = null
                 classifying = null; deferred = false
                 backTapBubble = null; backTapText = null; backTapVisible = false
                 ready = null
                 chain.proceed()
             }
         }
+        // Only set during the synchronous startImage call for a confirmed node-only pick.
+        var prepared: Fallback? = null
         api.hook(onText).intercept { chain ->
             val self = chain.getThisObject()
             val pick = chain.arg(0)
@@ -544,17 +603,24 @@ object OcrFallbackHook {
                 if (self == null || pick == null) return@runCatching
                 val bundle = pick.pickBundle("text_pick", "pick_mode") ?: return@runCatching
                 val backTap = bundle.getBoolean(BackTapHook.PICK) || bundle.getBoolean(ScreenHoldReceiver.BALL_FALLBACK)
-                if (!backTap && !screenFallbackEnabled(ctx)) return@runCatching
                 // Do not take over native text or bypass presentation policy.
-                if (!bundle.getString("viewContent").isNullOrBlank() ||
+                if (!bundle.getCharSequence("viewContent").isNullOrBlank() ||
                     (!discardedLabel && bundle.getParcelableArray("touch_points").isNullOrEmpty()) ||
-                    !(content.get(null) as? String).isNullOrBlank()) return@runCatching
-                main.post {
-                    runCatching {
-                        if (Runtime.retired || (!backTap && !screenFallbackEnabled(ctx)) ||
-                            catcherResult.get(null) !== pick || !finished.getBoolean(null) ||
-                            !(content.get(null) as? String).isNullOrBlank() ||
-                            allowText.invoke(self, pick) != true) return@runCatching
+                    !(content.get(null) as? CharSequence).isNullOrBlank()) return@runCatching
+                if (!backTap && !screenFallbackEnabled(ctx) && (ctx == null || !CaptureRequest.enabled(ctx))) return@runCatching
+                fun showEmpty(fallback: Fallback?) {
+                    runCatching present@{
+                        if (Runtime.retired || catcherResult.get(null) !== pick || !finished.getBoolean(null) ||
+                            !(content.get(null) as? CharSequence).isNullOrBlank() ||
+                            pick.pickBundle("image_pick", "image_pick_mode")?.hasImage() == true ||
+                            allowText.invoke(self, pick) != true) return@present
+                        if (fallback != null && (topActivity.invoke(null, ctx) != fallback.target ||
+                            touchPoints(pick, bundle) != fallback.points)) return@present
+                        // With forced capture off, a miss must not start a screenshot or an empty bubble.
+                        if (!backTap && !screenFallbackEnabled(ctx) && fallback == null) {
+                            if (!bundle.getBoolean(ScreenHoldReceiver.FORCE_LOCAL)) begin(self, pick, bundle, ::showEmpty)
+                            return@present
+                        }
                         parsePoints.invoke(self, bundle)
                         if (bundle.getBoolean(ScreenHoldReceiver.FORCE_LOCAL)) {
                             // A screen pick has no source bitmap. Let initImageCard crop this task's
@@ -563,9 +629,11 @@ object OcrFallbackHook {
                             svc.method("setBackupBitmap", Bitmap::class.java)?.invoke(null, null)
                         }
                         // Create the host loading view. Forced picks bind the result after classification.
-                        startImage.invoke(self)
+                        prepared = fallback
+                        try { startImage.invoke(self) } finally { prepared = null }
                     }.onFailure { L.w("Ocr", "empty text bubble unavailable: ${it.javaClass.simpleName}") }
                 }
+                main.post { showEmpty(null) }
             }.onFailure { L.w("Ocr", "text pick unavailable: ${it.javaClass.simpleName}") }
             result
         }
@@ -575,17 +643,23 @@ object OcrFallbackHook {
         )) {
             api.hook(method).intercept { chain ->
                 val pick = catcherResult.get(null)
+                val self = chain.getThisObject()
+                if (pick == null || self == null) return@intercept chain.proceed()
+                if (method == startText && !(content.get(null) as? CharSequence).isNullOrBlank()) return@intercept chain.proceed()
+                val bundle = runCatching {
+                    val primary = pick.pickBundle(job, key)
+                    if (method == startImage && isTextMode() && primary?.hasImage() != true) {
+                        pick.pickBundle("text_pick", "pick_mode") ?: primary
+                    } else primary
+                }.getOrNull() ?: Bundle()
+                val fallback = prepared?.takeIf { it.pick === pick && method == startImage }
+                    ?: runCatching { begin(self, pick, bundle) }.getOrNull()
                 val result = chain.proceed()
                 runCatching {
-                    val self = chain.getThisObject() ?: return@runCatching
+                    if (catcherResult.get(null) !== pick) return@runCatching
+                    if (method == startText && !(content.get(null) as? CharSequence).isNullOrBlank()) return@runCatching
                     val window = mainFloat.get(self) ?: return@runCatching
-                    if (pick == null) return@runCatching
-                    val bundle = if (method == startImage && isTextMode() && pick.pickBundle(job, key)?.let { it.containsKey("viewBitmap") || !it.getString("imgUrl").isNullOrBlank() } != true) {
-                        pick.pickBundle("text_pick", "pick_mode") ?: pick.pickBundle(job, key)
-                    } else pick.pickBundle(job, key)
-
-                    if (method == startText && !(content.get(null) as? String).isNullOrBlank()) return@runCatching
-                    submit(self, pick, bundle ?: Bundle(), window)
+                    submit(self, pick, bundle, window, fallback)
                 }.onFailure { L.w("Ocr", "pick OCR unavailable: ${it.javaClass.simpleName}") }
                 result
             }
