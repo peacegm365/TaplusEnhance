@@ -75,16 +75,16 @@ object CopyDirectEngine {
             val rule = CustomRules.read(ctx).firstOrNull {
                 it.enabled && it.template == RuleFormat.BROWSER_SEARCH && enabled(ctx, CustomRules.builtInPageKey(ctx, it)) && Regex(it.trigger).containsMatchIn(query)
             } ?: return@runCatching null
-            browserSearchIntent(ctx, query)?.takeIf { it.resolveActivity(ctx.packageManager) != null }
+            if (!enabled(ctx, BubbleIcon.WEBSITE_ENABLED)) return@runCatching null
+            browserSearchIntent(ctx, query, BubbleIcon.selectedBrowser(ctx))?.takeIf { it.resolveActivity(ctx.packageManager) != null }
                 ?.let { Hit(rule.name, it, query, true, "搜索", search = true) }
         }.onFailure { L.w("CopyDirect", "custom search unavailable: $it") }.getOrNull()
         return if (search == null) regular else regular + search
     }
 
-    internal fun browserSearchIntent(ctx: Context, text: String): Intent? {
+    internal fun browserSearchIntent(ctx: Context, text: String, browser: String? = BubbleIcon.defaultBrowser(ctx)): Intent? {
         val query = text.trim()
         if (query.isEmpty()) return null
-        val browser = BubbleIcon.defaultBrowser(ctx)
         if (browser != null) {
             val search = Intent(Intent.ACTION_WEB_SEARCH).setPackage(browser).putExtra(SearchManager.QUERY, query)
             if (search.resolveActivity(ctx.packageManager) != null) return search
@@ -117,13 +117,14 @@ object CopyDirectEngine {
         val expand = RuleTemplate.expander(text, matchedText, link, rule.extraction, rule.parse,
             rule.encodeInput, rule.optional) ?: return null
         val destination = expand(rule.template, true) ?: return null
-        return (if (rule.intentUri) Intent.parseUri(destination, Intent.URI_INTENT_SCHEME)
+        val intent = (if (rule.intentUri) Intent.parseUri(destination, Intent.URI_INTENT_SCHEME)
             else Intent(rule.action, Uri.parse(destination))).apply {
             if (pkg.isNotEmpty()) setPackage(pkg)
             rule.extras?.let { extras ->
                 for (key in extras.keys()) putExtra(key, expand(extras.getString(key), false) ?: return null)
             }
         }
+        return if (rule.browser && pkg.isEmpty()) BubbleIcon.websiteIntent(ctx, intent) else intent
     }
 
     fun jump(ctx: Context, hit: Hit): Boolean = runCatching {

@@ -8,7 +8,7 @@ import java.util.Locale
 internal object TextSegmenter {
     data class Piece(val text: String, val start: Int, val end: Int)
 
-    fun segment(text: String): List<Piece> {
+    fun segment(text: String, singleHan: Boolean = true): List<Piece> {
         val urls = mutableMapOf<Int, Int>()
         var from = 0
         for (url in webUrls(text)) {
@@ -19,12 +19,15 @@ internal object TextSegmenter {
             }
         }
         val characters = BreakIterator.getCharacterInstance(Locale.ROOT).apply { setText(text) }
+        val words = if (singleHan) null else BreakIterator.getWordInstance(Locale.CHINESE).apply { setText(text) }
         return buildList {
             var index = 0
             while (index < text.length) {
                 val start = index
                 val cp = text.codePointAt(start)
                 index = urls[start] ?: if (isWord(cp)) wordEnd(text, start, urls)
+                    else if (words != null && Character.UnicodeScript.of(cp) == Character.UnicodeScript.HAN)
+                        words.following(start).coerceAtMost(urls.keys.filter { it > start }.minOrNull() ?: text.length)
                     else characters.following(start)
                 if (!Character.isWhitespace(cp) && !Character.isSpaceChar(cp)) {
                     add(Piece(text.substring(start, index), start, index))

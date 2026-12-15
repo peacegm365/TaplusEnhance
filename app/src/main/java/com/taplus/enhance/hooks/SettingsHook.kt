@@ -50,6 +50,7 @@ object SettingsHook {
     private const val CLICK_LISTENER = "androidx.preference.Preference\$OnPreferenceClickListener"
 
     private const val TITLE = "模块设置"
+    private const val ADDON_TITLE = "附加模块"
     private const val DEV_PREF_KEY = "developer_mode_pref"
 
     private val injected =
@@ -64,6 +65,63 @@ object SettingsHook {
 
     private val pages = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
 
+    private fun installClipboardEditor(api: XposedInterface, cl: ClassLoader) {
+        val splash = cl.cls("com.miui.contentextension.text.floatview.TaplusSplashFloatView") ?: return
+        val showEditor = splash.method("showEditorCards") ?: return
+        val clipboardCard = splash.field("mClipboardCard") ?: return
+        val loadingCard = splash.field("mLoadingCard") ?: return
+        val showClipboard = splash.method("showClipboardFloatView") ?: return
+        val startLoading = splash.method("lambda\$initView\$0") ?: return
+        val isClipboard = splash.field("mIsClipboardView") ?: return
+        val hide = splash.method("hideSplashFloatView", BOOL) ?: return
+        val base = cl.cls("com.miui.contentextension.text.floatview.BaseFloatView") ?: return
+        val context = base.field("mContext") ?: return
+        val finishing = base.field("mIsFinishing") ?: return
+
+        fun editorEnabled(popup: Any): Boolean {
+            if (Runtime.retired) return true
+            val setting = Config.EDIT_CLIPBOARD
+            return Config.globalString(context.get(popup) as? Context, setting.key)
+                ?.toBooleanStrictOrNull() ?: setting.default
+        }
+
+        api.hook(startLoading).intercept { chain ->
+            val popup = chain.getThisObject() ?: return@intercept chain.proceed()
+            if (!isClipboard.getBoolean(popup) || editorEnabled(popup)) return@intercept chain.proceed()
+            if (!finishing.getBoolean(popup)) {
+                // Start the clipboard cards directly, without the loading card's entrance animation.
+                showClipboard.invoke(popup)
+                L.i("Settings", "clipboard loading skipped")
+            }
+            null
+        }
+        api.hook(showEditor).intercept { chain ->
+            val popup = chain.getThisObject() ?: return@intercept chain.proceed()
+            if (editorEnabled(popup)) return@intercept chain.proceed()
+            val card = clipboardCard.get(popup) as? View ?: return@intercept chain.proceed()
+            val loading = loadingCard.get(popup) as? View ?: return@intercept chain.proceed()
+            card.visibility = View.GONE
+            loading.visibility = View.GONE
+
+            // Allow asynchronous recommendations to populate the window before releasing an empty task.
+            val root = loading.rootView
+            val ctx = root.context
+            val nerGroup = root.findViewById<android.view.ViewGroup>(
+                ctx.resources.getIdentifier("ner_group", "id", ctx.packageName)
+            )
+            loading.postDelayed({
+                if (Runtime.retired || !loading.isAttachedToWindow) return@postDelayed
+                runCatching {
+                    val hasNativeCards = listOf("mDeviceRecommendCards", "mRecommendCards").any { field ->
+                        (popup.fieldDeep(field)?.get(popup) as? List<*>)?.isNotEmpty() == true
+                    }
+                    if (nerGroup?.childCount == 0 && !hasNativeCards) hide.invoke(popup, true)
+                }.onFailure { L.w("Settings", "dismiss empty clipboard window: ${it.cause ?: it}") }
+            }, 6000L)
+            null
+        }
+    }
+
     internal fun hasLivePage(): Boolean = pages.any { !it.isDestroyed }
 
     @Volatile private var installed = false
@@ -75,6 +133,8 @@ object SettingsHook {
         checkboxCls = cl.cls(MIUIX_CHECKBOX) ?: cl.cls(ANDX_CHECKBOX)
         textPrefCls = cl.cls(MIUIX_TEXTPREF) ?: cl.cls(ANDX_TEXTPREF)
         hostLoader = cl
+        if (Config.addonAvailable()) runCatching { AesHealth.install(api, cl) }
+            .onFailure { L.w("Settings", "AES health hook: $it") }
         changeListener = cl.cls(CHANGE_LISTENER)
         val hasCategory = cl.cls(MIUIX_CATEGORY) != null || cl.cls(ANDX_CATEGORY) != null
         if (checkboxCls == null || changeListener == null || !hasCategory) {
@@ -103,14 +163,25 @@ object SettingsHook {
             api.hook(m).intercept { chain ->
                 chain.proceed()
                 renameDevEntry(chain.getThisObject())
+                updateClipboardRows(chain.getThisObject())
                 null
             }
             L.i("Settings", "MainSettingsFragment.onResume hooked")
         }
+        main.method("setClipboardEnable", BOOL)?.let { method ->
+            api.hook(method).intercept { chain ->
+                val result = chain.proceed()
+                updateClipboardRows(chain.getThisObject())
+                result
+            }
+        }
+        installClipboardEditor(api, cl)
         main.methodAny("onCreatePreferences")?.let { m ->
             api.hook(m).intercept { chain ->
                 chain.proceed()
                 val self: Any = chain.getThisObject() ?: return@intercept null
+                if (Config.addonAvailable()) runCatching { addRuntimeStatus(self) }
+                    .onFailure { L.w("Settings", "runtime status row: $it") }
                 runCatching { injectCopyDirectMenu(self) }
                     .onFailure { L.w("Settings", "copyDirect menu inject failed: $it") }
                 null
@@ -408,6 +479,7 @@ object SettingsHook {
     private fun ensureDevPage(frag: Any) {
         val ctx = prefContext(frag) ?: return
         val root = frag.callNoArgs("getPreferenceScreen") ?: return
+        val activity = frag.callNoArgs("getActivity") as? Activity ?: return
         if (isCopyDirectPage(frag)) {
             val act = frag.callNoArgs("getActivity")
             injectCopyDirectIntoDev(ctx, frag, root, act?.let { copyDirectCategory(it) })
@@ -442,8 +514,35 @@ object SettingsHook {
 
         val cat = hostCategory[frag] ?: run { L.w("Settings", "host category missing"); return }
         if (injected[frag] == null) {
+            setAny(cat, "setTitle", CharSequence::class.java, "主模块")
             injected[frag] = addSwitches(ctx, cat, prefClass[frag]!!)
+            if (Config.addonAvailable()) addAddonGroup(ctx, activity, root, cat.javaClass, tpl.javaClass)
             L.i("Settings", "module switches embedded")
+        }
+    }
+
+    private fun addAddonGroup(ctx: Context, activity: Activity, root: Any, categoryClass: Class<*>, cls: Class<*>) {
+        val category = newPref(categoryClass, ctx) ?: return
+        setAny(category, "setTitle", CharSequence::class.java, ADDON_TITLE)
+        setAny(category, "setVisible", BOOL, false)
+        if (!addPref(root, category)) return
+        for (option in listOf(Config.APP_HOLD, Config.LAYOUT, Config.FORMAT_CONVERSION, Config.STICKER_FRAME_CAPTURE)) {
+            val row = newPref(cls, ctx) ?: continue
+            setKey(row, option.key)
+            setAny(row, "setTitle", CharSequence::class.java, option.title)
+            setAny(row, "setSummary", CharSequence::class.java, option.summary)
+            setAny(row, "setPersistent", BOOL, false)
+            val saved = Config.globalString(ctx, option.key)?.toBooleanStrictOrNull() ?: option.default
+            setAny(row, "setChecked", BOOL, saved)
+            if (!addPref(category, row)) continue
+            if (option == Config.FORMAT_CONVERSION) {
+                val format = addAnimationFormat(ctx, category, saved)
+                bindChangeListener(cls, row, option) { enabled -> setAny(format, "setVisible", BOOL, enabled) }
+            } else bindChangeListener(cls, row, option)
+        }
+        val group = java.lang.ref.WeakReference(category)
+        AesHealth.observe(activity) { status ->
+            group.get()?.let { setAny(it, "setVisible", BOOL, status.clientLoaded) }
         }
     }
 
@@ -483,6 +582,54 @@ object SettingsHook {
         return added
     }
 
+    private fun addAnimationFormat(ctx: Context, category: Any, enabled: Boolean): Any? {
+        val cls = hostLoader?.cls("miuix.preference.DropDownPreference") ?: return null
+        val pref = newPref(cls, category.callNoArgs("getContext") as? Context ?: ctx) ?: return null
+        val listener = changeListener ?: return null
+        return runCatching {
+            val formats = Config.ANIMATION_FORMATS
+            val textArray = Array<CharSequence>::class.java
+            setKey(pref, Config.ANIMATION_FORMAT)
+            setFieldDeep(pref, "mPersistent", false)
+            setFieldDeep(pref, "mCardEnable", true)
+            setAny(pref, "setTitle", CharSequence::class.java, "动图格式")
+            setAny(pref, "setVisible", BOOL, enabled)
+            cls.getMethod("setEntries", textArray).invoke(pref, formats.values.toTypedArray<CharSequence>())
+            cls.getMethod("setEntryValues", textArray).invoke(pref, formats.keys.toTypedArray<CharSequence>())
+            cls.getMethod("setValue", String::class.java).invoke(pref, Config.animationFormat(ctx))
+            val handler = java.lang.reflect.Proxy.newProxyInstance(listener.classLoader, arrayOf(listener)) { _, _, args ->
+                val value = args?.getOrNull(1) as? String
+                value != null && value in formats && Config.putGlobalString(ctx, Config.ANIMATION_FORMAT, value)
+            }
+            cls.getMethod("setOnPreferenceChangeListener", listener).invoke(pref, handler)
+            pref.takeIf { addPref(category, it) }
+        }.onFailure { L.w("Settings", "animation format dropdown: ${it.cause ?: it}") }.getOrNull()
+    }
+
+    private fun addBrowserChoice(ctx: Context, parent: Any, key: String, title: String): Any? {
+        val cls = hostLoader?.cls("miuix.preference.DropDownPreference") ?: return null
+        val pref = newPref(cls, parent.callNoArgs("getContext") as? Context ?: ctx) ?: return null
+        val listener = changeListener ?: return null
+        return runCatching {
+            val choices = BubbleIcon.browserChoices(ctx)
+            val selected = BubbleIcon.browserChoice(ctx).takeIf { it in choices } ?: BubbleIcon.SYSTEM_BROWSER
+            val textArray = Array<CharSequence>::class.java
+            setKey(pref, key)
+            setFieldDeep(pref, "mPersistent", false)
+            setFieldDeep(pref, "mCardEnable", true)
+            cls.getMethod("setTitle", CharSequence::class.java).invoke(pref, title)
+            cls.getMethod("setEntries", textArray).invoke(pref, choices.values.toTypedArray<CharSequence>())
+            cls.getMethod("setEntryValues", textArray).invoke(pref, choices.keys.toTypedArray<CharSequence>())
+            cls.getMethod("setValue", String::class.java).invoke(pref, selected)
+            val handler = java.lang.reflect.Proxy.newProxyInstance(listener.classLoader, arrayOf(listener)) { _, _, args ->
+                val value = args?.getOrNull(1) as? String
+                value != null && value in choices && BubbleIcon.saveBrowserChoice(ctx, value)
+            }
+            cls.getMethod("setOnPreferenceChangeListener", listener).invoke(pref, handler)
+            pref.takeIf { addPref(parent, it) }
+        }.onFailure { L.w("Settings", "browser dropdown: ${it.cause ?: it}") }.getOrNull()
+    }
+
     private fun addHoldDelay(ctx: Context, category: Any, order: Int, extra: Boolean): Any? {
         val cls = hostLoader?.cls("miuix.preference.DropDownPreference") ?: return null
         val themedContext = category.callNoArgs("getContext") as? Context ?: ctx
@@ -498,7 +645,7 @@ object SettingsHook {
             setKey(pref, key)
             setFieldDeep(pref, "mPersistent", false)
             cls.getMethod("setTitle", text).invoke(pref, if (extra) "强制抓取长按时间" else "普通抓取长按时间")
-            cls.getMethod("setSummary", text).invoke(pref, if (extra) "在普通抓取长按时间上增加的等待时间" else "设置按住多久后读取应用内容")
+            cls.getMethod("setSummary", text).invoke(pref, if (extra) "普通抓取之后的额外等待时间" else "设置按住多久后读取应用内容")
             cls.getMethod("setOrder", INT).invoke(pref, order)
             cls.getMethod("setEntries", textArray).invoke(pref, labels)
             cls.getMethod("setEntryValues", textArray).invoke(pref, values)
@@ -526,17 +673,100 @@ object SettingsHook {
         }.getOrNull()
     }
 
+    private fun addRuntimeStatus(fragment: Any) {
+        val key = "taplus_aes_health"
+        if (findPref(fragment, key) != null) return
+        val cls = textPrefCls ?: return
+        val activity = fragment.callNoArgs("getActivity") as? Activity ?: return
+        val category = fragment.fieldDeep("mCommonSettingsCategory")?.get(fragment) ?: return
+        val themedContext = category.callNoArgs("getContext") as? Context ?: activity
+        val pref = newPref(cls, themedContext) ?: return
+        val text = CharSequence::class.java
+        val title = "运行状态"
+        val checking = "正在检查…"
+        setKey(pref, key)
+        setAny(pref, "setTitle", text, title)
+        setAny(pref, "setSummary", text, checking)
+        setAny(pref, "setPersistent", BOOL, false)
+        setFieldDeep(pref, "mCardEnable", true)
+        (entries(fragment)?.callNoArgs("getOrder") as? Int)?.let { setAny(pref, "setOrder", INT, it) }
+        var details = checking
+        var messageView: java.lang.ref.WeakReference<android.widget.TextView>? = null
+        bindClick(cls, pref) {
+            runCatching {
+                val type = activity.classLoader.loadClass("miuix.appcompat.app.AlertDialog\$Builder")
+                val builder = type.getConstructor(Context::class.java).newInstance(activity)
+                type.getMethod("setTitle", text).invoke(builder, title)
+                type.getMethod("setMessage", text).invoke(builder, details)
+                type.getMethod("setPositiveButton", text, android.content.DialogInterface.OnClickListener::class.java)
+                    .invoke(builder, "确定", null)
+                val dialog = type.getMethod("create").invoke(builder) as android.app.Dialog
+                dialog.show()
+                (dialog.callNoArgs("getMessageView") as? android.widget.TextView)?.let {
+                    messageView = java.lang.ref.WeakReference(it)
+                }
+            }.onFailure { L.w("Settings", "runtime status dialog: $it") }.isSuccess
+        }
+        if (!addPref(category, pref)) return
+        val row = java.lang.ref.WeakReference(pref)
+        AesHealth.observe(activity) { status ->
+            details = status.details()
+            row.get()?.let { setAny(it, "setSummary", text, status.summary) }
+            messageView?.get()?.text = details
+        }
+    }
+
+    private const val COPY_DIRECT_PREF = "taplus_copy_direct_entry"
+
+    private fun updateClipboardRows(frag: Any?) {
+        if (frag == null) return
+        val trigger = findPref(frag, "enable_clipboard_pref") ?: return
+        val visible = trigger.callNoArgs("isVisible") == true && trigger.callNoArgs("isChecked") == true
+        for (key in listOf(Config.EDIT_CLIPBOARD.key, COPY_DIRECT_PREF)) {
+            findPref(frag, key)?.let { setAny(it, "setVisible", BOOL, visible) }
+        }
+    }
+
     private fun injectCopyDirectMenu(frag: Any) {
         (frag.callNoArgs("getActivity") as? Activity)?.let { pages.add(it) }
         val ctx = prefContext(frag) ?: return
         val clipboard = findPref(frag, "enable_clipboard_pref") ?: return
-        if (findPref(frag, "taplus_copy_direct_entry") != null) return
-        val cls = textPrefCls ?: clipboard.javaClass
+        if (findPref(frag, COPY_DIRECT_PREF) != null) {
+            updateClipboardRows(frag)
+            return
+        }
+        val parent = clipboard.callNoArgs("getParent") ?: return
+        val editorCls = checkboxCls ?: return
+        val editor = newPref(editorCls, ctx) ?: return
+        val meta = Config.EDIT_CLIPBOARD
+        val cls = textPrefCls ?: return
         val row = newPref(cls, ctx) ?: return
-        setKey(row, "taplus_copy_direct_entry")
+        val order = (clipboard.callNoArgs("getOrder") as? Int) ?: 0
+        val count = (parent.callNoArgs("getPreferenceCount") as? Int) ?: 0
+        val getChild = parent.javaClass.getMethod("getPreference", INT)
+        for (index in count - 1 downTo 0) {
+            val child = getChild.invoke(parent, index) ?: continue
+            val childOrder = child.callNoArgs("getOrder") as? Int ?: continue
+            if (childOrder > order && childOrder <= Int.MAX_VALUE - 2) {
+                setAny(child, "setOrder", INT, childOrder + 2)
+            }
+        }
+        val visible = clipboard.callNoArgs("isVisible") == true && clipboard.callNoArgs("isChecked") == true
+        setKey(editor, meta.key)
+        setAny(editor, "setTitle", CharSequence::class.java, meta.title)
+        setAny(editor, "setSummary", CharSequence::class.java, meta.summary)
+        setAny(editor, "setPersistent", BOOL, false)
+        setAny(editor, "setChecked", BOOL, Config.get(ctx, meta.key))
+        setAny(editor, "setOrder", INT, order + 1)
+        setAny(editor, "setVisible", BOOL, visible)
+        bindChangeListener(editorCls, editor, meta)
+        addPref(parent, editor)
+
+        setKey(row, COPY_DIRECT_PREF)
         setAny(row, "setTitle", CharSequence::class.java, "复制直达")
         setAny(row, "setPersistent", BOOL, false)
-        setAny(row, "setOrder", INT, ((clipboard.callNoArgs("getOrder") as? Int) ?: 0) + 1)
+        setAny(row, "setOrder", INT, order + 2)
+        setAny(row, "setVisible", BOOL, visible)
         val activity = frag.callNoArgs("getActivity") as? Context
         bindClick(cls, row) {
             val dev = hostLoader?.cls(DEV_ACT) ?: return@bindClick false
@@ -546,13 +776,12 @@ object SettingsHook {
                     .putExtra("action_bar_title", "复制直达").putExtra(EXTRA_COPY_PAGE, EXTRA_COPY_VALUE))
             }.onFailure { L.w("Settings", "open copy direct: $it") }.isSuccess
         }
-        val parent = clipboard.callNoArgs("getParent") ?: return
         if (addPref(parent, row)) L.i("Settings", "copy direct entry embedded")
     }
 
     /**
      * 复制直达二级/三级页（使用宿主原生 preference 控件）。
-     * 二级页：分类入口与打开网址开关，点击 -> 新开 DevModeActivity（宿主原生转场动画 + 返回栈）。
+     * 二级页：分类入口与浏览器下拉选项，点击 -> 新开 DevModeActivity（宿主原生转场动画 + 返回栈）。
      * 三级页：分类总开关 + 「支持打开的应用」App 开关，不显示图标。
      */
     private fun injectCopyDirectIntoDev(ctx: Context, frag: Any, root: Any, categoryKey: String?) {
@@ -618,7 +847,10 @@ object SettingsHook {
                 }
                 catalog.sections.filterNot { it.opensPage }.forEach { category ->
                     val key = "taplus_cd_sw_${category.key}"
-                    addDirectPref(ctx, parent, boxCls, key, category.title, category.summary, category.key, 0)?.let { rows[key] = it }
+                    val row = if (category.key == BubbleIcon.WEBSITE_ENABLED) {
+                        addBrowserChoice(ctx, parent, key, category.title)
+                    } else addDirectPref(ctx, parent, boxCls, key, category.title, category.summary, category.key, 0)
+                    if (row != null) rows[key] = row
                 }
                 catalog.rules.filter { it.onSecondary && it.key.isNotEmpty() }.distinctBy { it.key }.forEach { app ->
                     val key = "taplus_cd_app_${app.key}"
@@ -771,15 +1003,18 @@ object SettingsHook {
 
     // ---------------- 监听 ----------------
 
-    private fun bindChangeListener(startCls: Class<*>, pref: Any, meta: SwitchMeta) {
+    private fun bindChangeListener(startCls: Class<*>, pref: Any, meta: SwitchMeta, onSaved: ((Boolean) -> Unit)? = null) {
         val lc = changeListener ?: return
         val handler = java.lang.reflect.Proxy.newProxyInstance(
             lc.classLoader, arrayOf(lc),
         ) { _, _, args ->
-            val v = args[1] as? Boolean ?: false
-            Runtime.ctx()?.let { Config.set(it, meta.key, v) }
-            L.i("Settings", "${meta.key} -> $v")
-            true
+            val v = args[1] as? Boolean ?: return@newProxyInstance false
+            val saved = Config.set(Runtime.ctx(), meta.key, v)
+            if (saved) {
+                onSaved?.invoke(v)
+                L.i("Settings", "${meta.key} -> $v")
+            } else L.w("Settings", "could not save ${meta.key}")
+            saved
         }
         setOn(startCls, pref, "setOnPreferenceChangeListener", lc, handler)
     }

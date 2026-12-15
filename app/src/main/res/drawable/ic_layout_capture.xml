@@ -1,0 +1,14 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="40dp"
+    android:height="40dp"
+    android:viewportWidth="40"
+    android:viewportHeight="40">
+    <path
+        android:fillColor="#008C82"
+        android:pathData="M12,3H28Q37,3 37,12V28Q37,37 28,37H12Q3,37 3,28V12Q3,3 12,3Z" />
+    <!-- Rounded layout blocks, inspired by MIUIX GridView. -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.6"
+        android:pathData="M13,11H27Q29,11 29,13V15Q29,17 27,17H13Q11,17 11,15V13Q11,11 13,11ZM13,21H15Q17,21 17,23V27Q17,29 15,29H13Q11,29 11,27V23Q11,21 13,21ZM23,21H27Q29,21 29,23V27Q29,29 27,29H23Q21,29 21,27V23Q21,21 23,21Z" />
+</vector>

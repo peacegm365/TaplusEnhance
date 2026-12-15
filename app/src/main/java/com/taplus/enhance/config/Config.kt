@@ -14,7 +14,6 @@ data class SwitchMeta(
     val title: String,
     val summary: String,
     val default: Boolean,
-    /** 需要 KSU/Magisk 附加模块连接后才显示、才生效。 */
 )
 
 /**
@@ -35,6 +34,8 @@ object Config {
 
     const val SCREEN_HOLD = PREFIX + "screen_hold"
     const val SUPPRESS_APP_HOLD = PREFIX + "suppress_app_hold"
+    const val AES_SUPPRESS_APP_HOLD = PREFIX + "aes_suppress_app_hold"
+    const val LAYOUT_CAPTURE = PREFIX + "layout_capture"
     const val CATCHER_JOBS = PREFIX + "catcher_jobs"
     const val INVOKE_KEEPALIVE = PREFIX + "invoke_keepalive"
     const val BLACKLIST_OFF = PREFIX + "blacklist_off"
@@ -46,26 +47,42 @@ object Config {
     const val FLIP_TINY = PREFIX + "flip_tiny"
     const val CTA_BYPASS = PREFIX + "cta_bypass"
     const val ANALYTICS_OFF = PREFIX + "analytics_off"
+    const val SINGLE_HAN = PREFIX + "single_han"
     /** 内置 PP-OCRv5 引擎开关；与其它开关一样存在 Settings.Global。 */
     const val PP_OCR = PREFIX + "pp_ocr"
     /** 当前外部文字 OCR 引擎 id（OcrEngine.id）；空/unset 表示用内置 PP-OCRv5。 */
     const val OCR_ENGINE = PREFIX + "ocr_engine"
     /** 双指长按的第二指落下间隔(ms)，由重打包 AES 的 Bridge 读取。 */
     const val NATIVE_HOLD_DELAY = PREFIX + "native_hold_delay"
-    val NATIVE_HOLD_CHOICES = (200..400 step 50).toList()
+    val NATIVE_HOLD_CHOICES = (200..2000 step 50).toList()
     private const val NATIVE_HOLD_DEFAULT = 200
+    const val SIDE_SLIDE_DELAY = "SideSlideHoldDelay"
+    const val SIDE_SLIDE_DEFAULT = 1000
+    val SIDE_SLIDE_CHOICES = 0..1000 step 100
+    fun sideSlideDelay(ms: Int) = ms.takeIf { it in SIDE_SLIDE_CHOICES } ?: SIDE_SLIDE_DEFAULT
     const val FORCE_HOLD_EXTRA = PREFIX + "force_hold_extra"
-    val FORCE_HOLD_EXTRA_CHOICES = (50..200 step 50).toList()
+    val FORCE_HOLD_EXTRA_CHOICES = (50..500 step 50).toList()
+    private const val FORCE_HOLD_EXTRA_DEFAULT = 100
     const val RULE_MIRROR_ENABLED = PREFIX + "rule_mirror_enabled"
     const val RULE_MIRROR_URL = PREFIX + "rule_mirror_url"
     const val DOUBLE_PRESS_INTERVAL = PREFIX + "double_press_interval"
     private const val DOUBLE_PRESS_DEFAULT = 200
     val DOUBLE_PRESS_CHOICES = listOf(100, 150, 200, 300, 400)
 
+    val APP_HOLD = SwitchMeta(AES_SUPPRESS_APP_HOLD, "屏蔽手势", "传送门接受双指长按时，取消当前应用的长按动作", false)
+    val LAYOUT = SwitchMeta(LAYOUT_CAPTURE, "捕获布局", "唤醒传送门时抓取当前窗口的控件，并在控件页显示选框", true)
+    val FORMAT_CONVERSION = SwitchMeta(PREFIX + "aes_format_conversion", "格式转换", "将动画 JSON、WXGF 转为所选动图格式，关闭后复制、分享和保存原件", true)
+    const val ANIMATION_FORMAT = PREFIX + "aes_animation_format"
+    val ANIMATION_FORMATS = linkedMapOf("apng" to "APNG", "gif" to "GIF", "webp" to "WebP")
+    fun animationFormat(ctx: Context): String = globalString(ctx, ANIMATION_FORMAT)?.takeIf { it in ANIMATION_FORMATS } ?: "apng"
+
+    val STICKER_FRAME_CAPTURE = SwitchMeta(PREFIX + "aes_sticker_frame_capture", "逐帧抓取表情", "抓取不到动图原图时逐帧录制并合成动图", false)
+
     /** 设置页显示顺序即这里的顺序。 */
     val SWITCHES: List<SwitchMeta> = listOf(
         SwitchMeta(SCREEN_HOLD, "强制抓取", "普通抓取未取得内容时，识别长按位置的屏幕内容", false),
         SwitchMeta(SUPPRESS_APP_HOLD, "屏蔽手势", "等待普通抓取后取消仍在进行的长按，无法撤销应用已触发的响应", false),
+        SwitchMeta(SINGLE_HAN, "汉字单字选择", "开启时逐字选择汉字，关闭时按词选择；链接保持完整", true),
         SwitchMeta(PP_OCR, "PP-OCRv5 引擎", "使用内置模型，在设备上识别中英文；关闭时使用系统 OCR", false),
         SwitchMeta(
             CATCHER_JOBS,
@@ -135,7 +152,8 @@ object Config {
         ),
     )
 
-    private val defaults: Map<String, Boolean> = SWITCHES.associate { it.key to it.default }
+    val EDIT_CLIPBOARD = SwitchMeta(PREFIX + "edit_clipboard", "编辑复制内容", "复制文本后显示编辑入口", true)
+    private val defaults: Map<String, Boolean> = (SWITCHES + EDIT_CLIPBOARD + APP_HOLD + FORMAT_CONVERSION).associate { it.key to it.default }
     private val cache = ConcurrentHashMap<String, Boolean>()
 
     @Volatile private var observerResolver: android.content.ContentResolver? = null
@@ -163,7 +181,7 @@ object Config {
         ?.takeIf { it in NATIVE_HOLD_CHOICES } ?: NATIVE_HOLD_DEFAULT
 
     fun forceHoldExtra(ctx: Context): Int = globalString(ctx, FORCE_HOLD_EXTRA)?.toIntOrNull()
-        ?.takeIf { it in FORCE_HOLD_EXTRA_CHOICES } ?: 100
+        ?.takeIf { it in FORCE_HOLD_EXTRA_CHOICES } ?: FORCE_HOLD_EXTRA_DEFAULT
 
     // The OEM catcher reads this setting when it creates its activity listener.
     fun syncNativeHold(ctx: Context) = runCatching {
@@ -175,12 +193,10 @@ object Config {
         }
     }.onFailure { Log.w(TAG, "native hold timing unavailable", it) }.let { Unit }
 
-    fun set(ctx: Context?, key: String, value: Boolean) {
-        val c = ctx ?: return
+    fun set(ctx: Context?, key: String, value: Boolean): Boolean {
+        if (!putGlobalString(ctx, key, value.toString())) return false
         cache[key] = value
-        runCatching {
-            Settings.Global.putString(c.contentResolver, key, value.toString())
-        }.onFailure { Log.e(TAG, "write $key failed: $it") }
+        return true
     }
 
     /** 读宿主自己的开关（宿主没写过的 key 取默认值）。 */
@@ -214,16 +230,22 @@ object Config {
         if (ms in DOUBLE_PRESS_CHOICES) putGlobalString(ctx, DOUBLE_PRESS_INTERVAL, ms.toString())
     }
 
-
-    fun aesBridgeAvailable(ctx: Context?): Boolean {
-        val c = ctx ?: return false
-        return runCatching {
-            val info = c.packageManager.getApplicationInfo(CATCHER, 0)
-            val path = info.sourceDir ?: return false
-            val zip = java.util.zip.ZipFile(path)
-            zip.use { it.getEntry("classes2.dex") != null }
-        }.onFailure { Log.w(TAG, "aes bridge detect failed: $it") }.getOrDefault(false)
+    // The boot framework changes only after a reboot. The client can be mounted later.
+    private val addonFramework by lazy {
+        runCatching {
+            Class.forName("miui.contentcatcher.InterceptorFactory", false, android.app.Activity::class.java.classLoader)
+                .getDeclaredField("taplusClient").type == java.lang.reflect.Constructor::class.java
+        }.getOrDefault(false)
     }
+
+    fun addonAvailable(): Boolean = addonFramework && runCatching {
+        val client = java.io.File("/dev/taplus/client.jar")
+        client.isFile && client.canRead() && java.util.zip.ZipFile(client).use {
+            it.getEntry("classes.dex") != null && it.getEntry("classes2.dex") != null
+        }
+    }.getOrDefault(false)
+
+    fun layoutCaptureEnabled(ctx: Context): Boolean = addonAvailable() && globalString(ctx, LAYOUT_CAPTURE) != "false"
 
     internal fun retireObservers() = synchronized(bindLock) {
         observerResolver?.unregisterContentObserver(observer)
@@ -236,7 +258,8 @@ object Config {
         if (observerResolver != null) return
         synchronized(bindLock) {
             if (observersRetired || observerResolver != null) return
-            SWITCHES.forEach { s ->
+            val switches = if (addonAvailable()) SWITCHES + APP_HOLD + FORMAT_CONVERSION else SWITCHES
+            switches.forEach { s ->
                 runCatching {
                     ctx.contentResolver.registerContentObserver(
                         Settings.Global.getUriFor(s.key), false, observer,

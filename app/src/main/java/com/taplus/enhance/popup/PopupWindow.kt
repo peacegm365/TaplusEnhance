@@ -23,10 +23,11 @@ import androidx.core.view.WindowInsetsCompat
 import com.taplus.enhance.util.FLog
 
 /** 在宿主截图视图上方只加入底部卡片；屏幕其余区域仍由宿主处理。 */
-class PopupWindow {
+class PopupWindow(private val screenshotView: View?) {
     private var root: ViewGroup? = null
     private var composeView: ComposeView? = null
     private var controlsView: FrameLayout? = null
+    private var layoutFrames: LayoutInspectorView? = null
     private var cardSlide: ValueAnimator? = null
     private var collapsed by mutableStateOf(false)
     private val location = IntArray(2)
@@ -59,7 +60,9 @@ class PopupWindow {
             setTreeOwners(parent, own, restoreRootOwners)
             setTreeOwners(view, own)
             view.visibility = View.INVISIBLE
-            view.setContent { RecognitionSheet(SheetBus.model, floating) { action -> SheetBus.onUiAction(action) } }
+            view.setContent {
+                RecognitionSheet(SheetBus.model, floating, ::updateLayoutFrames) { action -> SheetBus.onUiAction(action) }
+            }
             parent.addView(view, if (floating) RelativeLayout.LayoutParams(1, 1) else
                 RelativeLayout.LayoutParams(-1, -2).apply { addRule(RelativeLayout.ALIGN_PARENT_BOTTOM) })
             val density = parent.resources.displayMetrics.density
@@ -140,6 +143,32 @@ class PopupWindow {
             hide()
         }.getOrDefault(false)
     }
+
+    private fun updateLayoutFrames(nodes: List<LayoutNode>, selected: LayoutNode?, accent: Int) {
+        val parent = root ?: return
+        val wasVisible = hasLayoutFrames()
+        if (nodes.isEmpty()) {
+            layoutFrames?.visibility = View.GONE
+            if (wasVisible) screenshotView?.invalidate()
+            return
+        }
+        val frames = layoutFrames ?: LayoutInspectorView(parent.context, nodes) { node ->
+            val index = SheetBus.model.layoutNodes.indexOf(node)
+            if (index >= 0) SheetBus.onUiAction("layoutNode:$index")
+        }.also { inspector ->
+            inspector.translationZ = ((0 until parent.childCount).maxOfOrNull { parent.getChildAt(it).z } ?: 0f) + 1f
+            parent.addView(inspector, RelativeLayout.LayoutParams(-1, -1))
+            // The card and its controls must still draw and receive touches above the frames.
+            composeView?.z = inspector.z + 1f
+            controlsView?.z = inspector.z + 1f
+            layoutFrames = inspector
+        }
+        frames.update(nodes, selected, accent)
+        frames.visibility = View.VISIBLE
+        if (!wasVisible) screenshotView?.invalidate()
+    }
+
+    fun hasLayoutFrames(): Boolean = layoutFrames?.visibility == View.VISIBLE
 
     fun show(parent: ViewGroup): Boolean {
         if (composeView == null && !prepare(parent)) return false
@@ -336,7 +365,7 @@ class PopupWindow {
         floating = false
         floatingX = Float.NaN
         floatingY = Float.NaN
-        listOfNotNull(composeView, controlsView).forEach { view ->
+        listOfNotNull(composeView, controlsView, layoutFrames).forEach { view ->
             runCatching { view.animate().cancel() }
             runCatching { root?.removeView(view) }
         }
@@ -345,6 +374,7 @@ class PopupWindow {
         restoreRootOwners.clear()
         composeView = null
         controlsView = null
+        layoutFrames = null
         collapsed = false
         owners = null
         root = null

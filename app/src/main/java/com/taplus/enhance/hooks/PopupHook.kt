@@ -1,11 +1,12 @@
 package com.taplus.enhance.hooks
 
+import com.taplus.enhance.ui.ShareCache
 import com.taplus.enhance.xposed.HostWorkers
 import com.taplus.enhance.copydirect.joinWrappedWebUrls
 import com.taplus.enhance.copydirect.keepUrlWords
 import com.taplus.enhance.text.TextSegmenter
+import com.taplus.enhance.config.Config
 import com.taplus.enhance.copydirect.CopyDirectEngine
-import android.content.ContentValues
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.drawable.BitmapDrawable
@@ -20,7 +21,6 @@ import android.content.res.Configuration
 import android.provider.Settings
 import android.view.WindowInsets
 import android.view.WindowManager
-import android.provider.MediaStore
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
@@ -70,6 +70,10 @@ object PopupHook {
 
     private val main = Handler(Looper.getMainLooper())
     private var popup: PopupWindow? = null
+    private var sheetWarmed = false
+    private var backTapFrame: Any? = null
+
+    internal fun prepareBackTap(window: Any) { backTapFrame = window }
     /** 点 X 后正在播放退出动画的卡片：onDestroy 不要提前拆它，等动画回调自己 removeSheet。 */
     private var exitingSheet: PopupWindow? = null
     /** 点 X 的即时关闭：让宿主隐藏/取消任务的 hook 直接放行，不再等退出动画。 */
@@ -117,6 +121,7 @@ object PopupHook {
     }
 
     private var initialFrame: Pair<Any, Rect?>? = null
+    private var pickedImageFrame = false
     private var hostGesture = false
     private var touchStartedOnSheet = false
     private var framePinch: FramePinch? = null
@@ -147,20 +152,17 @@ object PopupHook {
                 // Android lifts one finger with POINTER_UP before the final UP. Keep owning
                 // the stream so the last finger cannot drag the frame or overwrite the crop.
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    framePinch = null
-                    hostGesture = false
-                    touchStartedOnSheet = false
                     val card = window.fieldDeep("mRecognitionCard")?.get(window)
                     if (action == MotionEvent.ACTION_CANCEL || active.bounds == active.picked ||
                         card == null ||
                         !OcrFallbackHook.applyFrame(cl, window, card, active.picked, active.bounds)) {
                         drawFrame(active.view, active.picked)
                     } else {
-                        recognizedBitmap = null
-                        clearAnimatedImage()
-                        SheetBus.model.bitmap = PopupWindow.toImageBitmap(hostBitmap(cl))
-                        recognizeInitialImage(cl)
+                        useManualCrop(cl, window)
                     }
+                    framePinch = null
+                    hostGesture = false
+                    touchStartedOnSheet = false
                 }
             }
             return true
@@ -175,6 +177,40 @@ object PopupHook {
         framePinch = FramePinch(window, view, Rect(rect), Rect(picked),
             event.getPointerId(0), event.getPointerId(1), span)
         return true
+    }
+
+    // The host commits both mPickedRect and its cropped bitmap on ACTION_UP, even
+    // for small moves that don't trigger the image card's delayed refresh.
+    private fun useManualCrop(cl: ClassLoader, window: Any) {
+        if (window !== sheetFor) return
+        val model = SheetBus.model
+        initialFrame = null
+        pickedImageFrame = false
+        nativeTextFrame = null
+        imageOcrText = null
+        imageSource = null
+        imageRequest++ // Invalidate OCR and media work queued for the old frame.
+        loadingToken++
+        recognizedBitmap = null
+        model.capturePending = false
+        model.imageMode = true
+        model.media = null
+        model.guideAnimation = null
+        clearAnimatedImage()
+        if (model.layoutMode) {
+            model.layoutImageRequest = null
+            model.layoutCapturePending = false
+            model.layoutImage = null
+            model.layoutSelected = -1
+            model.layoutMode = false
+        }
+        model.text = null
+        model.setWords(emptyList())
+        model.loading = false
+        model.canRetry = false
+        model.bitmap = PopupWindow.toImageBitmap(hostBitmap(cl))
+        model.imageLoading = false
+        recognizeInitialImage(cl)
     }
 
     private fun scaleFrame(rect: Rect, scale: Float, maxW: Int, maxH: Int): Rect {
@@ -199,26 +235,42 @@ object PopupHook {
     }.getOrDefault(false)
 
     internal fun applyInitialText(cl: ClassLoader, window: Any, bounds: Rect, text: String) {
-        if (sheetFor !== window || SheetBus.model.closing || initialFrame?.first !== window) return
+        if (sheetFor !== window || SheetBus.model.closing || SheetBus.model.layoutMode ||
+            pickedImageFrame || initialFrame?.first !== window) return
         if (!updateInitialFrame(cl, window, bounds)) return
         imageRequest++ // Discard OCR already queued for the provisional frame.
         nativeTextFrame = window to Rect(bounds)
         imageOcrText = window to text
+        SheetBus.model.imageMode = false
         SheetBus.model.text = text
         endLoading(window, emptyList())
     }
 
     internal fun applyInitialPicture(cl: ClassLoader, window: Any, bounds: Rect) {
-        if (sheetFor !== window || SheetBus.model.closing || initialFrame?.first !== window) return
+        if (sheetFor !== window || SheetBus.model.closing || SheetBus.model.layoutMode ||
+            pickedImageFrame || initialFrame?.first !== window) return
         if (!updateInitialFrame(cl, window, bounds)) return
         SheetBus.model.imageMode = true
         recognizeInitialImage(cl)
     }
 
     private fun updateInitialFrame(cl: ClassLoader, window: Any, bounds: Rect): Boolean {
+        if (hostGesture || framePinch != null) return false
         val initial = initialFrame?.second ?: return false
+        // showMainFloat posts the first RectFactory initialization. Until then
+        // the host will create the crop itself from mPickedRect in initImageCard.
+        if (window.fieldDeep("mShapeFactory")?.get(window) == null) {
+            val picked = window.fieldDeep("mPickedRect") ?: return false
+            if (picked.get(window) != initial) return false
+            picked.set(window, Rect(bounds))
+            initialFrame = window to Rect(bounds)
+            return true
+        }
         val card = window.fieldDeep("mRecognitionCard")?.get(window) ?: return false
-        return OcrFallbackHook.applyFrame(cl, window, card, initial, bounds)
+        if (!OcrFallbackHook.applyFrame(cl, window, card, initial, bounds)) return false
+        initialFrame = window to Rect(bounds)
+        SheetBus.model.bitmap = PopupWindow.toImageBitmap(hostBitmap(cl))
+        return true
     }
 
     private var recognizedBitmap: Bitmap? = null
@@ -226,6 +278,7 @@ object PopupHook {
         val window = sheetFor ?: return
         if (usesNativeText(window)) return
         val model = SheetBus.model
+        if (model.layoutMode) return
         val input = model.bitmap?.asAndroidBitmap()?.takeUnless { it.isRecycled } ?: return
         if (!retry && recognizedBitmap === input) return
         val ctx = Runtime.ctx() ?: return
@@ -252,18 +305,23 @@ object PopupHook {
      */
     private fun segment(source: String?, hostWords: List<String>): List<String> {
         val raw = source.orEmpty()
-        if (raw.isBlank()) return keepUrlWords(null, hostWords)
+        val singleHan = Config.get(Runtime.ctx(), Config.SINGLE_HAN)
+        if (raw.isBlank()) {
+            val words = keepUrlWords(null, hostWords)
+            return if (singleHan) words.flatMap { TextSegmenter.segment(it).map { piece -> piece.text } } else words
+        }
         // OCR breaks a link with spaces inside one line; rejoin it before splitting so the
         // link stays a single chip and copies back as one URL.
         val text = runCatching { joinWrappedWebUrls(raw) }.getOrDefault(raw)
-        val pieces = runCatching { TextSegmenter.segment(text) }.getOrNull().orEmpty()
+        val pieces = runCatching { TextSegmenter.segment(text, singleHan) }.getOrNull().orEmpty()
         return if (pieces.isEmpty()) keepUrlWords(text, hostWords) else keepUrlWords(null, pieces.map { it.text })
     }
 
     /** 识别结束：只有当前会话的加载会被结束。 */
     private fun endLoading(window: Any?, words: List<String>) {
+        val request = imageRequest
         main.post {
-            if (window == null || sheetFor !== window) return@post
+            if (request != imageRequest || window == null || sheetFor !== window || SheetBus.model.layoutMode) return@post
             loadingToken++
             val model = SheetBus.model
             val raw = imageOcrText?.takeIf { it.first === window }?.second ?: model.text
@@ -293,8 +351,11 @@ object PopupHook {
 
     internal fun retire() {
         main.removeCallbacksAndMessages(null)
+        pendingLayout = null
+        removeLayoutInspector()
         removeSheet()
         imageSource = null
+        backTapFrame = null
         SheetBus.onUiAction = {}
     }
 
@@ -302,6 +363,15 @@ object PopupHook {
         val mainFloat = cl.cls(MAIN_FLOAT) ?: run {
             FLog.w("Init", "MainFloat missing"); return
         }
+
+        // The layout inspector draws its own mask and outlines. The native shape skips
+        // its mask for small crops, which leaves the white outlines on a white screenshot.
+        cl.cls("com.miui.contentextension.screenshot.partial.RectScreenshot")
+            ?.method("draw", android.graphics.Canvas::class.java)?.let { method ->
+                api.hook(method).intercept { chain ->
+                    if (PortalIntentBall.isVisible() || popup?.hasLayoutFrames() == true) null else chain.proceed()
+                }
+            }
 
         // Extend only the main portal window behind the gesture bar; leave SystemUI visible.
         mainFloat.methodAny("initWindow")?.let { method ->
@@ -333,6 +403,18 @@ object PopupHook {
             }
         }
 
+        mainFloat.methodAny("prepareScreen")?.let { method ->
+            api.hook(method).intercept { chain ->
+                val window = chain.getThisObject()
+                val pick = textPickBundle(cl)
+                if (window != null && pick != null &&
+                    (pick.getBoolean(ScreenHoldReceiver.FORCE_LOCAL) || pick.getBoolean(BackTapHook.PICK))) {
+                    window.fieldDeep("mSupportPartialScreenshot")?.setBoolean(window, true)
+                }
+                chain.proceed()
+            }
+        }
+
         // The host crops off the bottom of the screenshot before setting it as a
         // FILL background. Immersion makes the view taller, not the bitmap.
         // Keep one bitmap pixel per view pixel, as RectFactory uses that mapping for crops.
@@ -354,8 +436,20 @@ object PopupHook {
             }
         }
 
-        // 宿主同时创建气泡和大卡片窗口；在大卡片窗口挂载后预组合，
-        // 不改变小气泡入口，预加载视图保持透明且不参与触摸判断。
+        // Cold Compose setup runs on the main thread. Let a forced capture draw the
+        // native spinner and the final recognition card before preparing its hidden sheet.
+        fun coldHold() = !sheetWarmed && textPickBundle(cl)?.run {
+            getBoolean(ScreenHoldReceiver.FORCE_LOCAL) && !getBoolean(BackTapHook.PICK) &&
+                !getBoolean(ScreenHoldReceiver.BALL_FALLBACK)
+        } == true
+        fun prepareSheet(window: Any, root: ViewGroup) {
+            if (Runtime.retired || popup != null || !root.isAttachedToWindow) return
+            val candidate = PopupWindow(window.fieldDeep("mScreenshotView")?.get(window) as? View)
+            if (candidate.prepare(root)) {
+                popup = candidate
+                sheetWarmed = true
+            }
+        }
         mainFloat.methodsAny("createFloatView").forEach { m ->
             api.hook(m).intercept { chain ->
                 val result = chain.proceed()
@@ -363,10 +457,7 @@ object PopupHook {
                 main.post {
                     val root = self?.fieldDeep("mMainView")?.get(self) as? ViewGroup
                     if (!Runtime.retired && self != null && root != null && root.isAttachedToWindow) {
-                        if (popup == null) {
-                            val candidate = PopupWindow()
-                            if (candidate.prepare(root)) popup = candidate
-                        }
+                        if (!coldHold()) prepareSheet(self, root)
                         watchNativeExpansion(cl, self, root)
                     }
                 }
@@ -374,25 +465,48 @@ object PopupHook {
             }
         }
 
-        // OTHER 属于图片抓取流程，宿主到打开文字页时才对图片做 OCR。
-        // 此时两张气泡不是两份识别结果：让第一颗沿用原生入场，只初始化成图片入口。
+        fun prepareAfterEntrance(splash: Any, first: View) {
+            val service = splash.fieldDeep("mService")?.get(splash) ?: return
+            val window = service.fieldDeep("mMainFloatView")?.get(service) ?: return
+            val root = window.fieldDeep("mMainView")?.get(window) as? ViewGroup ?: return
+            val label = first.callNoArgs("getRecognitionText") as? View ?: first
+            fun waitForCard() {
+                first.doOnPreDraw {
+                    if (Runtime.retired || sheetWarmed || !root.isAttachedToWindow) return@doOnPreDraw
+                    if (!label.isShown || label.alpha < 1f) waitForCard()
+                    else main.post { if (first.isShown) prepareSheet(window, root) }
+                }
+            }
+            waitForCard()
+        }
+
+        // Bind the XML slot before the splash window runs its native entry animation.
         val splash = cl.cls(SPLASH_FLOAT)
-        val initCard = splash?.methodAny("initRecognitionCard")
-        if (initCard != null) splash.methodAny("initRecognitionCards")?.let { initCards ->
+        splash?.methodAny("onDestroy")?.let { destroy ->
+            api.hook(destroy).intercept { chain ->
+                detachExitAnimation(chain.getThisObject(), "mMainView")
+                chain.proceed()
+            }
+        }
+        splash?.methodAny("initRecognitionCards")?.let { initCards ->
             api.hook(initCards).intercept { chain ->
                 val result = chain.proceed()
                 val self = chain.getThisObject()
-                if (self != null) runCatching {
-                    val secondField = self.fieldDeep("mRecognitionCard2") ?: return@runCatching
-                    val second = secondField.get(self) as? View ?: return@runCatching
+                if (self != null && !Runtime.retired) runCatching {
                     val first = self.fieldDeep("mRecognitionCard")?.get(self) as? View ?: return@runCatching
-                    val setType = first.javaClass.getMethod("setType", Int::class.javaPrimitiveType)
-                    setType.invoke(first, 1)
-                    initCard.invoke(self, first)
-                    second.visibility = View.GONE
-                    secondField.set(self, null)
-                    FLog.w("Popup", "image capture: showing native image bubble only")
-                }.onFailure { FLog.w("Popup", "image bubble: ${it.message}") }
+                    if (coldHold()) prepareAfterEntrance(self, first)
+                    val pick = selectedMediaPick(cl)
+                    pendingLayout = null
+                    removeLayoutInspector()
+                    mediaBubble = pick?.let { MediaBubble(it, java.lang.ref.WeakReference(self), java.lang.ref.WeakReference(first)) }
+                    val backTap = backTapFrame != null && isBackTapPick(cl)
+                    if (backTap) {
+                        (first.callNoArgs("getRecognitionText") as? android.widget.TextView)?.text =
+                            if (shortcutNodes(cl).isEmpty()) "传送门框选" else "布局捕获"
+                    }
+                    val file = pick?.let(MediaCaptureHook::forPick)?.takeUnless { it.video || it.animated || it.stillImage }
+                    if (file != null) initFileBubble(self, first, file)
+                }.onFailure { FLog.w("Popup", "recognition bubble: ${it.cause ?: it}") }
                 result
             }
         }
@@ -427,14 +541,38 @@ object PopupHook {
         if (show != null) {
             api.hook(show).intercept { chain ->
                 val isText = chain.arg(0) as? Boolean ?: true
-                val result = chain.proceed()
                 val self = chain.getThisObject()
+                if (self != null && self === backTapFrame) {
+                    val opensLayout = runCatching { shortcutNodes(cl).isNotEmpty() }.getOrDefault(false)
+                    self.fieldDeep("mPickedRect")?.set(self, Rect())
+                    val result = chain.proceed()
+                    if (opensLayout) {
+                        backTapFrame = null
+                        present(cl, self, isText = false)
+                    }
+                    return@intercept result
+                }
+                val result = chain.proceed()
                 FLog.w("Popup", "showMainFloat isText=$isText")
                 if (Looper.myLooper() === main.looper) present(cl, self, isText)
                 else main.post { present(cl, self, isText) }
                 result
             }
         } else FLog.w("Init", "showMainFloat missing")
+
+        mainFloat.method("initImageCard")?.let { method ->
+            api.hook(method).intercept { chain ->
+                val window = chain.getThisObject()
+                if (window == null || window !== backTapFrame) {
+                    val result = chain.proceed()
+                    // The host may create its shape factory after the first pre-draw.
+                    if (window != null && window === sheetFor) applyPickedImageFrame(cl, window)
+                    result
+                } else if (runCatching { shortcutNodes(cl).isNotEmpty() }.getOrDefault(false)) null
+                else if (startBackTapSelection(cl, window)) null // No crop or OCR until the user draws a rectangle.
+                else chain.proceed()
+            }
+        }
 
         // 「点外面关闭」：宿主的判定是「ACTION_DOWN 落在它自家卡片顶边之上 → 关闭」。
 // 我们的卡片比宿主卡片高，沿用宿主顶边会错位，所以按同样规则但换成我们自己的边界：
@@ -447,10 +585,16 @@ object PopupHook {
                 val event = chain.arg(0) as? MotionEvent
                 val p = popup
                 val window = chain.getThisObject()
+                if (event != null && window != null && layoutInspector != null && layoutInspector?.parent === window.fieldDeep("mMainView")?.get(window)) {
+                    return@intercept false // Let the portal inspector receive the touch as a child.
+                }
+                // Let the screenshot child handle the drag, not the host's outside-card dismissal.
+                if (event != null && window != null && window === backTapFrame) return@intercept false
                 if (event == null || window == null || window !== sheetFor || p == null || !p.isVisible()) {
                     return@intercept chain.proceed()
                 }
                 if (SheetBus.model.closing) return@intercept true
+                if (p.hasLayoutFrames()) return@intercept false
                 if (pinchFrame(cl, window, event)) return@intercept true
                 val action = event.actionMasked
                 if (action == MotionEvent.ACTION_DOWN) {
@@ -459,6 +603,8 @@ object PopupHook {
                     hostGesture = !touchStartedOnSheet && inSelectionFrame(event.rawX, event.rawY)
                 }
                 if (hostGesture) {
+                    val before = if (action == MotionEvent.ACTION_UP)
+                        (window.fieldDeep("mPickedRect")?.get(window) as? Rect)?.let { Rect(it) } else null
                     val view = window.fieldDeep("mScreenshotView")?.get(window) as? View
                     val consumed = view != null && runCatching {
                         val origin = IntArray(2)
@@ -471,6 +617,7 @@ object PopupHook {
                             local.recycle()
                         }
                     }.getOrDefault(false)
+                    if (before != null && window.fieldDeep("mPickedRect")?.get(window) != before) useManualCrop(cl, window)
                     if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) hostGesture = false
                     return@intercept consumed
                 }
@@ -500,7 +647,9 @@ object PopupHook {
                 api.hook(method).intercept { chain ->
                     val window = sheetFor
                     val raw = chain.getArg(1) as? String
-                    if (window != null && !usesNativeText(window) && recognizedBitmap == null && !raw.isNullOrBlank()) {
+                    if (window != null && !pickedImageFrame && initialFrame?.first === window &&
+                        !SheetBus.model.layoutMode && !usesNativeText(window) &&
+                        recognizedBitmap == null && !raw.isNullOrBlank()) {
                         imageOcrText = window to raw
                         endLoading(window, emptyList())
                     }
@@ -513,6 +662,8 @@ object PopupHook {
         mainFloat.methodsAny("onSegmentReady").forEach { m ->
             api.hook(m).intercept { chain ->
                 val result = chain.proceed()
+                // A manual frame has its own OCR request. The host may still segment the old image.
+                if ((initialFrame == null || pickedImageFrame) && chain.getThisObject() === sheetFor) return@intercept result
                 val list = chain.arg(0) as? List<*>
                 if (list != null) {
                     val getter = list.firstOrNull { it != null }?.javaClass?.let { type ->
@@ -546,6 +697,7 @@ object PopupHook {
                         RecommendItem(title, summary, o)
                     }
                     main.post {
+                        if (SheetBus.model.layoutMode) return@post
                         SheetBus.model.recommends.clear()
                         SheetBus.model.recommends.addAll(items)
                         FLog.w("Popup", "recommends=${items.size}")
@@ -559,7 +711,7 @@ object PopupHook {
         cl.cls("com.miui.contentextension.text.cardview.TaplusRecognitionExpandedTextCard")
             ?.methodsAny("refresh")?.forEach { m ->
                 api.hook(m).intercept { chain ->
-                    beginLoading()
+                    if (initialFrame != null) beginLoading()
                     chain.proceed()
                 }
             }
@@ -588,16 +740,18 @@ object PopupHook {
         cl.cls(IMG_CARD)?.methodsAny("refresh")?.forEach { m ->
             api.hook(m).intercept { chain ->
                 val result = chain.proceed()
-                val expectedWindow = sheetFor
+                val expectedWindow = sheetFor ?: return@intercept result
                 main.postDelayed({
-                    if (expectedWindow != null && sheetFor !== expectedWindow || SheetBus.model.closing) return@postDelayed
+                    if (sheetFor !== expectedWindow || SheetBus.model.closing ||
+                        SheetBus.model.layoutMode) return@postDelayed
                     val bmp = hostBitmap(cl)
                     if (bmp != null) {
-                        val source = imageSource
-                        val window = sheetFor
-                        if (window != null && source?.window === window &&
-                            (window.fieldDeep("mPickedRect")?.get(window) != source.rect ||
-                                (source.bitmap != null && source.bitmap !== bmp))) clearAnimatedImage()
+                        val window = sheetFor ?: return@postDelayed
+                        val initial = initialFrame
+                        if (initial?.first === window && window.fieldDeep("mPickedRect")?.get(window) != initial.second) {
+                            useManualCrop(cl, window)
+                            return@postDelayed
+                        }
                         SheetBus.model.bitmap = PopupWindow.toImageBitmap(bmp)
                         SheetBus.model.imageLoading = false
                         if (SheetBus.model.imageMode || SheetBus.model.text.isNullOrBlank() || recognizedBitmap != null) recognizeInitialImage(cl)
@@ -621,7 +775,12 @@ object PopupHook {
         mainFloat.methodsAny("onDestroy").forEach { m ->
             api.hook(m).intercept { chain ->
                 val window = chain.getThisObject()
+                detachExitAnimation(window, "mMainCardGroup")
+                if (window === backTapFrame) backTapFrame = null
                 if (imageSource?.window === window) imageSource = null
+                if (layoutInspector != null && layoutInspector?.parent === window?.fieldDeep("mMainView")?.get(window)) {
+                    removeLayoutInspector()
+                }
                 val p = popup
                 if (p != null && p !== exitingSheet && (window === sheetFor || p.hasParent(window?.fieldDeep("mMainView")?.get(window)))) {
                     if (Looper.myLooper() === main.looper) removeSheet()
@@ -654,6 +813,8 @@ object PopupHook {
         val textMode = card.javaClass.method("isCurrentInTextMode") ?: return
         val tree = root.viewTreeObserver
         val listener = object : ViewTreeObserver.OnPreDrawListener, View.OnAttachStateChangeListener {
+            private var shortcutPrepared = false
+
             private fun remove() {
                 if (tree.isAlive) tree.removeOnPreDrawListener(this)
                 root.removeOnAttachStateChangeListener(this)
@@ -663,9 +824,26 @@ object PopupHook {
                 if (Runtime.retired || (sheetFor === window && popup?.isVisible() == true)) {
                     remove()
                 } else if (root.isShown && service.getBoolean(null)) {
-                    remove()
-                    runCatching { present(cl, window, textMode.invoke(card) == true) }
-                        .onFailure { L.w("Popup", "native expansion fallback failed: $it") }
+                    runCatching {
+                        if (window === backTapFrame) {
+                            if (!shortcutPrepared) {
+                                window.fieldDeep("mPickedRect")?.set(window, Rect())
+                                if (shortcutNodes(cl).isNotEmpty()) {
+                                    backTapFrame = null
+                                    present(cl, window, isText = false)
+                                } else {
+                                    shortcutPrepared = startBackTapSelection(cl, window)
+                                    FLog.w("Popup", "shortcut waiting for drag selection")
+                                }
+                            }
+                            // Native entrance callbacks can make the cards visible again.
+                            // Keep them hidden until a valid rectangle finishes the shortcut.
+                            if (window === backTapFrame) hideHostCard(window)
+                        } else {
+                            remove()
+                            present(cl, window, textMode.invoke(card) == true)
+                        }
+                    }.onFailure { L.w("Popup", "native expansion fallback failed: $it") }
                 }
                 return true
             }
@@ -675,6 +853,323 @@ object PopupHook {
         }
         tree.addOnPreDrawListener(listener)
         root.addOnAttachStateChangeListener(listener)
+    }
+
+    private fun startBackTapSelection(cl: ClassLoader, window: Any): Boolean = runCatching {
+        val view = window.fieldDeep("mScreenshotView")?.get(window) as? View ?: return false
+        val shot = window.fieldDeep("mScreenShot")?.get(window) as? Bitmap ?: return false
+        val factory = window.fieldDeep("mShapeFactory")?.get(window) as? View.OnTouchListener ?: return false
+        val clear = factory.javaClass.methodAny("clear") ?: return false
+        val frame = factory.javaClass.method("getTrimmingFrame") ?: return false
+        clear.invoke(factory, view)
+        var drawing = false
+        view.setOnTouchListener { _, event ->
+            runCatching {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> { drawing = true; factory.onTouch(view, event) }
+                    MotionEvent.ACTION_MOVE -> if (drawing) factory.onTouch(view, event)
+                    MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
+                        drawing = false
+                        clear.invoke(factory, view)
+                    }
+                    MotionEvent.ACTION_UP -> if (drawing) {
+                        drawing = false
+                        // Include the release point even if Android did not send a final MOVE.
+                        val move = MotionEvent.obtain(event)
+                        try {
+                            move.action = MotionEvent.ACTION_MOVE
+                            factory.onTouch(view, move)
+                        } finally { move.recycle() }
+                        val selection = (frame.invoke(factory) as? Rect)?.let(::Rect)
+                        if (selection == null || shot.isRecycled ||
+                            !selection.intersect(0, 0, minOf(view.width, shot.width), minOf(view.height, shot.height)) ||
+                            selection.width() < MIN_FRAME || selection.height() < MIN_FRAME) {
+                            clear.invoke(factory, view)
+                        } else {
+                            commitSelection(cl, window, selection)
+                        }
+                    }
+                }
+                Unit
+            }.onFailure { L.w("Popup", "back tap selection failed: ${it.cause ?: it}") }
+            true
+        }
+        true
+    }.onFailure { L.w("Popup", "back tap frame unavailable: ${it.cause ?: it}") }.getOrDefault(false)
+
+    internal fun commitSelection(cl: ClassLoader, window: Any, bounds: Rect, text: String? = null) {
+        val view = requireNotNull(window.fieldDeep("mScreenshotView")?.get(window) as? View)
+        val shot = requireNotNull(window.fieldDeep("mScreenShot")?.get(window) as? Bitmap)
+        val factory = requireNotNull(window.fieldDeep("mShapeFactory")?.get(window))
+        val selection = Rect(bounds)
+        check(!shot.isRecycled && selection.intersect(0, 0, shot.width, shot.height) && !selection.isEmpty)
+        val bitmap = Bitmap.createBitmap(shot, selection.left, selection.top, selection.width(), selection.height())
+        requireNotNull(factory.javaClass.methodAny("notifyShapeChanged")).invoke(factory, selection, view)
+        requireNotNull(cl.cls(SVC)?.method("setBitmap", Bitmap::class.java)).invoke(null, bitmap)
+        requireNotNull(window.fieldDeep("mPickedRect")).set(window, selection)
+        requireNotNull(window.javaClass.method("initScreenshotView")).invoke(window)
+        backTapFrame = null
+        present(cl, window, isText = !text.isNullOrBlank())
+    }
+
+    private fun textPickBundle(cl: ClassLoader): android.os.Bundle? = runCatching {
+        val pick = cl.cls(SVC)?.field("mCatcherResult")?.get(null) ?: return null
+        val params = pick.javaClass.getMethod("getParams", String::class.java).invoke(pick, "text_pick") as? Map<*, *>
+        params?.get("pick_mode") as? android.os.Bundle
+    }.getOrNull()
+
+    private fun isBackTapPick(cl: ClassLoader) = textPickBundle(cl)?.getBoolean(BackTapHook.PICK) == true
+
+    private data class MediaBubble(
+        val pick: String,
+        val splash: java.lang.ref.WeakReference<Any>,
+        val card: java.lang.ref.WeakReference<View>,
+    )
+    private var mediaBubble: MediaBubble? = null
+    private data class LayoutSelection(
+        val pick: String,
+        val path: String,
+    )
+    private var pendingLayout: LayoutSelection? = null
+    private var layoutInspector: View? = null
+    private var layoutHiddenViews = emptyList<View>()
+
+    private fun removeLayoutInspector() {
+        val view = layoutInspector ?: return
+        layoutInspector = null
+        (view.parent as? ViewGroup)?.removeView(view)
+        layoutHiddenViews.forEach { it.visibility = View.VISIBLE }
+        layoutHiddenViews = emptyList()
+    }
+
+    private fun selectedMediaPick(cl: ClassLoader): String? =
+        selectedMediaBundle(cl)?.getString(MediaCaptureHook.PICK_ID)
+
+    private fun selectedMediaBundle(cl: ClassLoader): android.os.Bundle? {
+        if (!Config.addonAvailable()) return null
+        val result = cl.cls(SVC)?.field("mCatcherResult")?.get(null) ?: return null
+        val params = result.javaClass.getMethod("getParams", String::class.java)
+        for (type in listOf("text_pick", "image_pick")) {
+            val map = params.invoke(result, type) as? Map<*, *> ?: continue
+            val key = if (type == "text_pick") "pick_mode" else "image_pick_mode"
+            val bundle = map[key] as? android.os.Bundle ?: continue
+            if (bundle.getString(MediaCaptureHook.PICK_ID) != null) return bundle
+        }
+        return null
+    }
+
+    internal fun onLayout(pick: String, pkg: String?, layout: String) {
+        if (Runtime.retired) return
+        val nodes = layoutNodes(layout)
+        if (nodes.isEmpty()) return
+        val window = sheetFor ?: return
+        if (popup?.isVisible() != true) return
+        val root = window.fieldDeep("mMainView")?.get(window) as? View ?: return
+        if (!layoutCaptureEnabled(root.context) ||
+            !runCatching { selectedMediaPick(root.context.classLoader) == pick }.getOrDefault(false)) return
+        val model = SheetBus.model
+        // A repeated report must not reset the selection in the open layout card.
+        if (model.layoutMode || model.layoutPick != pick) return
+        model.layoutNodes = nodes
+        model.layoutPackage = pkg
+        model.layoutSelected = -1
+        FLog.w("bubble", "layout nodes=${nodes.size} pkg=$pkg mode=${model.layoutMode}")
+    }
+
+    internal fun onLayoutOriginal(request: String, media: com.taplus.enhance.popup.MediaCapture) {
+        val model = SheetBus.model
+        if (model.layoutImageRequest != request || model.closing) return
+        model.layoutImage = media
+        model.layoutCapturePending = false
+        model.layoutImageRequest = null
+    }
+
+    private fun requestLayoutOriginal(node: com.taplus.enhance.popup.LayoutNode) {
+        val model = SheetBus.model
+        model.layoutImage = null
+        model.layoutCapturePending = false
+        model.layoutImageRequest = null
+        if (!node.hasImage) return
+        val pick = model.layoutPick ?: return
+        val target = model.layoutPackage ?: return
+        val ctx = Runtime.ctx() ?: return
+        val request = "layout:${java.util.UUID.randomUUID()}"
+        model.layoutImageRequest = request
+        runCatching {
+            ctx.sendBroadcast(Intent("com.taplus.enhance.LAYOUT_NODE").setPackage(target)
+                .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                .putExtra(MediaCaptureHook.PICK_ID, pick).putExtra("path", node.path)
+                .putExtra("request", request))
+        }.onFailure { model.layoutImageRequest = null }
+    }
+
+    private fun layoutCaptureEnabled(ctx: android.content.Context): Boolean =
+        com.taplus.enhance.config.Config.layoutCaptureEnabled(ctx)
+
+    private fun shortcutNodes(cl: ClassLoader) = selectedMediaPick(cl)
+        ?.let(MediaCaptureHook::layoutFor)?.let { layoutNodes(it.second) }.orEmpty()
+
+    internal fun layoutNodes(raw: String) = parseLayout(raw)
+        .filter { it.right > it.left && it.bottom > it.top &&
+            (it.hasImage || (it.hasText && it.text.isNotBlank())) }
+
+    private fun parseLayout(raw: String): List<com.taplus.enhance.popup.LayoutNode> {
+        if (raw.isEmpty()) return emptyList()
+        val nodes = ArrayList<com.taplus.enhance.popup.LayoutNode>()
+        for (line in raw.split('\n')) {
+            if (line.isEmpty()) continue
+            val fields = line.split('\u0001')
+            if (fields.size < 6) continue
+            val depth = fields[1].toIntOrNull() ?: continue
+            val flags = fields[4].toIntOrNull() ?: 0
+            val bounds = fields[3].split(',').mapNotNull { it.toIntOrNull() }
+            nodes.add(
+                com.taplus.enhance.popup.LayoutNode(
+                    path = fields[0],
+                    depth = depth,
+                    type = fields[2],
+                    size = fields[3],
+                    left = bounds.getOrElse(0) { 0 },
+                    top = bounds.getOrElse(1) { 0 },
+                    right = bounds.getOrElse(2) { 0 },
+                    bottom = bounds.getOrElse(3) { 0 },
+                    hasText = flags and 1 != 0,
+                    hasImage = flags and 2 != 0,
+                    hasAnimation = flags and 4 != 0,
+                    text = fields[5],
+                )
+            )
+        }
+        return nodes
+    }
+
+    internal fun onCaptureStarted(pick: String) {
+        if (Runtime.retired) return
+        if (pick.startsWith("layout:")) {
+            val model = SheetBus.model
+            if (model.layoutImageRequest == pick && !model.closing) {
+                model.layoutCapturePending = MediaCaptureHook.pendingFor(pick)
+            }
+            return
+        }
+        val window = sheetFor ?: return
+        if (popup?.isVisible() != true) return
+        val root = window.fieldDeep("mMainView")?.get(window) as? View ?: return
+        if (!runCatching { selectedMediaPick(root.context.classLoader) == pick }.getOrDefault(false)) return
+        if (initialFrame?.first === window) SheetBus.model.capturePending = MediaCaptureHook.pendingFor(pick)
+    }
+
+    internal fun onSelectedMedia(pick: String, media: com.taplus.enhance.popup.MediaCapture) {
+        if (Runtime.retired) return
+        val window = sheetFor
+        if (window != null && popup?.isVisible() == true) {
+            val root = window.fieldDeep("mMainView")?.get(window) as? View
+            if (root != null && runCatching { selectedMediaPick(root.context.classLoader) == pick }.getOrDefault(false)) {
+                if (SheetBus.model.layoutPick != pick) return
+                SheetBus.model.capturePending = false
+                val initial = initialFrame
+                if (initial?.first !== window ||
+                    window.fieldDeep("mPickedRect")?.get(window) != initial.second) return
+                SheetBus.model.media = media
+                applyPickedImageFrame(root.context.classLoader, window)
+                return
+            }
+        }
+        if (media.video || media.animated || media.stillImage) return
+        val bubble = mediaBubble?.takeIf { it.pick == pick } ?: return
+        val splash = bubble.splash.get() ?: return
+        val card = bubble.card.get() ?: return
+        runCatching {
+            if (selectedMediaPick(card.context.classLoader) == pick) initFileBubble(splash, card, media)
+        }.onFailure { L.w("Popup", "selected file bubble: ${it.message}") }
+    }
+
+    private fun screenshotBounds(view: View, screen: Rect): Rect? {
+        val origin = IntArray(2).also(view::getLocationOnScreen)
+        val rect = Rect(screen)
+        rect.offset(-origin[0], -origin[1])
+        return rect.takeIf { it.intersect(0, 0, view.width, view.height) }
+    }
+
+    /** The host bundle carries the exact hit; only its own completed original can move the frame. */
+    private fun applyPickedImageFrame(cl: ClassLoader, window: Any) {
+        val model = SheetBus.model
+        val pick = model.layoutPick ?: return
+        val media = model.media ?: return
+        if (Runtime.retired || window !== sheetFor || model.closing || model.layoutMode || !model.imageMode ||
+            pickedImageFrame || initialFrame?.first !== window || media.video || (!media.animated && !media.stillImage) ||
+            MediaCaptureHook.forPick(pick) !== media) return
+        val bundle = runCatching { selectedMediaBundle(cl) }.getOrNull() ?: return
+        if (bundle.getString(MediaCaptureHook.PICK_ID) != pick) return
+        val screen = bundle.getParcelable(MediaCaptureHook.PICK_BOUNDS, Rect::class.java) ?: return
+        val view = window.fieldDeep("mScreenshotView")?.get(window) as? View ?: return
+        // Wait for initImageCard or pre-draw so the shape and the screenshot crop change together.
+        if (!view.isLaidOut || window.fieldDeep("mShapeFactory")?.get(window) == null) return
+        val bounds = screenshotBounds(view, screen) ?: return
+        if (!updateInitialFrame(cl, window, bounds)) return
+
+        pickedImageFrame = true
+        imageSource = null // Invalidate the provisional host lookup, not the captured original.
+        imageRequest++
+        loadingToken++
+        recognizedBitmap = null
+        imageOcrText = null
+        model.text = null
+        model.setWords(emptyList())
+        model.loading = false
+        model.canRetry = false
+        model.imageLoading = model.bitmap == null
+        recognizeInitialImage(cl)
+        FLog.w("bubble", "picked image frame pick=$pick bounds=$bounds")
+    }
+
+    private fun applyLayoutNode(cl: ClassLoader, window: Any, node: com.taplus.enhance.popup.LayoutNode) {
+        val bounds = runCatching {
+            val view = window.fieldDeep("mScreenshotView")?.get(window) as? View ?: return@runCatching null
+            val rect = screenshotBounds(view, Rect(node.left, node.top, node.right, node.bottom))
+                ?: return@runCatching null
+            val current = window.fieldDeep("mPickedRect")?.get(window) as? Rect ?: return@runCatching null
+            val card = window.fieldDeep("mRecognitionCard")?.get(window) ?: return@runCatching null
+            rect.takeIf { OcrFallbackHook.applyFrame(cl, window, card, current, it) }
+        }.getOrNull()
+        val model = SheetBus.model
+        imageRequest++
+        loadingToken++
+        recognizedBitmap = null
+        imageSource = null
+        clearAnimatedImage()
+        // Show the selected screenshot immediately; a successful original replaces it asynchronously.
+        model.bitmap = if (bounds != null)
+            PopupWindow.toImageBitmap(hostBitmap(cl)) else null
+        model.imageLoading = false
+        model.loading = false
+        model.canRetry = false
+        model.recommends.clear()
+        model.text = node.text.takeIf { node.hasText }
+        model.setWords(segment(model.text, emptyList()))
+        val currentFrame = bounds ?: window.fieldDeep("mPickedRect")?.get(window) as? Rect
+        nativeTextFrame = if (node.hasText && currentFrame != null) window to Rect(currentFrame) else null
+        imageOcrText = if (node.hasText) window to node.text else null
+        FLog.w("bubble", "layout node selected path=${node.path} nativeBounds=$bounds")
+    }
+
+    private fun initFileBubble(splash: Any, card: View, media: com.taplus.enhance.popup.MediaCapture) {
+        val ctx = card.context
+        val label = "文件"
+        runCatching {
+            val module = Runtime.api?.moduleApplicationInfo ?: return@runCatching
+            val resources = ctx.packageManager.getResourcesForApplication(module)
+            val icon = card.callNoArgs("getRecognitionIcon") as? android.widget.ImageView
+            icon?.setImageDrawable(resources.getDrawable(com.taplus.enhance.R.drawable.ic_media_file, null))
+        }.onFailure { L.w("Popup", "file bubble icon: ${it.message}") }
+        (card.callNoArgs("getRecognitionText") as? android.widget.TextView)?.text = label
+        card.contentDescription = label
+        card.setOnClickListener {
+            runCatching {
+                MediaCaptureHook.share(ctx, media)
+                splash.javaClass.getMethod("hideSplashFloatView", Boolean::class.javaPrimitiveType).invoke(splash, true)
+            }.onFailure { L.w("Popup", "share selected file: ${it.message}") }
+        }
     }
 
     private fun present(cl: ClassLoader, self: Any?, isText: Boolean) {
@@ -687,7 +1182,13 @@ object PopupHook {
         sheetFor = self
 
         val model = SheetBus.model
-        val nativeBounds = if (!isText) runCatching {
+        val mediaPick = runCatching { selectedMediaPick(cl) }.getOrNull()
+        val cachedLayout = mediaPick?.takeIf { layoutCaptureEnabled(ctx) }?.let(MediaCaptureHook::layoutFor)
+        val selection = pendingLayout?.takeIf { it.pick == mediaPick }
+        pendingLayout = null
+        val nodes = cachedLayout?.let { layoutNodes(it.second) }.orEmpty()
+        val selectedNode = selection?.let { request -> nodes.firstOrNull { it.path == request.path } }
+        val nativeBounds = if (!isText && selectedNode == null) runCatching {
             val pick = cl.cls(SVC)?.field("mCatcherResult")?.get(null) ?: return@runCatching null
             val params = pick.javaClass.getMethod("getParams", String::class.java)
                 .invoke(pick, "image_pick") as? Map<*, *>
@@ -707,23 +1208,40 @@ object PopupHook {
             imageSource = source.copy(rect = initialRect)
         }
         nativeTextFrame = null; imageOcrText = null; imageRequest++
+        pickedImageFrame = false
         model.imageMode = !isText
+        model.media = mediaPick?.let(MediaCaptureHook::forPick)
+        model.capturePending = mediaPick != null && MediaCaptureHook.pendingFor(mediaPick)
+        model.layoutNodes = nodes
+        model.layoutPackage = cachedLayout?.first
+        model.layoutPick = mediaPick
+        model.layoutImage = null
+        model.layoutSelected = if (selectedNode == null) -1 else nodes.indexOfFirst { it.path == selectedNode.path }
+        model.layoutMode = model.layoutSelected >= 0
+        model.layoutFocus = if (model.layoutMode || (nodes.isNotEmpty() && isBackTapPick(cl))) 1 else 0
         model.canRetry = false
         val source = imageSource?.takeIf { it.window === self }
         val originalUri = source?.uri
-        if (source != null && (originalUri != null || source.sampleId != null)) {
+        val guide = source?.sampleId?.let(ViewGifCapture::guide)
+        model.guideAnimation = guide
+        if (guide == null && source != null && (originalUri != null || source.sampleId != null)) {
             imageWorker.execute {
-                val animation = originalUri?.let { AnimatedImageExport.preview(ctx, it) }
-                    ?: source.sampleId?.let(ViewGifCapture::await)?.let { AnimatedImageExport.preview(ctx, it) }
-                val media = originalUri?.let { MediaCaptureHook.fromHostSource(ctx, it) }
+                val picked = originalUri?.let { AnimatedImageExport.pickedMedia(ctx, it) }
+                val animation = if (picked?.video == true || (picked?.animated == true && !picked.wxgf)) null else
+                    source.sampleId?.let(ViewGifCapture::await)?.let { AnimatedImageExport.preview(ctx, it) }
+                // The UI thread may have found the guide composition while await() was waiting for frames.
+                val readyGuide = source.sampleId?.let(ViewGifCapture::guide)
                 main.post {
                     if (sheetFor !== self || SheetBus.model !== model || model.closing ||
                         imageSource !== source || self.fieldDeep("mPickedRect")?.get(self) != source.rect ||
                         (source.bitmap != null && source.bitmap !== hostBitmap(cl))) {
                         animation?.file?.delete()
+                        picked?.let { ShareCache.discard(ctx, Uri.parse(it.uri)) }
                         return@post
                     }
-                    if (media != null && model.media == null) model.media = media
+                    if (picked != null && model.media == null) model.media = picked
+                    else picked?.let { ShareCache.discard(ctx, Uri.parse(it.uri)) }
+                    if (readyGuide != null) model.guideAnimation = readyGuide
                     if (animation != null) model.animatedImage = animation
                 }
             }
@@ -734,7 +1252,7 @@ object PopupHook {
             val text = runCatching {
                 val clipboardMode = svc?.field("sIsClipboardViewShowing")?.getBoolean(null) == true
                 svc?.field(if (clipboardMode) "sClipboardContent" else "sContent")?.get(null) as? String
-            }.getOrNull().orEmpty()
+            }.getOrNull().orEmpty().let { selectedNode?.text ?: it }
             model.text = text
             if (text.isNotBlank()) nativeTextFrame = initialFrame
             if (text.isNotBlank()) model.setWords(segment(text, emptyList()))
@@ -757,13 +1275,21 @@ object PopupHook {
         }
 
         SheetBus.onUiAction = { action -> handle(cl, ctx, action) }
-        val p = popup ?: PopupWindow().also { popup = it }
+        val p = popup ?: PopupWindow(self.fieldDeep("mScreenshotView")?.get(self) as? View).also { popup = it }
         if (p.show(root)) {
-            hideHostCard(self)
+            sheetWarmed = true
+            if (selectedNode == null) hideHostCard(self)
             // RectFactory is shared, but it is the screenshot view's own shape that is drawn.
             // Check once after the host's posted clear/initialization, not during a drag.
             root.doOnPreDraw {
-                if (sheetFor === self && !model.closing) runCatching {
+                if (sheetFor === self && !model.closing && selectedNode != null) {
+                    removeLayoutInspector()
+                    hideHostCard(self)
+                    applyLayoutNode(cl, self, selectedNode)
+                    requestLayoutOriginal(selectedNode)
+                } else if (sheetFor === self && !model.closing) runCatching {
+                    applyPickedImageFrame(cl, self)
+                    if (pickedImageFrame) return@runCatching
                     val view = self.fieldDeep("mScreenshotView")?.get(self) as? View ?: return@runCatching
                     val shapeField = view.fieldDeep("shape") ?: return@runCatching
                     val drawn = shapeField.get(view)
@@ -778,7 +1304,7 @@ object PopupHook {
             if (!isText || model.text.isNullOrBlank() || imageSource?.window === self) main.post {
                 if (sheetFor === self && !model.closing) recognizeInitialImage(cl)
             }
-            main.postDelayed({ if (lastMainFloat === self) {
+            main.postDelayed({ if (lastMainFloat === self && SheetBus.model === model && !model.layoutMode && initialFrame?.first === self) {
                 val bmp = hostBitmap(cl)
                 SheetBus.model.bitmap = PopupWindow.toImageBitmap(bmp)
                 SheetBus.model.imageLoading = false
@@ -800,6 +1326,17 @@ object PopupHook {
             group.visibility = View.INVISIBLE
             FLog.w("Popup", "host card group hidden")
         }
+    }
+
+    // Both host exit listeners call service.cancelTask() after 200 ms. Once this window is
+    // destroyed a new pick can already own the service. Android also calls onEnd on cancel.
+    private fun detachExitAnimation(window: Any?, field: String) {
+        if (window == null || Looper.myLooper() !== main.looper) return
+        runCatching {
+            if (window.fieldDeep("mIsFinishing")?.getBoolean(window) != true) return
+            val view = window.fieldDeep(field)?.get(window) as? View ?: return
+            view.animate().setListener(null).cancel()
+        }.onFailure { L.w("Popup", "exit cleanup failed: ${it.javaClass.simpleName}") }
     }
 
     private fun dismiss(p: PopupWindow, immediate: Boolean = false, finishHost: () -> Unit): Boolean {
@@ -846,6 +1383,7 @@ object PopupHook {
         hostGesture = false
         touchStartedOnSheet = false
         initialFrame = null
+        pickedImageFrame = false
         nativeTextFrame = null
         imageRequest++
         loadingToken++
@@ -898,6 +1436,8 @@ object PopupHook {
 
             action == "shareImage" || action == "save" -> exportImage(cl, ctx, share = action == "shareImage")
 
+            action == "copyImage" -> copyImage(ctx)
+
             action == "retry" -> {
                 model.loading = true
                 // 重试前先重置本地 OCR 引擎（卡死的 binder 单例），否则重试还是会卡住
@@ -912,12 +1452,22 @@ object PopupHook {
             action == "tabImage" -> switchHostTab(cl, false)
             action == "tabText" -> switchHostTab(cl, true)
             action == "tabMedia" -> Unit // our own page; no host tab
-            action == "shareMedia" -> {
+            action == "shareFile" -> {
                 val media = model.media ?: return
                 MediaCaptureHook.share(ctx, media)
                 cancelTask(cl)
             }
+            action == "shareMedia" || action == "saveMedia" || action == "copyMedia" -> exportMedia(cl, ctx, action)
 
+            action.startsWith("layoutNode:") -> {
+                val index = action.removePrefix("layoutNode:").toIntOrNull() ?: return
+                val node = model.layoutNodes.getOrNull(index) ?: return
+                val window = sheetFor ?: return
+                model.layoutMode = true
+                model.layoutSelected = index
+                applyLayoutNode(cl, window, node)
+                requestLayoutOriginal(node)
+            }
             action.startsWith("word:") ->
                 action.removePrefix("word:").toIntOrNull()?.let { model.toggle(it) }
 
@@ -939,11 +1489,12 @@ object PopupHook {
 
     /** 切到宿主的图片/文字页，让宿主自己加载图片识别与推荐。 */
     private fun switchHostTab(cl: ClassLoader, text: Boolean) {
+        // Layout pages use the selected node, not the host's original pick.
+        if (SheetBus.model.layoutMode) return
         runCatching {
             val card = cl.cls("com.miui.contentextension.text.cardview.TaplusRecognitionExpandedCard")
             val window = lastMainFloat ?: return
             val f = window.fieldDeep("mRecognitionCard")?.get(window) ?: return
-            if (!text) OcrFallbackHook.applyImageFrame(cl, window, f)
             card?.methodsAny("doSwitchRecognition")?.firstOrNull()?.invoke(f, text)
             FLog.w("Popup", "switchTab text=$text")
         }.onFailure { FLog.w("Popup", "switchTab: ${it.message}") }
@@ -1060,88 +1611,195 @@ object PopupHook {
         }.onFailure { FLog.w("Popup", "share: ${it.message}") }
     }
 
-    private fun exportImage(cl: ClassLoader, ctx: android.content.Context, share: Boolean) {
+    private fun exportMedia(cl: ClassLoader, ctx: android.content.Context, action: String) {
         if (exportingImage) return
-        val window = lastMainFloat ?: return
-        fun fallback() {
-            if (share) shareImage(cl, ctx) else {
-                val bmp = hostBitmap(cl) ?: return
-                invoke(cl.cls(SAVE), "saveNormalImage",
-                    arrayOf(android.content.Context::class.java, Integer.TYPE, Integer.TYPE), ctx, bmp.width, bmp.height)
+        val copy = action == "copyMedia"
+        val transfer = copy || action == "shareMedia"
+        val model = SheetBus.model
+        val media = model.motionMedia
+        val guide = model.guideAnimation.takeUnless { model.layoutMode }
+        val sampled = model.animatedImage.takeUnless { model.layoutMode }
+        if (media == null && guide == null && sampled == null) return
+        val format = AnimatedImageExport.conversionFormat(ctx)
+        val ready = when {
+            format == null -> media
+            media != null && !media.needsConversion -> media
+            media == null && guide == null -> null // Only a sampled animation is available.
+            media?.wxgf == true && media.previewGif == null && sampled?.format == format -> null
+            else -> {
+                val conversion = if (media != null) AnimatedImageExport.prepare(ctx, media, format)
+                    else guide?.prepare(ctx, format)
+                if (conversion?.converting == true) {
+                    android.widget.Toast.makeText(ctx, "转换中…", android.widget.Toast.LENGTH_SHORT).show()
+                    return
+                }
+                conversion?.result ?: run {
+                    android.widget.Toast.makeText(ctx, "动图转换失败", android.widget.Toast.LENGTH_SHORT).show()
+                    return
+                }
             }
         }
-        fun close() { cancelTask(cl) }
-        val source = imageSource
-        val uri = source?.uri
-        val animation = SheetBus.model.animatedImage
-        val bitmap = hostBitmap(cl)
-        val rect = window.fieldDeep("mPickedRect")?.get(window) as? Rect
-        if (source == null || (uri == null && animation == null) || source.window !== window || source.rect != rect ||
-            (source.bitmap != null && source.bitmap !== bitmap)) {
-            fallback()
-            close()
+        if (transfer && ready != null) {
+            if (copy) {
+                copyMediaUri(ctx, Uri.parse(ready.uri), ready.mime, if (ready.video) "视频" else "动图")
+            } else {
+                MediaCaptureHook.share(ctx, ready)
+                cancelTask(cl)
+            }
             return
         }
-        val model = SheetBus.model
         exportingImage = true
         imageWorker.execute {
-            val output = if (animation != null) AnimatedImageExport.export(ctx, animation)
-                else uri?.let { AnimatedImageExport.export(ctx, it) }
+            val output = AnimatedImageExport.exportMotion(ctx, ready, guide.takeIf { format == null }, sampled, share = transfer)
             main.post {
                 exportingImage = false
-                if (lastMainFloat !== window || SheetBus.model !== model || model.closing ||
-                    (window.fieldDeep("mPickedRect")?.get(window) as? Rect) != source.rect || hostBitmap(cl) !== bitmap) {
-                    output?.let { runCatching { ctx.contentResolver.delete(it.uri, null, null) } }
-                    return@post
+                if (transfer && output != null) {
+                    if (SheetBus.model !== model || model.closing || model.motionMedia !== media ||
+                        model.guideAnimation !== guide || model.animatedImage !== sampled) {
+                        ShareCache.discard(ctx, output.uri)
+                    } else if (copy) {
+                        if (!copyMediaUri(ctx, output.uri, output.mime, "动图")) ShareCache.discard(ctx, output.uri)
+                    } else shareImageUri(ctx, output.uri, output.mime)
+                } else {
+                    val message = when {
+                        copy -> "复制失败"
+                        transfer -> "分享失败"
+                        output == null -> "保存失败"
+                        output.mime.equals("application/json", ignoreCase = true) -> "已保存原始 JSON 至 Download/Taplus"
+                        output.mime == "application/octet-stream" && media?.wxgf == true -> "已保存原始 WXGF 至 Download/Taplus"
+                        output.mime.startsWith("video/") -> "已保存至 Movies/Taplus"
+                        else -> "已保存至 Pictures/Taplus"
+                    }
+                    android.widget.Toast.makeText(ctx, message, android.widget.Toast.LENGTH_SHORT).show()
                 }
-                if (output == null && animation != null) {
-                    android.widget.Toast.makeText(ctx, "动图导出失败", android.widget.Toast.LENGTH_SHORT).show()
-                    return@post
-                }
-                if (output == null) fallback()
-                else if (share) shareImageUri(ctx, output.uri, output.mime)
-                else android.widget.Toast.makeText(ctx, when {
-                    output.mime.startsWith("video/") -> "已保存原始视频"
-                    animation?.sampled == true -> "已保存 GIF"
-                    output.animated -> "已保存原始动图"
-                    else -> "已保存原图"
-                }, android.widget.Toast.LENGTH_SHORT).show()
-                close()
             }
         }
     }
 
-    /** 图片分享：把宿主当前位图写进 MediaStore， uri 交给系统分享面板。 */
-    private fun shareImage(cl: ClassLoader, ctx: android.content.Context) {
-        val bmp = hostBitmap(cl) ?: return
-        val name = "taplus_share_${System.currentTimeMillis()}.png"
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, name)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Taplus")
-        }
-        val uri = runCatching {
-            ctx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)?.also { u ->
-                ctx.contentResolver.openOutputStream(u)?.use { out ->
-                    bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+    private fun exportImage(cl: ClassLoader, ctx: android.content.Context, share: Boolean) {
+        if (exportingImage) return
+        val active = SheetBus.model
+        val original = active.imagePageMedia
+        if (original != null) {
+            if (share) {
+                // A preview-only capture already contains the rendered PNG, not the XML source.
+                val file = if (original.vectorPreviewOnly) original.copy(mime = "image/png") else original
+                MediaCaptureHook.share(ctx, file)
+            } else {
+                if (original.vectorPreviewOnly) {
+                    android.widget.Toast.makeText(ctx, "未找到矢量原文件", android.widget.Toast.LENGTH_SHORT).show()
+                    return
+                }
+                exportingImage = true
+                imageWorker.execute {
+                    val output = AnimatedImageExport.saveOriginal(ctx, original)
+                    main.post {
+                        exportingImage = false
+                        android.widget.Toast.makeText(ctx, if (output != null) "已保存原图" else "保存失败",
+                            android.widget.Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
-        }.getOrNull() ?: run { FLog.w("Popup", "shareImage: MediaStore insert failed"); return }
+            return
+        }
+        val bitmap = active.bitmap?.asAndroidBitmap()?.takeUnless { it.isRecycled } ?: return
+        if (share) shareImage(ctx, bitmap) else {
+            if (hostBitmap(cl) !== bitmap) return
+            invoke(cl.cls(SAVE), "saveNormalImage",
+                arrayOf(android.content.Context::class.java, Integer.TYPE, Integer.TYPE), ctx, bitmap.width, bitmap.height)
+        }
+        cancelTask(cl)
+    }
+
+    /** Give the clipboard its own read-granted file, independent of the current capture. */
+    private fun copyImage(ctx: android.content.Context) {
+        val window = lastMainFloat ?: return
+        val model = SheetBus.model
+        val layout = model.layoutMode
+        val selected = model.layoutSelected
+        val original = model.imagePageMedia
+        val source = original?.let { media ->
+            when {
+                media.vectorPreviewUri != null -> Uri.parse(media.vectorPreviewUri) to "image/png"
+                media.vectorPreviewOnly -> Uri.parse(media.uri) to "image/png"
+                !media.vector && media.mime.startsWith("image/") -> Uri.parse(media.uri) to media.mime
+                else -> null // A Lottie file isn't an image. Use the static screenshot.
+            }
+        }
+        val bitmap = if (source == null) model.bitmap?.asAndroidBitmap()?.takeUnless { it.isRecycled } else null
+        if (source == null && bitmap == null) {
+            android.widget.Toast.makeText(ctx, "没有可复制的图片", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        imageWorker.execute {
+            val mime = source?.second ?: "image/png"
+            val uri = runCatching {
+                if (source != null) {
+                    val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+                        ?: requireNotNull(original?.name?.substringAfterLast('.', "")?.takeIf { it.matches(Regex("[a-zA-Z0-9]{1,12}")) })
+                    ShareCache.stageCapture(ctx, ext, "Taplus.$ext") { out ->
+                        requireNotNull(ctx.contentResolver.openInputStream(source.first)).use { check(it.copyTo(out) > 0) }
+                    }
+                } else ShareCache.stage(ctx, "png") { out ->
+                    check(requireNotNull(bitmap).compress(Bitmap.CompressFormat.PNG, 100, out))
+                }
+            }.onFailure { FLog.w("Popup", "copyImage: ${it.javaClass.simpleName}") }.getOrNull()
+            main.post {
+                if (lastMainFloat !== window || SheetBus.model !== model || model.closing ||
+                    model.layoutMode != layout || (layout && model.layoutSelected != selected) ||
+                    model.imagePageMedia !== original || (bitmap != null && model.bitmap?.asAndroidBitmap() !== bitmap)) {
+                    uri?.let { ShareCache.discard(ctx, it) }
+                    return@post
+                }
+                if (uri == null) {
+                    android.widget.Toast.makeText(ctx, "复制失败", android.widget.Toast.LENGTH_SHORT).show()
+                } else if (!copyMediaUri(ctx, uri, mime, "图片")) ShareCache.discard(ctx, uri)
+            }
+        }
+    }
+
+    private fun copyMediaUri(ctx: android.content.Context, uri: Uri, mime: String, label: String): Boolean = runCatching {
+        val clip = android.content.ClipData(
+            android.content.ClipDescription(label, arrayOf(mime)), android.content.ClipData.Item(ShareCache.external(ctx, uri)),
+        )
+        requireNotNull(ctx.getSystemService(android.content.ClipboardManager::class.java)).setPrimaryClip(clip)
+        android.widget.Toast.makeText(ctx, "已复制$label", android.widget.Toast.LENGTH_SHORT).show()
+        true
+    }.getOrElse {
+        FLog.w("Popup", "copyMedia clipboard: ${it.javaClass.simpleName}")
+        android.widget.Toast.makeText(ctx, "复制失败", android.widget.Toast.LENGTH_SHORT).show()
+        false
+    }
+
+    private fun shareImage(ctx: android.content.Context, bmp: Bitmap) {
+        val uri = runCatching {
+            ShareCache.stage(ctx, "png") { out -> check(bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) }
+        }.onFailure { FLog.w("Popup", "shareImage: ${it.message}") }.getOrNull() ?: return
         shareImageUri(ctx, uri, "image/png")
     }
 
     private fun shareImageUri(ctx: android.content.Context, uri: Uri, mime: String) {
-        val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-            type = mime
-            putExtra(android.content.Intent.EXTRA_STREAM, uri)
-            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
         runCatching {
+            val shared = ShareCache.external(ctx, uri)
+            val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(android.content.Intent.EXTRA_STREAM, shared)
+                clipData = android.content.ClipData.newRawUri(null, shared)
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val title = when {
+                mime.startsWith("video/") -> "分享视频"
+                mime.startsWith("image/") -> "分享图片"
+                else -> "分享文件"
+            }
             ctx.startActivity(
-                android.content.Intent.createChooser(intent, if (mime.startsWith("video/")) "分享视频" else "分享图片")
+                android.content.Intent.createChooser(intent, title)
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
             )
-        }.onFailure { FLog.w("Popup", "shareImage: ${it.message}") }
+        }.onFailure {
+            ShareCache.discard(ctx, uri)
+            FLog.w("Popup", "shareImage: ${it.message}")
+        }
     }
 
     private fun invoke(cls: Class<*>?, name: String, types: Array<Class<*>>, vararg args: Any?) {

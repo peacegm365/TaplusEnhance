@@ -104,10 +104,19 @@ internal object ScreenHoldHook {
                         val app = record.get(win)?.let { component.get(it) } as? ComponentName ?: return@synchronized null
                         val currentUser = user.getInt(self)
                         if (currentUser != 0 || userId.invoke(null, uid.getInt(win)) != currentUser) return@synchronized null
-                        Target(win, app, currentUser)
+                        val inputToken = win.fieldDeep("mInputChannelToken")?.get(win) as? IBinder ?: return@synchronized null
+                        Target(win, app, currentUser, inputToken)
                     }
                 }, canSuppress = { monitor != null }, suppress = { hold ->
-                    if (canCapture(hold) && usable()) monitor?.takeOver?.invoke()
+                    if (canCapture(hold) && usable() && monitor != null) {
+                        monitor!!.takeOver()
+                        true
+                    } else false
+                }, resume = { hold ->
+                    if (!usable()) false else synchronized(globalLock) {
+                        val token = hold.target.window.fieldDeep("mInputChannelToken")?.get(hold.target.window) as? IBinder
+                        token != null && token === hold.target.inputToken && monitor?.transferTo?.invoke(token) == true
+                    }
                 }, send = { hold ->
                     if (canCapture(hold)) {
                         val intent = Intent(ACTION).setClassName(Config.HOST, SERVICE)
@@ -202,7 +211,7 @@ internal object ScreenHoldHook {
         if (existingWms != null) attach(existingWms)
     }
 
-    private class GestureMonitor(val takeOver: () -> Unit, val dispose: () -> Unit)
+    private class GestureMonitor(val takeOver: () -> Unit, val transferTo: (IBinder) -> Boolean, val dispose: () -> Unit)
 
     private fun attachGestureMonitor(cl: ClassLoader, wms: Class<*>, self: Any, listener: Class<*>, proxy: Any): GestureMonitor {
         val input = requireNotNull(wms.field("mInputManager")).get(self)!!
@@ -215,11 +224,14 @@ internal object ScreenHoldHook {
         val disposeDispatcher = dispatcherType.getMethod("dispose")
         val disposeMonitor = monitorType.getMethod("dispose")
         val pilfer = monitorType.getMethod("pilferPointers")
+        val transfer = input.javaClass.getMethod("transferTouchGesture", IBinder::class.java, IBinder::class.java, BOOL)
         val token = Binder()
         val monitor = requireNotNull(input.javaClass.getMethod("monitorGestureInput", IBinder::class.java, String::class.java, INT)
             .invoke(input, token, "TaplusEnhance", 0))
         try {
-            val dispatcher = ctor.newInstance(monitorType.getMethod("getInputChannel").invoke(monitor))
+            val channel = monitorType.getMethod("getInputChannel").invoke(monitor)
+            val channelToken = channel.javaClass.getMethod("getToken").invoke(channel) as IBinder
+            val dispatcher = ctor.newInstance(channel)
             try {
                 register.invoke(dispatcher, proxy)
             } catch (e: Exception) {
@@ -228,6 +240,7 @@ internal object ScreenHoldHook {
             }
             return GestureMonitor(
                 takeOver = { pilfer.invoke(monitor); Unit },
+                transferTo = { destination -> transfer.invoke(input, channelToken, destination, false) == true },
                 dispose = {
                     try { unregister.invoke(dispatcher, proxy) }
                     finally {
@@ -242,7 +255,7 @@ internal object ScreenHoldHook {
         }
     }
 
-    private data class Target(val window: Any, val app: ComponentName, val user: Int)
+    private data class Target(val window: Any, val app: ComponentName, val user: Int, val inputToken: IBinder)
     private data class Hold(val target: Target, val down: Long, val x: Float, val y: Float, val second: PointF? = null)
 
     private class Observer(
@@ -251,7 +264,8 @@ internal object ScreenHoldHook {
         private val usable: () -> Boolean,
         private val target: (Float, Float) -> Target?,
         private val canSuppress: () -> Boolean,
-        private val suppress: (Hold) -> Unit,
+        private val suppress: (Hold) -> Boolean,
+        private val resume: (Hold) -> Boolean,
         private val send: (Hold) -> Boolean,
     ) {
         private val settings = ctx.contentResolver
@@ -260,6 +274,8 @@ internal object ScreenHoldHook {
         private var mode = 0
         private var firstId = -1
         private var secondId = -1
+        private var fired = false
+        private var captured = false
         private fun stillHolding(pending: Hold): Boolean = enabled() &&
             Settings.System.getInt(settings, "support_long_press_mode", 1) == mode &&
             target(pending.x, pending.y) == pending.target &&
@@ -270,12 +286,12 @@ internal object ScreenHoldHook {
         private val fire = Runnable {
             val pending = hold ?: return@Runnable
             val valid = runCatching { stillHolding(pending) }.getOrDefault(false)
-            reset()
-            if (!valid) return@Runnable
+            if (!valid) { reset(); return@Runnable }
+            fired = true
             // Reclaim the gesture only after the native capture has had its turn. Dispatch
             // in the same callback so the CANCEL from pilfer can't delete the forced pick.
             runCatching {
-                if (suppressEnabled()) suppress(pending)
+                if (suppressEnabled()) captured = suppress(pending)
             }.onFailure { L.w("ScreenHold", "gesture suppression failed: ${it.javaClass.simpleName}") }
             runCatching {
                 if (forceEnabled()) send(pending)
@@ -307,6 +323,7 @@ internal object ScreenHoldHook {
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     val pending = hold ?: return
+                    if (fired) return
                     val index = e.actionIndex
                     val second = PointF(e.getX(index), e.getY(index))
                     if (mode != 2 || e.pointerCount != 2 || secondId != -1 || e.eventTime - pending.down > Config.doublePressInterval(ctx) ||
@@ -321,13 +338,30 @@ internal object ScreenHoldHook {
                 MotionEvent.ACTION_MOVE -> {
                     val pending = hold ?: return
                     if (moved(e, firstId, pending.x, pending.y) ||
-                        pending.second?.let { moved(e, secondId, it.x, it.y) } == true) reset()
+                        pending.second?.let { moved(e, secondId, it.x, it.y) } == true) {
+                        if (captured) {
+                            // InputDispatcher restores DOWN/POINTER_DOWN in the original window;
+                            // subsequent physical MOVE/UP events follow that same channel.
+                            val restored = runCatching { resume(pending) }.getOrDefault(false)
+                            L.i("ScreenHold", "slide return to ${pending.target.app.packageName}: $restored")
+                        }
+                        reset()
+                    }
                 }
-                MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> reset()
+                MotionEvent.ACTION_POINTER_UP -> {
+                    if (captured) {
+                        // Keep observing the remaining finger after a two-finger hold.
+                        val lifted = e.getPointerId(e.actionIndex)
+                        if (lifted == firstId) firstId = -1
+                        if (lifted == secondId) secondId = -1
+                    } else reset()
+                }
+                MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP -> reset()
             }
         }
 
         private fun moved(e: MotionEvent, pointer: Int, x: Float, y: Float): Boolean {
+            if (pointer == -1) return false
             val index = e.findPointerIndex(pointer)
             if (index < 0) return true
             val dx = e.getX(index) - x
@@ -348,6 +382,8 @@ internal object ScreenHoldHook {
             hold = null
             firstId = -1
             secondId = -1
+            fired = false
+            captured = false
         }
 
 

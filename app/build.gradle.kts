@@ -6,7 +6,7 @@ plugins {
 }
 
 // 版本基线：编译脚本读这一行来拼 AlphaN / RCN
-val moduleBaseVersion = "1.0.0"
+val moduleBaseVersion = "1.0.1"
 
 // 由 编译.sh 通过 -P 注入；本地直接 assemble 时回落到基线
 val injectedVersionCode = providers.gradleProperty("moduleVersionCode").orNull?.toIntOrNull()
@@ -37,7 +37,7 @@ val generateReloadFingerprints = tasks.register("generateReloadFingerprints") {
         val meta = reloadOutput.get().file("taplus-reload.properties").asFile
         meta.parentFile.mkdirs()
         meta.writeText(listOf(
-            "system=" + fingerprint { shared(it) || it.endsWith("/ScreenHoldHook.kt") },
+            "system=" + fingerprint { shared(it) || it.endsWith("/ScreenHoldHook.kt") || it.endsWith("/BackTapHook.kt") || it.endsWith("/HomeGestureHook.kt") },
             "catcher=" + fingerprint { shared(it) || it.endsWith("/CatcherHook.kt") },
             "portal=" + fingerprint { !it.endsWith("/CatcherHook.kt") },
         ).joinToString("\n", postfix = "\n"))
@@ -120,6 +120,13 @@ dependencies {
     implementation("top.yukonga.miuix.kmp:miuix-ui-android:0.9.5-rc02")
     implementation("top.yukonga.miuix.kmp:miuix-icons-android:0.9.5-rc02")
     implementation("top.yukonga.miuix.kmp:miuix-glass-android:0.9.5-rc02")
+    // APNG needs a frame decoder on hosts where ImageDecoder only exposes the default image.
+    implementation("com.github.penfeizhou.android.animation:apng:3.0.5")
+    // APNGDrawable exposes Animatable2Compat, but frameanimation brings it in only at runtime.
+    implementation("androidx.vectordrawable:vectordrawable-animated:1.1.0")
+    implementation("io.github.awxkee:avif-coder:3.0.2")
+    implementation("io.github.awxkee:jxl-coder:2.6.1")
+
     // ComponentActivity 作为 ComposeView 的 LifecycleOwner / SavedStateRegistryOwner
     implementation("androidx.activity:activity-compose:1.13.0")
 }

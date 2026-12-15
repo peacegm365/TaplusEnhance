@@ -1,6 +1,8 @@
 package com.taplus.enhance.popup
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -47,6 +49,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -63,13 +67,19 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.layout.ContentScale
@@ -109,6 +119,12 @@ import kotlin.math.min
 internal val SheetHeight = 410.dp
 internal const val CARD_RADIUS_DP = 28
 
+@Composable
+internal fun SheetLoadingIndicator() {
+    // 传送门的资源表里没有模块的 Compose in_progress 字符串。
+    CircularProgressIndicator(modifier = Modifier.semantics { stateDescription = "正在加载" })
+}
+
 /** 一条相关推荐（宿主 TextRecommendationInfo 的投影） */
 class RecommendItem(
     val title: String,
@@ -127,9 +143,33 @@ class SheetModel {
 
     var media by mutableStateOf<MediaCapture?>(null)
 
+    /** 原图尚未回传时，图片页优先展示已有的选区截图。 */
+    var capturePending by mutableStateOf(false)
+
+    /** 控件树：唤醒传送门时自动抓取，弹窗新增“控件”页。 */
+    var layoutNodes by mutableStateOf<List<LayoutNode>>(emptyList())
+    var layoutPackage by mutableStateOf<String?>(null)
+    var layoutPick by mutableStateOf<String?>(null)
+    var layoutSelected by mutableStateOf(-1)
+    var layoutFocus by mutableStateOf(0)
+    /** 从「布局捕获」气泡进入的布局模式。 */
+    var layoutMode by mutableStateOf(false)
+    internal var layoutImage by mutableStateOf<MediaCapture?>(null)
+    private val source: MediaCapture? get() = if (layoutMode) layoutImage else media
+    internal val imagePageMedia: MediaCapture? get() = source?.takeIf { it.stillImage }
+    internal val motionMedia: MediaCapture? get() = source?.takeIf { it.video || it.animated }
+    // 动图的静态画面只用于预览，原件仍由动图页导出。
+    internal val imagePreviewMedia: MediaCapture? get() = imagePageMedia ?: motionMedia?.takeIf {
+        !it.video && (it.mime.startsWith("image/") || it.vector || (it.wxgf && it.previewGif != null))
+    }
+    internal val motionPending: Boolean get() = if (layoutMode) layoutCapturePending else capturePending
+    internal var layoutCapturePending by mutableStateOf(false)
+    internal var layoutImageRequest: String? = null
+
     /** true 时卡片向下滑出；滑完 PopupHook 才真正移除视图 */
     var closing by mutableStateOf(false)
     internal var animatedImage by mutableStateOf<com.taplus.enhance.hooks.AnimatedImageExport.Preview?>(null)
+    internal var guideAnimation by mutableStateOf<com.taplus.enhance.hooks.ViewGifCapture.GuideAnimation?>(null)
     var bitmap by mutableStateOf<ImageBitmap?>(null)
     var text by mutableStateOf<String?>(null)
 
@@ -210,21 +250,51 @@ class SheetModel {
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun RecognitionSheet(model: SheetModel, floating: Boolean, onAction: (String) -> Unit) {
+internal fun RecognitionSheet(
+    model: SheetModel,
+    floating: Boolean,
+    onLayoutFrames: (List<LayoutNode>, LayoutNode?, Int) -> Unit,
+    onAction: (String) -> Unit,
+) {
     PortalTheme {
         val opensOnImage = model.imageMode
-        var tab by remember(model, opensOnImage) { mutableIntStateOf(if (opensOnImage) 1 else 0) }
-        val media = model.media
-        val previewLabel = when {
-            media?.video == true -> "视频识别"
-            media?.animated == true -> "动图"
-            else -> null
+        val layoutFocus = model.layoutFocus
+        var tab by remember(model, opensOnImage, layoutFocus) {
+            mutableIntStateOf(if (layoutFocus > 0) 3 else if (opensOnImage) 1 else 0)
         }
-        val selectedTab = if (tab == 2 && previewLabel == null) (if (opensOnImage) 1 else 0) else tab
-        val navItems = buildList {
-            add(GlassNavigationItem(MiuixIcons.Regular.Notes, "文字识别"))
-            add(GlassNavigationItem(MiuixIcons.Regular.Image, "图片识别"))
-            if (previewLabel != null) add(GlassNavigationItem(MiuixIcons.Regular.Download, previewLabel))
+        var manuallySwitched by remember(model, opensOnImage, layoutFocus) { mutableStateOf(false) }
+        val media = model.media
+        val motion = model.motionMedia
+        val video = motion?.video == true
+        val hasMotion = motion != null || model.motionPending ||
+            (!model.layoutMode && (model.animatedImage != null || model.guideAnimation != null))
+        val layoutNodes = model.layoutNodes
+        val hasLayout = layoutNodes.isNotEmpty()
+        // 布局捕获到视频时只有视频页：控件本身没有可用的静态位图。
+        val layoutVideo = model.layoutMode && video
+        val selectedTab = when {
+            tab == 1 && layoutVideo -> 2
+            tab == 2 && !hasMotion -> 1
+            tab == 3 && !hasLayout -> if (opensOnImage && !layoutVideo) 1 else 0
+            else -> tab
+        }
+        val selectedNode = if (selectedTab == 3 && !model.closing) layoutNodes.getOrNull(model.layoutSelected) else null
+        val frameNodes = if (selectedTab == 3 && !model.closing) layoutNodes else emptyList()
+        val accent = MiuixTheme.colorScheme.primary.toArgb()
+        SideEffect { onLayoutFrames(frameNodes, selectedNode, accent) }
+        val tabs = buildList {
+            add(0)
+            if (!layoutVideo) add(1)
+            if (hasMotion) add(2)
+            if (hasLayout) add(3)
+        }
+        val navItems = tabs.map { id ->
+            when (id) {
+                0 -> GlassNavigationItem(MiuixIcons.Regular.Notes, "文字识别")
+                1 -> GlassNavigationItem(MiuixIcons.Regular.Image, "图片识别")
+                2 -> GlassNavigationItem(VideoIcon, if (video) "视频" else "动图")
+                else -> GlassNavigationItem(MiuixIcons.Regular.Notes, "全局控件")
+            }
         }
 
         // 官方玻璃组件的采样层有底色。只在采样层垫底，防止透明空隙参与折射，
@@ -236,35 +306,38 @@ fun RecognitionSheet(model: SheetModel, floating: Boolean, onAction: (String) ->
             DropdownSurface(Modifier.matchParentSize(), radiusDp = CARD_RADIUS_DP)
             Box(Modifier.fillMaxSize().clip(shape)
                 .padding(bottom = if (floating) 0.dp else WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding())) {
-                // 开卡模式与预组合不同时直接进入目标页；只有手动切换才滑动。
-                key(model, opensOnImage) {
+                // Only explicit navigation animates; precomposition and page availability snap to the target.
+                key(model, opensOnImage, layoutFocus) {
                     AnimatedContent(
                         targetState = selectedTab,
                         modifier = Modifier.fillMaxSize().layerBackdrop(backdrop),
                         transitionSpec = {
-                            val direction = if (targetState > initialState) 1 else -1
-                            slideInHorizontally(tween(300)) { direction * it } togetherWith
-                                slideOutHorizontally(tween(300)) { -direction * it }
+                            if (!manuallySwitched || targetState != tab) EnterTransition.None togetherWith ExitTransition.None
+                            else {
+                                val direction = if (targetState > initialState) 1 else -1
+                                slideInHorizontally(tween(300)) { direction * it } togetherWith
+                                    slideOutHorizontally(tween(300)) { -direction * it }
+                            }
                         }, label = "recognition-page",
                     ) { page ->
-                        if (page == 0) TextPage(model, onAction)
-                        else if (page == 1) ImagePage(model)
-                        else MediaPage(media?.takeIf { previewLabel != null }, onAction)
+                        when (page) {
+                            0 -> TextPage(model, onAction)
+                            1 -> ImagePage(model)
+                            2 -> MotionPage(model)
+                            else -> LayoutPage(model, onAction)
+                        }
                     }
                 }
 
-                if (selectedTab != 2) {
-                    ActionBar(
-                        selectedTab, model, backdrop,
-                        Modifier.align(Alignment.TopCenter).zIndex(10f), onAction,
-                    )
-                }
-                if (media != null && selectedTab != 2) {
+                ActionBar(
+                    selectedTab, model, backdrop,
+                    Modifier.align(Alignment.TopCenter).zIndex(10f), onAction,
+                )
+                if (!model.layoutMode && media != null && !media.stillImage && !media.animated && !media.video && selectedTab != 2) {
                     Box(Modifier.align(Alignment.BottomCenter).zIndex(10f)
                         .padding(start = 20.dp, end = 20.dp, bottom = 74.dp)) {
-                        val kind = if (media.video) "视频" else if (media.animated) "动图" else "文件"
-                        PillButton(MiuixIcons.Regular.Download, "$kind · ${media.name.take(32)}", primary = true) {
-                            if (previewLabel != null) tab = 2 else onAction("shareMedia")
+                        PillButton(MiuixIcons.Regular.Download, "分享文件", primary = true) {
+                            onAction("shareFile")
                         }
                     }
                 }
@@ -280,8 +353,17 @@ fun RecognitionSheet(model: SheetModel, floating: Boolean, onAction: (String) ->
                 ) {
                     GlassNavigationBar(
                         items = navItems,
-                        selectedIndex = selectedTab,
-                        onSelect = { tab = it; onAction(if (it == 0) "tabText" else if (it == 1) "tabImage" else "tabMedia") },
+                        selectedIndex = tabs.indexOf(selectedTab).coerceAtLeast(0),
+                        onSelect = { index ->
+                            val id = tabs.getOrElse(index) { 0 }
+                            manuallySwitched = id != selectedTab
+                            tab = id
+                            when (id) {
+                                0 -> onAction("tabText")
+                                1 -> onAction("tabImage")
+                                2 -> onAction("tabMedia")
+                            }
+                        },
                         backdrop = backdrop,
                         style = GlassStyles.BionicMediumRegular,
                         defaultWindowInsetsPadding = false,
@@ -295,11 +377,13 @@ fun RecognitionSheet(model: SheetModel, floating: Boolean, onAction: (String) ->
 
 @Composable
 private fun ActionBar(tab: Int, model: SheetModel, backdrop: Backdrop, modifier: Modifier, onAction: (String) -> Unit) {
+    if (tab == 3) return
+    val width = if (tab == 2) Modifier else Modifier.fillMaxWidth()
     val scroll = if (tab == 0) Modifier else Modifier.horizontalScroll(rememberScrollState())
     Row(
-        modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)
+        modifier = modifier.then(width).padding(horizontal = 12.dp, vertical = 10.dp)
             .os4Capsule(backdrop).then(scroll),
-        horizontalArrangement = Arrangement.SpaceEvenly,
+        horizontalArrangement = if (tab == 2) Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally) else Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (tab == 0) {
@@ -308,9 +392,16 @@ private fun ActionBar(tab: Int, model: SheetModel, backdrop: Backdrop, modifier:
             OpButton(MiuixIcons.Regular.Translate, "翻译", Modifier.weight(1f), compact = true) { onAction("translate") }
             OpButton(MiuixIcons.Regular.Share, "分享", Modifier.weight(1f), compact = true) { onAction("share") }
             SelectAllIconButton(model.allSelected()) { onAction("selectAll") }
-        } else {
+        } else if (tab == 2) {
+            val ready = model.motionMedia != null || (!model.layoutMode &&
+                (model.animatedImage != null || model.guideAnimation != null))
+            OpButton(MiuixIcons.Regular.Copy, "复制", enabled = ready) { onAction("copyMedia") }
+            OpButton(MiuixIcons.Regular.Share, "分享", enabled = ready) { onAction("shareMedia") }
+            OpButton(MiuixIcons.Regular.Download, "保存", enabled = ready) { onAction("saveMedia") }
+        } else if (tab == 1) {
             OpButton(MiuixIcons.Regular.Scan, "扫码") { onAction("scan") }
             OpButton(MiuixIcons.Regular.Image, "识物") { onAction("object") }
+            OpButton(MiuixIcons.Regular.Copy, "复制") { onAction("copyImage") }
             OpButton(MiuixIcons.Regular.Share, "分享") { onAction("shareImage") }
             OpButton(MiuixIcons.Regular.Download, "保存") { onAction("save") }
         }
@@ -364,7 +455,7 @@ private fun TextPage(model: SheetModel, onAction: (String) -> Unit) {
                 Column(Modifier.fillMaxWidth().height(180.dp),
                     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                     if (model.loading) {
-                        CircularProgressIndicator()
+                        SheetLoadingIndicator()
                         Spacer(Modifier.height(12.dp))
                         Text("正在识别…", style = texts.footnote1, color = colors.onSurfaceVariantSummary)
                     } else {
@@ -413,23 +504,11 @@ private fun ImagePage(model: SheetModel) {
             contentAlignment = Alignment.Center,
         ) {
             val bitmap = model.bitmap
-            val animation = model.animatedImage?.drawable
+            val original = model.imagePreviewMedia
+            val pending = model.motionPending
             when {
-                animation != null -> key(animation) {
-                    androidx.compose.ui.viewinterop.AndroidView(
-                        factory = { context ->
-                            android.widget.ImageView(context).apply {
-                                scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
-                                contentDescription = "识别动图"
-                                setImageDrawable(animation)
-                                animation.repeatCount = android.graphics.drawable.AnimatedImageDrawable.REPEAT_INFINITE
-                                animation.start()
-                            }
-                        },
-                        modifier = Modifier.fillMaxSize(),
-                        onReset = null,
-                        onRelease = { animation.stop(); it.setImageDrawable(null) },
-                    )
+                original != null -> key(original.uri) {
+                    StaticPreview(original, bitmap, Modifier.fillMaxSize())
                 }
                 bitmap != null -> {
                     val scale = minOf(maxWidth.value / bitmap.width, maxHeight.value / bitmap.height)
@@ -441,7 +520,7 @@ private fun ImagePage(model: SheetModel) {
                         contentScale = ContentScale.Fit,
                     )
                 }
-                model.imageLoading -> CircularProgressIndicator()
+                model.imageLoading || pending -> SheetLoadingIndicator()
                 else -> Text("未识别到图片", style = texts.body2, color = colors.onSurfaceVariantSummary)
             }
         }
@@ -449,24 +528,60 @@ private fun ImagePage(model: SheetModel) {
 }
 
 @Composable
-private fun MediaPage(media: MediaCapture?, onAction: (String) -> Unit) {
-    val colors = MiuixTheme.colorScheme
-    val texts = MiuixTheme.textStyles
-    Column(
-        Modifier.fillMaxSize().padding(top = 18.dp, bottom = 72.dp, start = 20.dp, end = 20.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        if (media == null) return@Column
-        Text(media.name, style = texts.body2, color = colors.onSurfaceVariantSummary,
-            maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Spacer(Modifier.height(8.dp))
-        key(media.uri, media.video) {
-            MediaPreview(media, Modifier.weight(1f).fillMaxWidth())
+private fun MotionPage(model: SheetModel) {
+    val original = model.motionMedia
+    val guide = model.guideAnimation.takeUnless { model.layoutMode }
+    val animation = model.animatedImage?.media.takeUnless { model.layoutMode }
+    Box(Modifier.fillMaxSize().padding(start = 24.dp, end = 24.dp, top = 62.dp, bottom = 84.dp),
+        contentAlignment = Alignment.Center) {
+        when {
+            original != null && !(original.wxgf && original.previewGif == null && animation != null) ->
+                key(original.uri, original.previewGif) { MediaPreview(original, Modifier.fillMaxSize(), model.bitmap) }
+            guide != null -> key(guide) {
+                androidx.compose.ui.viewinterop.AndroidView(
+                    factory = { guide.createView(it) },
+                    modifier = Modifier.fillMaxSize(),
+                    onReset = null,
+                    onRelease = {
+                        it.javaClass.getMethod("cancelAnimation").invoke(it)
+                        it.setImageDrawable(null)
+                    },
+                )
+            }
+            animation != null -> key(animation.uri) { MediaPreview(animation, Modifier.fillMaxSize(), model.bitmap) }
+            model.motionPending -> SheetLoadingIndicator()
         }
-        Spacer(Modifier.height(8.dp))
-        PillButton(MiuixIcons.Regular.Share, "系统分享", primary = true) { onAction("shareMedia") }
     }
 }
+
+private val VideoIcon = ImageVector.Builder("Video", 24.dp, 24.dp, 24f, 24f).apply {
+    path(fill = SolidColor(Color.Black), pathFillType = PathFillType.EvenOdd) {
+        moveTo(5f, 4f)
+        lineTo(19f, 4f)
+        quadTo(22f, 4f, 22f, 7f)
+        lineTo(22f, 17f)
+        quadTo(22f, 20f, 19f, 20f)
+        lineTo(5f, 20f)
+        quadTo(2f, 20f, 2f, 17f)
+        lineTo(2f, 7f)
+        quadTo(2f, 4f, 5f, 4f)
+        close()
+        moveTo(5f, 5.8f)
+        lineTo(19f, 5.8f)
+        quadTo(20.2f, 5.8f, 20.2f, 7f)
+        lineTo(20.2f, 17f)
+        quadTo(20.2f, 18.2f, 19f, 18.2f)
+        lineTo(5f, 18.2f)
+        quadTo(3.8f, 18.2f, 3.8f, 17f)
+        lineTo(3.8f, 7f)
+        quadTo(3.8f, 5.8f, 5f, 5.8f)
+        close()
+        moveTo(10f, 8.5f)
+        lineTo(15.5f, 12f)
+        lineTo(10f, 15.5f)
+        close()
+    }
+}.build()
 
 /** Once a horizontal drag starts on a word, own the gesture through gaps and row changes. */
 private fun Modifier.hostDragSelect(
@@ -596,12 +711,13 @@ private fun OpButton(
     label: String,
     modifier: Modifier = Modifier,
     compact: Boolean = false,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val colors = MiuixTheme.colorScheme
     Button(
         modifier = modifier,
-        onClick = onClick, minWidth = 0.dp, minHeight = 44.dp, cornerRadius = 22.dp,
+        onClick = onClick, enabled = enabled, minWidth = 0.dp, minHeight = 44.dp, cornerRadius = 22.dp,
         insideMargin = PaddingValues(horizontal = if (compact) 0.dp else 12.dp, vertical = 4.dp),
         colors = ButtonDefaults.buttonColors(color = Color.Transparent, contentColor = colors.onBackground),
     ) {
@@ -649,4 +765,98 @@ private fun Modifier.os4Capsule(backdrop: Backdrop): Modifier {
         shading = false, shadow = null,
         fallback = Modifier.clip(shape).background(tint),
     )
+}
+
+/** 全局控件：所有已捕获的节点始终可选。 */
+@Composable
+private fun LayoutPage(model: SheetModel, onAction: (String) -> Unit) {
+    val nodes = model.layoutNodes
+    val selected = nodes.getOrNull(model.layoutSelected)
+    val children = remember(nodes) {
+        val paths = nodes.map { it.path }.toSet()
+        nodes.indices.groupBy { index ->
+            var parent = nodes[index].path.substringBeforeLast('.', "")
+            while (parent.isNotEmpty() && parent !in paths) parent = parent.substringBeforeLast('.', "")
+            parent
+        }.mapValues { (_, indices) -> indices.sortedBy { nodes[it].path.substringAfterLast('.').toIntOrNull() ?: 0 } }
+    }
+    val collapsed = remember(nodes) { mutableStateMapOf<String, Boolean>() }
+    val ordered = buildList<Pair<Int, Int>> {
+        fun visit(parent: String, depth: Int) {
+            for (index in children[parent].orEmpty()) {
+                add(index to depth)
+                if (collapsed[nodes[index].path] != true) visit(nodes[index].path, depth + 1)
+            }
+        }
+        visit("", 0)
+    }
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    LaunchedEffect(selected?.path) {
+        var parent = selected?.path?.substringBeforeLast('.', "").orEmpty()
+        while (parent.isNotEmpty()) {
+            collapsed.remove(parent)
+            parent = parent.substringBeforeLast('.', "")
+        }
+    }
+    LaunchedEffect(selected?.path, ordered) {
+        val index = ordered.indexOfFirst { it.first == model.layoutSelected }
+        if (index >= 0) listState.scrollToItem(index + 1)
+    }
+    LazyColumn(
+        Modifier.fillMaxSize().padding(horizontal = 12.dp), state = listState,
+        contentPadding = PaddingValues(top = 18.dp, bottom = 84.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        item { LayoutSection("全部控件（${nodes.size}）") }
+        items(ordered, key = { nodes[it.first].path }) { (index, depth) ->
+            val node = nodes[index]
+            val hasChildren = !children[node.path].isNullOrEmpty()
+            Row(Modifier.fillMaxWidth().padding(start = (depth.coerceAtMost(6) * 12).dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                if (hasChildren) {
+                    Box(Modifier.size(32.dp).clickable { collapsed[node.path] = collapsed[node.path] != true },
+                        contentAlignment = Alignment.Center) {
+                        Icon(MiuixIcons.Basic.ArrowRight, contentDescription = if (collapsed[node.path] == true) "展开" else "折叠",
+                            modifier = Modifier.size(16.dp).rotate(if (collapsed[node.path] == true) 0f else 90f))
+                    }
+                } else Spacer(Modifier.width(32.dp))
+                Box(Modifier.weight(1f)) {
+                    LayoutRow(node, onClick = if (index == model.layoutSelected) null else {
+                        { onAction("layoutNode:$index") }
+                    })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LayoutSection(title: String) {
+    Text(title, Modifier.padding(start = 10.dp, top = 8.dp, bottom = 2.dp), style = MiuixTheme.textStyles.footnote1,
+        color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+}
+
+@Composable
+private fun LayoutRow(node: LayoutNode, onClick: (() -> Unit)? = null) {
+    val colors = MiuixTheme.colorScheme
+    val texts = MiuixTheme.textStyles
+    val type = node.type.substringAfterLast('.')
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+            .background(if (onClick == null) colors.surfaceContainerHigh else Color.Transparent)
+            .then(if (onClick == null) Modifier else Modifier.clickable(onClick = onClick))
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(if (node.hasText) node.text else type, style = texts.body2,
+                color = if (onClick == null) colors.primary else colors.onSurface,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            val size = "${node.right - node.left} × ${node.bottom - node.top}"
+            Text(if (node.hasText) "$type · $size" else size, style = texts.footnote1,
+                color = colors.onSurfaceVariantSummary)
+        }
+        if (onClick != null) Icon(MiuixIcons.Basic.ArrowRight, contentDescription = null,
+            modifier = Modifier.size(16.dp), tint = colors.onSurfaceVariantSummary)
+    }
 }

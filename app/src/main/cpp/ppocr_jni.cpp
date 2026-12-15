@@ -83,10 +83,16 @@ ncnn::Mat detectorInput(const Image &image, int targetSize, int &width, int &hei
 }
 
 struct Box {
+    // Expanded DB box is used only as the recognition crop.
     float left = 0;
     float top = 0;
     float right = 0;
     float bottom = 0;
+    // The detector component with a small pixel margin is shown to the user.
+    float displayLeft = 0;
+    float displayTop = 0;
+    float displayRight = 0;
+    float displayBottom = 0;
     float score = 0.f;
 };
 
@@ -144,10 +150,23 @@ std::vector<Box> detectBoxes(const ncnn::Mat &prob, const Image &image, int widt
             if (boxWidth / boxHeight > 60 || boxHeight / boxWidth > 60) continue;
             const float score = sum / count;
             if (score < kBoxThresh) continue;
-            // Grow the box the way the reference does, then map back to image pixels.
+            // Keep the DB-unclip box for recognition context, but expose the raw
+            // detector component for selection. Unclip is intentionally generous and
+            // is the wrong geometry for the frame shown around a tapped line.
             const float grow = std::min(boxWidth, boxHeight) * (kEnlargeRatio - 1) * 0.5f;
-            boxes.push_back({(minX - grow - padX) * toImageX, (minY - grow - padY) * toImageY,
-                             (maxX + 1 + grow - padX) * toImageX, (maxY + 1 + grow - padY) * toImageY, score});
+            const float rawLeft = (minX - padX) * toImageX;
+            const float rawTop = (minY - padY) * toImageY;
+            const float rawRight = (maxX + 1 - padX) * toImageX;
+            const float rawBottom = (maxY + 1 - padY) * toImageY;
+            const float rawWidth = std::max(1.f, rawRight - rawLeft);
+            const float rawHeight = std::max(1.f, rawBottom - rawTop);
+            const float displayMargin = std::min(4.f, std::max(1.f, std::min(rawWidth, rawHeight) * 0.06f));
+            boxes.push_back({
+                (minX - grow - padX) * toImageX, (minY - grow - padY) * toImageY,
+                (maxX + 1 + grow - padX) * toImageX, (maxY + 1 + grow - padY) * toImageY,
+                rawLeft - displayMargin, rawTop - displayMargin,
+                rawRight + displayMargin, rawBottom + displayMargin, score,
+            });
         }
     }
     if (static_cast<int>(boxes.size()) > limit) boxes.resize(limit);
@@ -240,13 +259,14 @@ std::mutex &engineMutex() {
     return value;
 }
 
-// Loads from the model directory in place (ncnn::Net is not movable). The caller holds
-// engineMutex() for the whole recognize pass, so no other thread can clear/reload the
-// nets while an extractor is running.
-bool ensureLoaded(const char *dir, int targetSize) {
+// Caller holds engineMutex() for both preload and recognition.
+bool ensureLoaded(JNIEnv *env, jstring dir, int targetSize) {
     Engine &value = engine();
     if (value.ready && value.targetSize == targetSize) return true;
-    const std::string base = dir ? dir : "";
+    const char *rawDir = env->GetStringUTFChars(dir, nullptr);
+    if (!rawDir) return false;
+    const std::string base(rawDir);
+    env->ReleaseStringUTFChars(dir, rawDir);
     value.det.clear();
     value.rec.clear();
     value.ready = false;
@@ -261,11 +281,42 @@ bool ensureLoaded(const char *dir, int targetSize) {
 
 } // namespace
 
+extern "C" int taplus_rank_text_boxes(const int *rects, int count, float x, float y,
+                                      float reach, int *indices, int capacity);
+
+extern "C" int taplus_tighten_text_rect(const unsigned char *pixels, int width, int height, int stride,
+                                        int left, int top, int right, int bottom, int *result);
+
 extern "C" {
 
-// Returns the recognized lines, most recent first failure logged by the caller.
-jobjectArray Java_com_taplus_enhance_ocr_PPOcrEngine_nativeRecognize(
-    JNIEnv *env, jobject, jobject bitmap, jstring dir, jint targetSize, jintArray bounds) {
+JNIEXPORT jboolean JNICALL Java_com_taplus_enhance_ocr_PPOcrEngine_nativeTightenLine(
+    JNIEnv *env, jobject, jobject bitmap, jintArray bounds) {
+    AndroidBitmapInfo info{};
+    if (!bitmap || !bounds || env->GetArrayLength(bounds) != 4 ||
+        AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) return JNI_FALSE;
+    jint rect[4];
+    env->GetIntArrayRegion(bounds, 0, 4, rect);
+    void *pixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    const bool changed = taplus_tighten_text_rect(static_cast<const unsigned char *>(pixels),
+        info.width, info.height, info.stride, rect[0], rect[1], rect[2], rect[3], rect);
+    AndroidBitmap_unlockPixels(env, bitmap);
+    if (changed) env->SetIntArrayRegion(bounds, 0, 4, rect);
+    return changed ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_taplus_enhance_ocr_PPOcrEngine_nativePreload(
+    JNIEnv *env, jobject, jstring dir, jint targetSize) {
+    if (!dir) return JNI_FALSE;
+    std::lock_guard<std::mutex> lock(engineMutex());
+    return ensureLoaded(env, dir, targetSize) ? JNI_TRUE : JNI_FALSE;
+}
+
+// A point-targeted capture also needs surrounding lines to separate complete entries.
+JNIEXPORT jobjectArray JNICALL Java_com_taplus_enhance_ocr_PPOcrEngine_nativeRecognize(
+    JNIEnv *env, jobject, jobject bitmap, jstring dir, jint targetSize, jintArray bounds,
+    jfloat touchX, jfloat touchY, jfloat reach) {
     if (bitmap == NULL || dir == NULL) return NULL;
     const int size = targetSize > 0 ? std::min(2048, targetSize) : kTargetSize;
     Image image;
@@ -273,14 +324,13 @@ jobjectArray Java_com_taplus_enhance_ocr_PPOcrEngine_nativeRecognize(
     // Serialize the whole pass: det/rec nets are shared singletons and must not be
     // cleared or extracted concurrently by overlapping picks.
     std::lock_guard<std::mutex> lock(engineMutex());
-    const char *rawDir = env->GetStringUTFChars(dir, NULL);
-    const bool loaded = ensureLoaded(rawDir, size);
-    env->ReleaseStringUTFChars(dir, rawDir);
-    if (!loaded) return NULL;
+    if (!ensureLoaded(env, dir, size)) return NULL;
 
     Engine &value = engine();
     int width = 0, height = 0, padX = 0, padY = 0;
-    ncnn::Mat input = detectorInput(image, size, width, height, padX, padY);
+    // For touch picks, detect at a smaller scale and read the selected lines at source resolution.
+    const int detectorSize = bounds ? std::min(size, kTargetSize) : size;
+    ncnn::Mat input = detectorInput(image, detectorSize, width, height, padX, padY);
 
     ncnn::Mat probability;
     {
@@ -290,19 +340,60 @@ jobjectArray Java_com_taplus_enhance_ocr_PPOcrEngine_nativeRecognize(
     }
     // out0 is already a probability map. The reference only scales it for 8-bit conversion.
     const std::vector<Box> boxes = readingOrder(detectBoxes(probability, image, width, height, padX, padY, 200));
+    // Select by the tight detector boxes before running the recognizer. This avoids
+    // spending rec-model passes on unrelated screen text during a forced single tap.
+    const bool pointTargeted = std::isfinite(touchX) && std::isfinite(touchY) &&
+        std::isfinite(reach) && reach >= 0.f;
+    std::vector<jint> displayRects;
+    if (bounds != nullptr || pointTargeted) {
+        displayRects.reserve(boxes.size() * 4);
+        for (const Box &box : boxes) {
+            displayRects.insert(displayRects.end(), {
+                std::max(0, std::min(static_cast<jint>(std::floor(box.displayLeft)), image.width)),
+                std::max(0, std::min(static_cast<jint>(std::floor(box.displayTop)), image.height)),
+                std::max(0, std::min(static_cast<jint>(std::ceil(box.displayRight)), image.width)),
+                std::max(0, std::min(static_cast<jint>(std::ceil(box.displayBottom)), image.height)),
+            });
+        }
+    }
+    std::vector<int> candidates;
+    if (pointTargeted) {
+        candidates.resize(boxes.size());
+        const int selected = taplus_rank_text_boxes(displayRects.data(), static_cast<int>(boxes.size()),
+            touchX, touchY, reach, candidates.data(), static_cast<int>(candidates.size()));
+        // Keep every possible hit and its column. blockAt() only merges overlapping rows.
+        std::vector<int> hits(candidates.begin(), candidates.begin() + selected);
+        candidates.clear();
+        if (!hits.empty()) {
+            const float radius = 8.f * reach;
+            for (size_t i = 0; i < boxes.size(); ++i) {
+                const int *row = displayRects.data() + 4 * i;
+                if (row[3] < touchY - radius || row[1] > touchY + radius) continue;
+                for (int hit : hits) {
+                    const int *anchor = displayRects.data() + 4 * hit;
+                    if (row[0] < anchor[2] && row[2] > anchor[0]) {
+                        candidates.push_back(static_cast<int>(i));
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        candidates.resize(boxes.size());
+        for (size_t i = 0; i < boxes.size(); ++i) candidates[i] = static_cast<int>(i);
+    }
+
     std::vector<jstring> lines;
     std::vector<jint> rectangles;
-    for (const Box &box : boxes) {
+    for (const int index : candidates) {
+        if (index < 0 || static_cast<size_t>(index) >= boxes.size()) continue;
+        const Box &box = boxes[static_cast<size_t>(index)];
         std::string text;
-        if (!recognize(image, value.rec, box, text) || text.empty()) continue;
+        if (!recognize(image, value.rec, box, text) || text.find_first_not_of(" \t\r\n") == std::string::npos) continue;
         lines.push_back(env->NewStringUTF(text.c_str()));
         if (bounds != nullptr) {
-            rectangles.insert(rectangles.end(), {
-                std::max(0, std::min(static_cast<jint>(std::floor(box.left)), image.width)),
-                std::max(0, std::min(static_cast<jint>(std::floor(box.top)), image.height)),
-                std::max(0, std::min(static_cast<jint>(std::ceil(box.right)), image.width)),
-                std::max(0, std::min(static_cast<jint>(std::ceil(box.bottom)), image.height)),
-            });
+            const auto start = displayRects.begin() + index * 4;
+            rectangles.insert(rectangles.end(), start, start + 4);
         }
     }
     if (!rectangles.empty()) {

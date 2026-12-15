@@ -2,12 +2,28 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <uses-sdk tools:overrideLibrary="top.yukonga.miuix.kmp.blur,top.yukonga.miuix.kmp.glass" />
+    <queries>
+        <package android:name="com.miui.contentextension" />
+    </queries>
     <application
         android:label="@string/app_name"
         android:description="@string/app_description"
         android:icon="@drawable/ic_module"
         android:allowBackup="false"
         android:hasCode="true">
+        <provider
+            android:name=".ui.HomeGestureProvider"
+            android:authorities="${applicationId}.home-gestures"
+            android:exported="true" />
+        <provider
+            android:name=".ui.ShareCacheProvider"
+            android:authorities="${applicationId}.share-cache"
+            android:exported="true" />
+        <provider
+            android:name=".ui.SharedFileProvider"
+            android:authorities="${applicationId}.share"
+            android:exported="false"
+            android:grantUriPermissions="true" />
         <activity
             android:name=".ui.MediaShareActivity"
             android:exported="true"

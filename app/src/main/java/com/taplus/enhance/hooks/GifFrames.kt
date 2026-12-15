@@ -4,9 +4,13 @@ import java.io.OutputStream
 
 /** Bounded, indexed GIF encoder for the small frames sampled from a View. */
 internal object GifFrames {
-    fun changed(a: IntArray, b: IntArray): Boolean = !a.contentEquals(b)
+    fun indexed(pixels: IntArray): ByteArray = ByteArray(pixels.size) { i ->
+        val color = pixels[i]
+        fun level(shift: Int) = ((color ushr shift and 255) + 25) / 51
+        (if (color ushr 24 < 128) 255 else level(16) * 36 + level(8) * 6 + level(0)).toByte()
+    }
 
-    fun write(out: OutputStream, width: Int, height: Int, frames: List<IntArray>, delays: List<Int>) {
+    fun write(out: OutputStream, width: Int, height: Int, frames: List<ByteArray>, delays: List<Int>) {
         fun byte(n: Int) = out.write(n)
         fun word(n: Int) { byte(n); byte(n shr 8) }
         fun text(s: String) = out.write(s.toByteArray(Charsets.US_ASCII))
@@ -37,8 +41,7 @@ internal object GifFrames {
             // Periodic clears keep literal codes at nine bits without a growing dictionary.
             pixels.forEachIndexed { i, color ->
                 if (i % 250 == 0) code(256)
-                fun level(shift: Int) = ((color ushr shift and 255) + 25) / 51
-                code(if (color ushr 24 < 128) 255 else level(16) * 36 + level(8) * 6 + level(0))
+                code(color.toInt() and 255)
             }
             code(257)
             if (bits != 0) push(accumulator)

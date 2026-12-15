@@ -9,6 +9,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import com.taplus.enhance.config.Config
+import com.taplus.enhance.hooks.HomeGestureHook
+import com.taplus.enhance.hooks.BackTapHook
 import com.taplus.enhance.hooks.AnalyticsHook
 import com.taplus.enhance.hooks.BlacklistHook
 import com.taplus.enhance.hooks.BubbleIcon
@@ -20,7 +22,9 @@ import com.taplus.enhance.hooks.DevModeHook
 import com.taplus.enhance.hooks.InvokeHook
 import com.taplus.enhance.hooks.MediaCaptureHook
 import com.taplus.enhance.hooks.OcrFallbackHook
+import com.taplus.enhance.hooks.PortalStorageHook
 import com.taplus.enhance.hooks.PopupHook
+import com.taplus.enhance.hooks.PowerLayoutHook
 import com.taplus.enhance.hooks.PresentationHook
 import com.taplus.enhance.hooks.ServiceGuardHook
 import com.taplus.enhance.hooks.SettingsHook
@@ -38,19 +42,19 @@ import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
 
-/** 静态作用域：传送门、抓取服务与系统框架；不加载到第三方应用。 */
+/** 静态作用域：传送门、抓取服务、系统功能组件与系统框架；不加载到第三方应用。 */
 class ModuleEntry : XposedModule() {
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         ownFingerprints // Capture the running generation before its APK is replaced.
         Log.i(Config.TAG, "module loaded, process=${param.processName}")
         if (param.isSystemServer) {
-            Thread.currentThread().contextClassLoader?.let(::installScreenHold)
+            Thread.currentThread().contextClassLoader?.let(::installSystemHooks)
         }
     }
 
     override fun onSystemServerStarting(param: SystemServerStartingParam) {
-        installScreenHold(param.classLoader)
+        installSystemHooks(param.classLoader)
     }
 
     @Volatile private var hostLoader: ClassLoader? = null
@@ -137,6 +141,9 @@ class ModuleEntry : XposedModule() {
             super.onHotReloaded(param)
             if (wms != null) {
                 ScreenHoldHook.install(this, requireNotNull(wms.javaClass.classLoader), wms)
+                BackTapHook.installSystem(this, requireNotNull(wms.javaClass.classLoader))
+                PowerLayoutHook.installSystem(this, requireNotNull(wms.javaClass.classLoader))
+                HomeGestureHook.installSystem(this, requireNotNull(wms.javaClass.classLoader))
                 check(ScreenHoldHook.currentWindowManager() === wms) { "system pointer observer was not restored" }
             }
             host?.let { installPackage(Config.HOST, it, reloading = true) }
@@ -184,21 +191,37 @@ class ModuleEntry : XposedModule() {
         return true
     }
 
-    private fun installScreenHold(loader: ClassLoader) {
+    private fun installSystemHooks(loader: ClassLoader) {
         runCatching { ScreenHoldHook.install(this, loader) }
             .onFailure { Log.e(Config.TAG, "system screen hold unavailable", it) }
+        runCatching { BackTapHook.installSystem(this, loader) }
+            .onFailure { Log.e(Config.TAG, "system back tap unavailable", it) }
+        runCatching { HomeGestureHook.installSystem(this, loader) }
+            .onFailure { Log.e(Config.TAG, "home gesture dispatch unavailable", it) }
+        runCatching { PowerLayoutHook.installSystem(this, loader) }
+            .onFailure { Log.e(Config.TAG, "power shortcut unavailable", it) }
     }
 
     override fun onPackageLoaded(param: PackageLoadedParam) {
         if (param.packageName != Config.HOST) return
         Runtime.api = this
         Runtime.app = Runtime.currentApplication()
-        Runtime.app?.let { L.bind(it); MediaCaptureHook.register(it) }
+        Runtime.app?.let {
+            L.bind(it)
+            if (Config.addonAvailable()) MediaCaptureHook.register(it)
+        }
         runCatching { DevModeHook.install(this, param.defaultClassLoader) }
             .onFailure { Log.e(Config.TAG, "early hook failed", it) }
     }
 
     override fun onPackageReady(param: PackageReadyParam) {
+        if (param.packageName == BackTapHook.SETTINGS_PACKAGE) {
+            runCatching { BackTapHook.installSettings(this, param.classLoader) }
+                .onFailure { Log.e(Config.TAG, "back tap settings unavailable", it) }
+            runCatching { PowerLayoutHook.installSettings(this, param.classLoader) }
+                .onFailure { Log.e(Config.TAG, "power shortcut settings unavailable", it) }
+            return
+        }
         if (param.packageName != Config.HOST && param.packageName != Config.CATCHER) return
         installPackage(param.packageName, param.classLoader)
     }
@@ -208,7 +231,7 @@ class ModuleEntry : XposedModule() {
         Runtime.app = Runtime.currentApplication() ?: Runtime.app
         if (packageName == Config.HOST) {
             if (reloading) checkNotNull(Runtime.app) { "portal application is unavailable" }
-            Runtime.app?.let { MediaCaptureHook.register(it, strict = reloading) }
+            if (Config.addonAvailable()) Runtime.app?.let { MediaCaptureHook.register(it, strict = reloading) }
         }
         Runtime.app?.let { L.bind(it) }
         if (packageName == Config.HOST) Runtime.app?.let(Config::syncNativeHold)
@@ -228,6 +251,8 @@ class ModuleEntry : XposedModule() {
                     "DevMode" to { a, l -> DevModeHook.install(a, l) },
                     "OcrFallback" to { a, l -> OcrFallbackHook.install(a, l) },
                     "ScreenHold" to { a, l -> ScreenHoldReceiver.install(a, l) },
+                    "PortalStorage" to { a, l -> PortalStorageHook.install(a, l) },
+                    "MediaCapture" to { a, l -> if (Config.addonAvailable()) MediaCaptureHook.install(a, l) },
                     "Popup" to { a, l -> PopupHook.install(a, l) },
                     "ViewGif" to { a, l -> ViewGifCapture.install(a, l) },
                     "NerReplay" to { a, l -> NerReplayHook.install(a, l) },

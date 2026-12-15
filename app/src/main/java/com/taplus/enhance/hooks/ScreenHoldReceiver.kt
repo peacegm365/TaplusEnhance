@@ -8,6 +8,8 @@ import android.content.pm.PackageManager
 import android.content.pm.PermissionInfo
 import android.graphics.PointF
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
@@ -18,6 +20,45 @@ import io.github.libxposed.api.XposedInterface
 /** Send the system hold through the host's existing empty-text pick path. */
 internal object ScreenHoldReceiver {
     const val FORCE_LOCAL = "taplus_enh_force_local"
+    const val BALL_FALLBACK = "taplus_enh_ball_fallback"
+
+    private val invisibleChars = Regex("[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]")
+
+    private class BallCapture(val target: ComponentName, val point: PointF, val until: Long) {
+        val completed = java.util.concurrent.atomic.AtomicBoolean()
+
+        fun matchesPoint(props: Map<*, *>, data: Any?): Boolean {
+            val hit = if (props.containsKey("coordinate")) {
+                val parts = (props["coordinate"] as? String)?.split('-', limit = 2) ?: return false
+                PointF(parts[0].toFloatOrNull() ?: return false, parts.getOrNull(1)?.toFloatOrNull() ?: return false)
+            } else {
+                // Cached WebView content carries the press only in the job's touch_points.
+                val points = (data as? Bundle)?.getParcelableArray("touch_points")
+                points?.firstOrNull() as? PointF ?: return false
+            }
+            return kotlin.math.abs(hit.x - point.x) < 1f && kotlin.math.abs(hit.y - point.y) < 1f
+        }
+    }
+
+    private fun hasBallContent(textMode: Boolean, data: Any?): Boolean {
+        if (textMode) {
+            // Match onPickText's cleanup and rejection of the generic image label.
+            val raw = when (data) {
+                is CharSequence -> data.toString()
+                is Bundle -> data.getString("viewContent")
+                else -> null
+            } ?: return false
+            val text = raw.replace('\u00A0', ' ').replace(invisibleChars, "").trim { it <= ' ' }
+            return text.isNotBlank() && text != "图片"
+        }
+        if (data !is Bundle) return false
+        if (data.containsKey("imgUrl")) return !data.getString("imgUrl").isNullOrBlank()
+        return data.getParcelable("viewBitmap", android.graphics.Bitmap::class.java)?.isRecycled == false
+    }
+
+    /** AES may report the launch Activity while MIUI appends an instance suffix such as -New1. */
+    private fun sameActivity(source: String?, target: String): Boolean =
+        source != null && (source == target || source.startsWith("$target-") || target.startsWith("$source-"))
 
     fun install(api: XposedInterface, cl: ClassLoader) {
         val service = cl.cls(ScreenHoldHook.SERVICE) ?: return
@@ -45,17 +86,69 @@ internal object ScreenHoldReceiver {
         val pcMode = contextMethod("utils.MiuiPadUtils", "isPcMode") ?: return
         val top = contextMethod("utils.Utilities", "getTopActivity") ?: return
 
+        val main = Handler(Looper.getMainLooper())
+        var pendingShortcut: String? = null
+        var pendingCapture: String? = null
+        var captureSession: String? = null
+        val ballCapture = java.util.concurrent.atomic.AtomicReference<BallCapture?>()
+        val addon = Config.addonAvailable()
+        if (addon) {
+            val params = result.getMethod("getParams", String::class.java)
+            // Filter duplicates before ServiceGuard treats a callback as a new task.
+            api.hook(callback).setPriority(XposedInterface.PRIORITY_DEFAULT + 1).intercept { chain ->
+                val task = ballCapture.get() ?: return@intercept chain.proceed()
+                val pick = chain.getArg(0) ?: return@intercept chain.proceed()
+                if (SystemClock.uptimeMillis() > task.until) return@intercept chain.proceed()
+                val props = pick.callNoArgs("getPropertyMap") as? Map<*, *> ?: return@intercept chain.proceed()
+                if (props.containsKey("observe_control_event")) return@intercept chain.proceed()
+                val source = pick.callNoArgs("getInjectorToken")
+                if (source.callNoArgs("getPkgName") != task.target.packageName ||
+                    !sameActivity(source.callNoArgs("getActivityName") as? String, task.target.className)) {
+                    return@intercept chain.proceed()
+                }
+                // onStartPick always selects text_pick when that job is present.
+                val text = params.invoke(pick, "text_pick") as? Map<*, *>
+                val data = if (text != null) text["pick_mode"] else
+                    (params.invoke(pick, "image_pick") as? Map<*, *>)?.get("image_pick_mode")
+                if (!task.matchesPoint(props, data)) return@intercept chain.proceed()
+                if (task.completed.get()) return@intercept null
+                if (!hasBallContent(text != null, data)) {
+                    // A screenshot placeholder can precede the real view content.
+                    L.i("IntentBall", "AES result empty; waiting for native content")
+                    return@intercept null
+                }
+                if (task.completed.getAndSet(true)) return@intercept null
+                pendingCapture = null
+                captureSession = null
+                L.i("IntentBall", "ordinary AES result received text=${text != null} coordinate=${props.containsKey("coordinate")}")
+                chain.proceed()
+            }
+        }
         api.hook(start).intercept { chain ->
             val reply = chain.proceed()
             val intent = chain.getArg(0) as? Intent
-            if (intent?.action != ScreenHoldHook.ACTION) return@intercept reply
+            val backTap = intent?.action == BackTapHook.ACTION
+            if (intent == null || (!backTap && intent.action != ScreenHoldHook.ACTION)) return@intercept reply
             val self = chain.getThisObject() as? Context ?: return@intercept reply
+            val terminal = intent.getStringExtra(HomeGestureHook.END)
+            if (backTap && terminal != null) {
+                if (SystemClock.uptimeMillis() - intent.getLongExtra("at", 0L) in 0..1000) {
+                    val session = intent.getStringExtra(HomeGestureHook.SESSION)
+                    if (terminal == "cancel" && captureSession == session) {
+                        pendingCapture = null
+                        ballCapture.get()?.completed?.set(true)
+                    }
+                    PortalIntentBall.finishSession(session, terminal == "cancel")
+                }
+                return@intercept reply
+            }
             L.d("ScreenHold", "system hold received")
             runCatching {
                 fun skipped(reason: String) = L.d("ScreenHold", "system hold skipped: $reason")
-                if (Config.globalString(self, Config.SCREEN_HOLD) != "true") return@runCatching skipped("feature disabled")
+                if (!backTap && Config.globalString(self, Config.SCREEN_HOLD) != "true") return@runCatching skipped("feature disabled")
+                if (PortalIntentBall.isVisible() || pendingCapture != null) return@runCatching skipped("intent ball already active")
                 if (!finished.getBoolean(null)) return@runCatching skipped("portal already active")
-                if (Settings.System.getInt(self.contentResolver, ScreenHoldHook.K_ENABLED, 0) != 1) {
+                if (!backTap && Settings.System.getInt(self.contentResolver, ScreenHoldHook.K_ENABLED, 0) != 1) {
                     return@runCatching skipped("system long press disabled")
                 }
                 if (self.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false ||
@@ -81,7 +174,10 @@ internal object ScreenHoldReceiver {
                     val y = intent.getFloatExtra(yKey, Float.NaN)
                     return if (x.isFinite() && y.isFinite() && x >= 0 && y >= 0) PointF(x, y) else null
                 }
-                val first = touch("x", "y") ?: return@runCatching skipped("invalid touch point")
+                val first = if (backTap) {
+                    val dm = self.resources.displayMetrics
+                    PointF(dm.widthPixels / 2f, dm.heightPixels / 2f)
+                } else touch("x", "y") ?: return@runCatching skipped("invalid touch point")
                 val second = if (intent.hasExtra("x2") || intent.hasExtra("y2")) {
                     touch("x2", "y2") ?: return@runCatching skipped("invalid second touch point")
                 } else null
@@ -93,33 +189,118 @@ internal object ScreenHoldReceiver {
                     (keyboard.getBoolean(null) && !Config.get(self, Config.KEYBOARD_GUARD))) {
                     return@runCatching skipped("native presentation guard")
                 }
-                val pick = result.getConstructor().newInstance()
-                setToken.invoke(pick, tokenCtor.newInstance(target.packageName, target.className, 0))
-                val bundle = Bundle().apply {
-                    putString("viewContent", "")
-                    putBoolean(FORCE_LOCAL, true)
-                    putParcelableArray("touch_points", listOfNotNull(first, second).toTypedArray())
-                }
-                addContent.invoke(pick, "text_pick", "pick_mode", bundle)
-                addProperty.invoke(pick, "coordinate", "${first.x}-${first.y}")
-                val oldPick = current.get(null)
-                val oldTextMode = textMode.getBoolean(null)
-                val oldOtherMode = otherMode.getBoolean(null)
-                current.set(null, pick)
-                try {
-                    parseToken.invoke(self, pick)
-                    textMode.setBoolean(null, true)
-                    otherMode.setBoolean(null, false)
-                    pickText.invoke(self, pick)
-                } catch (e: Exception) {
-                    if (current.get(null) === pick) {
-                        current.set(null, oldPick)
-                        textMode.setBoolean(null, oldTextMode)
-                        otherMode.setBoolean(null, oldOtherMode)
+                val ball = backTap && intent.getBooleanExtra(HomeGestureHook.BALL, false)
+                val launch: (String?, PointF?, Boolean) -> Unit = launch@{ shortcut, released, forcedOcr ->
+                    if (backTap && forcedOcr) runCatching {
+                        service.method("cancelTask")?.invoke(self)
+                        service.method("cancelStopSelfJob")?.invoke(self)
+                    }.onFailure { L.w("IntentBall", "could not reset empty AES task: $it") }
+                    if (backTap && ((!forcedOcr && !finished.getBoolean(null)) || top.invoke(null, self) != target ||
+                        self.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false ||
+                        self.getSystemService(PowerManager::class.java)?.isInteractive != true)) return@launch
+                    val pick = result.getConstructor().newInstance()
+                    setToken.invoke(pick, tokenCtor.newInstance(target.packageName, target.className, 0))
+                    val bundle = Bundle().apply {
+                        putString("viewContent", "")
+                        putBoolean(FORCE_LOCAL, true)
+                        if (backTap && !ball) putBoolean(BackTapHook.PICK, true)
+                        if (forcedOcr) putBoolean(BALL_FALLBACK, true)
+                        if (shortcut != null) putString(MediaCaptureHook.PICK_ID, shortcut)
+                        putParcelableArray("touch_points", listOfNotNull(released ?: first, second).toTypedArray())
                     }
-                    throw e
+                    addContent.invoke(pick, "text_pick", "pick_mode", bundle)
+                    val point = released ?: first
+                    addProperty.invoke(pick, "coordinate", "${point.x}-${point.y}")
+                    val oldPick = current.get(null)
+                    val oldTextMode = textMode.getBoolean(null)
+                    val oldOtherMode = otherMode.getBoolean(null)
+                    current.set(null, pick)
+                    try {
+                        parseToken.invoke(self, pick)
+                        textMode.setBoolean(null, true)
+                        otherMode.setBoolean(null, false)
+                        pickText.invoke(self, pick)
+                    } catch (e: Exception) {
+                        if (current.get(null) === pick) {
+                            current.set(null, oldPick)
+                            textMode.setBoolean(null, oldTextMode)
+                            otherMode.setBoolean(null, oldOtherMode)
+                        }
+                        throw e
+                    }
+                    L.i("ScreenHold", "local pick dispatched")
                 }
-                L.i("ScreenHold", "local pick dispatched")
+                if (ball) {
+                    // AES checks Activity.getComponentName() and uses it in the callback token.
+                    // Foreground checks and local OCR still use the resolved Activity.
+                    val ballTarget = intent.getParcelableExtra(BackTapHook.BALL_ALIAS, ComponentName::class.java)
+                        ?.takeIf { it.packageName == target.packageName } ?: target
+                    val request = java.util.UUID.randomUUID().toString()
+                    val session = intent.getStringExtra(HomeGestureHook.SESSION)
+                    captureSession = session
+                    service.method("cancelStopSelfJob")?.invoke(self)
+                    PortalIntentBall.show(self, emptyList(), session, request, drop = drop@{ point ->
+                        if (!addon) {
+                            captureSession = null
+                            if (!com.taplus.enhance.xposed.Runtime.retired) runCatching {
+                                launch(null, point, true)
+                            }.onFailure { L.w("IntentBall", "local capture failed: $it") }
+                            return@drop
+                        }
+                        pendingCapture = request
+                        val task = BallCapture(ballTarget, point, SystemClock.uptimeMillis() + 3500L)
+                        fun fallback() {
+                            if (pendingCapture != request || !task.completed.compareAndSet(false, true)) return
+                            pendingCapture = null
+                            captureSession = null
+                            if (!com.taplus.enhance.xposed.Runtime.retired) runCatching {
+                                L.i("IntentBall", "ball AES capture empty; starting forced OCR")
+                                launch(request, point, true)
+                            }.onFailure { L.w("IntentBall", "capture dispatch failed: $it") }
+                        }
+                        ballCapture.set(task)
+                        // Retain the completed request briefly so late/duplicate AES callbacks
+                        // cannot replace the host result used by the native bubble or forced OCR.
+                        main.postAtTime({ ballCapture.compareAndSet(task, null) }, task.until)
+                        // The add-on receives the release point and returns its original media capture.
+                        runCatching {
+                            self.sendBroadcast(Intent("com.taplus.enhance.BALL_TOUCH").setPackage(ballTarget.packageName)
+                                .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                                .putExtra(MediaCaptureHook.PICK_ID, request)
+                                .putExtra("activity", ballTarget.className).putExtra("at", SystemClock.uptimeMillis())
+                                .putExtra("x", point.x).putExtra("y", point.y))
+                        }.onFailure { fallback() }
+                        // AES capture can be slow; retain local OCR as a bounded fallback.
+                        main.postDelayed({ fallback() }, 1500L)
+                    }, cancel = {
+                        captureSession = null; pendingCapture = null; ballCapture.set(null)
+                        service.method("cancelTask")?.invoke(self)
+                    })
+                    if (addon && Config.layoutCaptureEnabled(self)) {
+                        self.sendBroadcast(Intent("com.taplus.enhance.LAYOUT_SHORTCUT").setPackage(ballTarget.packageName)
+                            .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                            .putExtra(MediaCaptureHook.PICK_ID, request).putExtra("activity", ballTarget.className)
+                            .putExtra(HomeGestureHook.BALL, true).putExtra("at", SystemClock.uptimeMillis()))
+                    }
+                } else if (!backTap || !addon || !Config.layoutCaptureEnabled(self)) {
+                    launch(null, null, false)
+                } else {
+                    val request = java.util.UUID.randomUUID().toString()
+                    pendingShortcut = request
+                    val open: () -> Unit = {
+                        if (pendingShortcut == request) {
+                            pendingShortcut = null
+                            runCatching { launch(request, null, false) }.onFailure { L.w("ScreenHold", "shortcut pick unavailable: $it") }
+                        }
+                    }
+                    MediaCaptureHook.awaitShortcutLayout(request, target.packageName, open)
+                    self.sendBroadcast(Intent("com.taplus.enhance.LAYOUT_SHORTCUT").setPackage(target.packageName)
+                        .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                        .putExtra(MediaCaptureHook.PICK_ID, request).putExtra("activity", target.className)
+                        .putExtra("at", SystemClock.uptimeMillis()))
+                    open()
+                    main.postDelayed({ MediaCaptureHook.finishShortcutLayout(request) }, 650L)
+                }
             }.onFailure { L.w("ScreenHold", "local pick unavailable: ${it.cause?.javaClass?.simpleName ?: it.javaClass.simpleName}") }
             reply
         }

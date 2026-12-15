@@ -2,7 +2,7 @@
 
 编辑 [`rules/copy-direct.json`](../rules/copy-direct.json)，然后在项目目录运行 `python3 tools/build-copy-direct-db.py`。将生成的 `app/src/main/resources/copy_direct/rules.db` 和 JSON 一起提交。模块只读 APK 内置 SQLite；不联网拉取规则。
 
-- `schemaVersion` 当前为 `1`。`sections` 的数组顺序就是二级页顺序，包含标题、说明、开关键与 `presentation`：`page` 是二级入口，进入三级页显示分类总开关和应用开关；`switch` 是二级页独立开关（例如「打开网址」）。
+- `schemaVersion` 当前为 `1`。`sections` 的数组顺序就是二级页顺序，包含标题、说明、开关键与 `presentation`。`page` 是二级入口，进入三级页显示分类总开关和应用开关。`switch` 直接显示在二级页，其中「打开网址」使用宿主浏览器下拉菜单，选择「关闭」时停用该分类。
 - 每条规则由 `category` 引用分类的 `key`，并声明应用名称、包名、开关 `key`、匹配顺序（数组顺序）和跳转方式。`placement: section` 把应用开关放在所属三级页；`placement: secondary` 直接放二级页。空应用开关键不生成应用开关。规则仍受所属分类的总开关控制。相同应用的多条规则可共用开关键，不重复出设置项。
 - 开关键继续读写 `Settings.Secure`，改变标题、排序或页面位置不会重置用户选择。设置页不按已安装应用过滤；识别时只有 Android 能解析的目标才出气泡。
 - `triggers` 匹配输入；`extract` 提取捕获组。`template` 为空时打开应用首页；非空时构造跳转。模板支持 `${input}`、`${url:input}`、`${match}`、`${r1}`、`${r1_2}`、`${p1}` 及 `raw:` 前缀。`extras` 声明字符串 Intent 参数，`optional` 声明允许缺省的模板字段。菜鸟单号和 123 网盘可选提取码都在规则库里，不依赖应用特判。
