@@ -10,7 +10,7 @@ if [[ ! $version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)((Alpha|RC)([0-9]+))?$ ]]; then
     echo "无法从传送门 APK 读取有效版本：$APK" >&2
     exit 1
 fi
-# Main APK builds currently share versionCode=2. Keep the add-on update code monotonic.
+# The add-on uses its own version code derived from the release name and channel.
 major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]}
 channel=${BASH_REMATCH[5]} serial=${BASH_REMATCH[6]:-0}
 case $channel in Alpha) rank=0 ;; RC) rank=300 ;; *) rank=599 ;; esac
