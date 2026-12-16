@@ -157,7 +157,7 @@ class SheetModel {
     var layoutMode by mutableStateOf(false)
     internal var layoutImage by mutableStateOf<MediaCapture?>(null)
     private val source: MediaCapture? get() = if (layoutMode) layoutImage else media
-    internal val imagePageMedia: MediaCapture? get() = source?.takeIf { it.stillImage }
+    internal val imagePageMedia: MediaCapture? get() = source?.motionPhotoImage ?: source?.takeIf { it.stillImage }
     internal val motionMedia: MediaCapture? get() = source?.takeIf { it.video || it.animated }
     // 动图的静态画面只用于预览，原件仍由动图页导出。
     internal val imagePreviewMedia: MediaCapture? get() = imagePageMedia ?: motionMedia?.takeIf {
@@ -282,8 +282,8 @@ internal fun RecognitionSheet(
             (!model.layoutMode && (model.animatedImage != null || model.guideAnimation != null))
         val layoutNodes = model.layoutNodes
         val hasLayout = layoutNodes.isNotEmpty()
-        // 布局捕获到视频时只有视频页：控件本身没有可用的静态位图。
-        val layoutVideo = model.layoutMode && video
+        // 实况照片有独立主图，布局捕获时也保留图片页。
+        val layoutVideo = model.layoutMode && video && motion?.motionPhotoImage == null
         val selectedTab = when {
             tab == 1 && layoutVideo -> 2
             tab == 2 && !hasMotion -> 1
@@ -304,7 +304,7 @@ internal fun RecognitionSheet(
             when (id) {
                 0 -> GlassNavigationItem(MiuixIcons.Regular.Notes, "文字识别")
                 1 -> GlassNavigationItem(MiuixIcons.Regular.Image, "图片识别")
-                2 -> GlassNavigationItem(VideoIcon, if (video) "视频" else "动图")
+                2 -> GlassNavigationItem(VideoIcon, if (video && motion?.motionPhotoImage == null) "视频" else "动图")
                 else -> GlassNavigationItem(MiuixIcons.Regular.Notes, "全局控件")
             }
         }

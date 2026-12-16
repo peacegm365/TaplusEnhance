@@ -24,14 +24,12 @@ data class MediaCapture(
     val animated: Boolean,
     val previewGif: ByteArray? = null,
     val vectorPreviewUri: String? = null,
+    val motionPhotoImage: MediaCapture? = null,
 ) {
-    // Owned by this pick only. A different capture must never inherit a previous export.
-    @Volatile internal var conversion: com.taplus.enhance.hooks.AnimatedImageExport.Conversion? = null
     val vectorPreviewOnly: Boolean get() = mime == "application/vnd.taplus.vector-preview"
     val stillImage: Boolean get() = !animated && !video &&
         (mime.startsWith("image/") || vectorPreviewUri != null || vectorPreviewOnly)
     val wxgf: Boolean get() = name.endsWith(".wxgf", ignoreCase = true)
-    val needsConversion: Boolean get() = !video && (wxgf || vector)
     /** Lottie/bodymovin JSON is rendered by the portal's player. */
     val vector: Boolean get() = animated && mime.equals("application/json", ignoreCase = true)
 

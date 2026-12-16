@@ -38,6 +38,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -173,7 +175,8 @@ internal fun RuleRepoList(
             if (filtered.isEmpty()) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     when {
-                        loading -> CircularProgressIndicator()
+                        loading -> CircularProgressIndicator(
+                            modifier = Modifier.semantics { stateDescription = "正在加载规则" })
                         entries.isEmpty() && failure != null -> Text("网络拉取失败",
                             color = MiuixTheme.colorScheme.error)
                         entries.isEmpty() -> Text("仓库暂无有效规则", color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
@@ -195,7 +198,8 @@ internal fun RuleRepoList(
                     }
                     if (loading) item {
                         Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator()
+                            CircularProgressIndicator(
+                                modifier = Modifier.semantics { stateDescription = "正在加载规则" })
                         }
                     }
                 }

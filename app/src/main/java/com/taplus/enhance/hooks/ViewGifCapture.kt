@@ -7,7 +7,6 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.view.View
 import com.taplus.enhance.config.Config
-import com.taplus.enhance.popup.LottieHost
 import com.taplus.inject.GuideAsset
 import com.taplus.enhance.util.L
 import com.taplus.enhance.xposed.Runtime
@@ -34,18 +33,7 @@ internal object ViewGifCapture {
 
     data class Frames(val width: Int, val height: Int, val pixels: List<IntArray>, val delays: List<Int>)
 
-    class GuideAnimation(context: android.content.Context, private val viewType: Class<*>, val composition: Any, val assetName: String?) {
-        private var conversion: AnimatedImageExport.Conversion? = null
-
-        init { AnimatedImageExport.conversionFormat(context)?.let { prepare(context, it) } }
-
-        fun prepare(context: android.content.Context, format: String): AnimatedImageExport.Conversion {
-            conversion?.takeIf { it.format == format }?.let { return it }
-            return AnimatedImageExport.Conversion(context, format) { output ->
-                LottieHost.writeAnimation(context, composition, output, format)
-            }.also { conversion = it }
-        }
-
+    class GuideAnimation(private val viewType: Class<*>, val composition: Any, val assetName: String?) {
         fun createView(context: android.content.Context): android.widget.ImageView {
             val view = viewType.getConstructor(android.content.Context::class.java, android.util.AttributeSet::class.java)
                 .newInstance(context, null) as android.widget.ImageView
@@ -66,7 +54,7 @@ internal object ViewGifCapture {
                 val composition = view.callNoArgs("getComposition") ?: return null
                 val asset = GuideAsset.find(view) ?: runCatching { view.fieldDeep("animationName")?.get(view) as? String }.getOrNull()
                     ?.takeIf { it.endsWith(".json", true) && '/' !in it && '\\' !in it }
-                return GuideAnimation(view.context.applicationContext ?: view.context, view.javaClass, composition, asset)
+                return GuideAnimation(view.javaClass, composition, asset)
             }
         }
         if (view is ViewGroup) {

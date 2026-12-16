@@ -131,7 +131,8 @@
       "pkg": "tv.danmaku.bili",
       "key": "copy_app_check_hypercopy_tv.danmaku.bili",
       "triggers": [
-        "https?://b23\\.tv/[A-Za-z0-9_-]+/?"
+        "https?://b23\\.tv/[A-Za-z0-9_-]+/?",
+        "https?://bili2233\\.cn(?=[/?#\\s]|$)"
       ],
       "extract": [],
       "template": "${url:input}",

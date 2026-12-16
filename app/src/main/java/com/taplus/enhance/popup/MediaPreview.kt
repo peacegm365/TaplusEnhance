@@ -2,7 +2,6 @@ package com.taplus.enhance.popup
 
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
-import android.media.MediaMetadataRetriever
 import android.os.SystemClock
 import android.graphics.drawable.AnimatedImageDrawable
 import android.net.Uri
@@ -181,14 +180,26 @@ private fun SequencePreview(media: MediaCapture, uri: Uri, modifier: Modifier, f
         try {
             withContext(Dispatchers.IO) {
                 if (media.mime == "image/heic" || media.mime == "image/heif") {
-                    val decoder = MediaMetadataRetriever()
+                    val decoder = com.taplus.inject.HeifSequence(context, uri)
                     try {
-                        decoder.setDataSource(context, uri)
-                        val count = decoder.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)?.toIntOrNull() ?: 0
-                        val time = decoder.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                        require(Build.VERSION.SDK_INT >= 28 && count > 1 && time > 0)
-                        play(count, { (time / count).toInt() }) { requireNotNull(decoder.getFrameAtIndex(it)) }
-                    } finally { decoder.release() }
+                        var previous = -1L
+                        while (true) {
+                            val bitmap = decoder.next()
+                            if (bitmap == null) {
+                                val tail = (decoder.durationUs - previous).coerceAtLeast(0L) / 1000L
+                                if (tail > 0) delay(tail.coerceAtMost(1000L))
+                                decoder.rewind()
+                                previous = -1L
+                                continue
+                            }
+                            val pts = decoder.presentationTimeUs
+                            val image = bitmap.asImageBitmap()
+                            val wait = if (previous < 0) 0L else (pts - previous).coerceAtLeast(0L) / 1000L
+                            if (wait > 0) delay(wait.coerceAtMost(1000L))
+                            withContext(Dispatchers.Main) { frame = image }
+                            previous = pts
+                        }
+                    } finally { decoder.close() }
                 } else {
                     val bytes = requireNotNull(context.contentResolver.openInputStream(uri)).use { it.readBytes() }
                     if (media.mime == "image/jxl") {

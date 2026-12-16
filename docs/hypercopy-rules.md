@@ -11,7 +11,7 @@
 
 - [HyperCopy_Rules](https://github.com/1812z/HyperCopy_Rules) / [公开规则索引](https://hypercopy.1812z.top/rules/index.json)：原离线规则，以及本版的小米社区、小红书和抖音极速版。小米社区、小红书只匹配已经带帖子 ID 的长链接；没有移植 WebView 或短链重定向解析。抖音极速版交给对应应用处理原始分享链接，不保证应用版本支持。
 - 工作区 `ref/aicr-copydirect` 的 `regexModel_os3.json` 和 `defpackage/p79.java`：百度地图、抖音、快手、WPS 补充规则。菜鸟继续传单号，快递100仍只开首页。
-- 官方 App Link 清单（assetlinks.json）与真机 resolve 实测：B站 b23.tv 短链与 Telegram X 安装包、Steam（含 `s.team`）、ChatGPT、Discord、1688、Gmail、QQ 邮箱、酷狗音乐、酷安。均整链交给应用自行解析；不能验证的目标（微信、支付宝、贴吧、Apple Music 等）没有收录。B站 b23.tv、酷安 `www.coolapk.com` 直接走应用内 App Link 页面，无需提取参数。Telegram 补充了 X 安装包包名（真机 resolve 确认）。
+- 官方 App Link 清单（assetlinks.json）与真机 resolve 实测：B站 b23.tv、bili2233.cn 链接与 Telegram X 安装包、Steam（含 `s.team`）、ChatGPT、Discord、1688、Gmail、QQ 邮箱、酷狗音乐、酷安。均整链交给应用自行解析；不能验证的目标（微信、支付宝、贴吧、Apple Music 等）没有收录。B站 b23.tv、bili2233.cn、酷安 `www.coolapk.com` 直接走应用内 App Link 页面，无需提取参数。Telegram 补充了 X 安装包包名（真机 resolve 确认）。
 - 从 `dumpsys package` 挖掘已安装应用的私有 scheme，并真机逐条 resolve 验证后收录：小黑盒 `heybox://`、网易BUFF `buff://`、小米商城 `mishop://`、慢慢买 `manmanbuy://`、中国联通 `chinaunicom://`、工商银行 `com.icbc.androidclient://`、小米运动健康 `mihealth://`、中国移动云盘 `mcloud://`、百度网盘 `bdnetdisk://`、美团 `imeituan://`、迅雷 `thunder://` 与 `ed2k://`。这些 scheme 把匹配到的原文原样传给应用自行路由；没有可验证深链参数格式的应用（TapTap、顺丰、Apple Music 等）不猜模板，未收录。
 - 星海助手（`com.stars.app`）与云析（`com.yunx.app`）原为内置规则，已迁移到云端规则仓库 `peacegm365/TaplusEnhance-modules`，在「复制直达 → 规则仓库」安装使用；其触发域名与 `yunx://` 兜底协议逐条经 `cmd package resolve-activity` 在真机验证。`www.alipan.com` 因官方 Authority 是精确裸域 `alipan.com`（www 前缀解析不到）改用裸域匹配；`fangcloud`、`ecpan` 两域名真机解析失败，未收录。
 

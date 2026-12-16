@@ -6,7 +6,7 @@ plugins {
 }
 
 // 版本基线：编译脚本读这一行来拼 AlphaN / RCN
-val moduleBaseVersion = "1.0.1"
+val moduleBaseVersion = "1.0.2"
 
 // 由 编译.sh 通过 -P 注入；本地直接 assemble 时回落到基线
 val injectedVersionCode = providers.gradleProperty("moduleVersionCode").orNull?.toIntOrNull()
@@ -58,7 +58,7 @@ android {
         applicationId = "io.github.peacegm365.TaplusEnhance"
         minSdk = 26
         targetSdk = 35
-        versionCode = injectedVersionCode ?: 3
+        versionCode = injectedVersionCode ?: 4
         versionName = injectedVersionName ?: "$moduleBaseVersion-alpha"
         // PP-OCRv5 ships an arm64-only native library; other ABIs use the system engine.
         ndk {
@@ -125,6 +125,7 @@ dependencies {
     implementation("top.yukonga.miuix.kmp:miuix-glass-android:0.9.5-rc02")
     // APNG needs a frame decoder on hosts where ImageDecoder only exposes the default image.
     implementation("com.github.penfeizhou.android.animation:apng:3.0.5")
+    implementation("com.github.penfeizhou.android.animation:awebp:3.0.5")
     // APNGDrawable exposes Animatable2Compat, but frameanimation brings it in only at runtime.
     implementation("androidx.vectordrawable:vectordrawable-animated:1.1.0")
     implementation("io.github.awxkee:avif-coder:3.0.2")

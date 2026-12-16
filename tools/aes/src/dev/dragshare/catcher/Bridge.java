@@ -2384,6 +2384,101 @@ public final class Bridge {
         features.add(feature);
     }
 
+    /**
+     * Read text at the saved long-press point from app-local Compose semantics or
+     * an already exposed Flutter accessibility provider. This runs in the source
+     * app process and does not enable an AccessibilityService.
+     */
+    public static Bundle extractSemanticTextAtPoint(Activity activity, View view, float rawX, float rawY) {
+        try {
+            if (activity == null || view == null || Float.isNaN(rawX) || Float.isNaN(rawY)
+                    || Float.isInfinite(rawX) || Float.isInfinite(rawY)
+                    || activity.isFinishing() || activity.isDestroyed() || !isActivityCatcherAllowed(activity)
+                    || !view.isAttachedToWindow() || !view.isShown()) {
+                return null;
+            }
+            android.view.Window window = activity.getWindow();
+            if (window == null || (window.getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) != 0) {
+                return null;
+            }
+            View decor = window.peekDecorView();
+            if (decor == null) return null;
+
+            View compose = findComposeAncestorAt(view, rawX, rawY);
+            if (compose == null) compose = findComposeViewAt(view, rawX, rawY);
+            if (compose == null) compose = findComposeViewAt(decor, rawX, rawY);
+            if (compose != null) {
+                Bundle text = extractHybridComposeContent(compose, rawX, rawY, true, false);
+                if (!hasSemanticText(text)) text = extractCompose(compose, rawX, rawY, true, false);
+                if (hasSemanticText(text)) return semanticTextResult(text.getString("viewContent"), rawX, rawY);
+            }
+
+            View flutter = findFlutterAncestor(view);
+            if (flutter == null) flutter = findFlutterViewAt(view, rawX, rawY);
+            if (flutter == null) flutter = findFlutterViewAt(decor, rawX, rawY);
+            if (flutter != null) {
+                String text = accessibilityText(flutter, new PointF(rawX, rawY));
+                if (isMeaningfulUserText(text)) return semanticTextResult(text, rawX, rawY);
+            }
+        } catch (Throwable ignored) {
+            // Keep the stock AES fetch path alive if a host runtime changes its semantics API.
+        }
+        return null;
+    }
+
+    private static boolean hasSemanticText(Bundle bundle) {
+        return bundle != null && isMeaningfulUserText(bundle.getString("viewContent"));
+    }
+
+    private static Bundle semanticTextResult(String text, float rawX, float rawY) {
+        if (!isMeaningfulUserText(text)) return null;
+        Bundle result = new Bundle();
+        result.putString("viewContent", text);
+        result.putInt("catchType", 1);
+        result.putString("coordinate", ((int) rawX) + "-" + ((int) rawY));
+        return result;
+    }
+
+    private static View findComposeAncestorAt(View view, float rawX, float rawY) {
+        for (View current = view; current != null;) {
+            if (isComposeView(current) && rectContainsPoint(current, rawX, rawY, 0)) return current;
+            ViewParent parent = current.getParent();
+            current = parent instanceof View ? (View) parent : null;
+        }
+        return null;
+    }
+
+    private static boolean isFlutterView(View view) {
+        if (view == null) return false;
+        String name = view.getClass().getName();
+        return name.equals("io.flutter.embedding.android.FlutterView")
+                || (name.startsWith("io.flutter.embedding.android.") && name.endsWith("FlutterView"));
+    }
+
+    private static View findFlutterAncestor(View view) {
+        for (View current = view; current != null;) {
+            if (isFlutterView(current)) return current;
+            ViewParent parent = current.getParent();
+            current = parent instanceof View ? (View) parent : null;
+        }
+        return null;
+    }
+
+    private static View findFlutterViewAt(View root, float rawX, float rawY) {
+        if (root == null || root.getVisibility() != View.VISIBLE || !rectContainsPoint(root, rawX, rawY, 0)) {
+            return null;
+        }
+        if (isFlutterView(root)) return root;
+        if (root instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) root;
+            for (int i = group.getChildCount() - 1; i >= 0; i--) {
+                View found = findFlutterViewAt(group.getChildAt(i), rawX, rawY);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
     /** Called before the original AES fetcher, so WebView/Compose never crash it. */
     public static Bundle preExtract(View view, int flags, boolean needHint) {
         // Always extract from the view the gesture is on *now*: the long-press
@@ -2646,6 +2741,105 @@ public final class Bridge {
         String xml = findWeChatMsgXml(view);
         return !TextUtils.isEmpty(xml) && "6".equals(extractXmlTag(xml, "type"))
                 && !TextUtils.isEmpty(extractXmlTag(xml, "title"));
+    }
+
+    /** Paired Live Photo video reachable from this selection's model, without walking the window. */
+    public static List<String> selectedMotionPhotoVideos(View view) {
+        List<String> out = new ArrayList<>();
+        java.util.IdentityHashMap<Object, Boolean> seen = new java.util.IdentityHashMap<>();
+        int[] budget = {160};
+        collectMotionPhotoVideos(view, false, false, 0, seen, budget, out);
+        if (view != null) collectMotionPhotoVideos(view.getTag(), false, false, 0, seen, budget, out);
+        return out;
+    }
+
+    private static boolean motionPhotoName(String name) {
+        String value = name.toLowerCase(java.util.Locale.ROOT).replace("_", "");
+        return value.contains("livephoto") || value.contains("motionphoto") || value.contains("imagevideo");
+    }
+
+    private static void collectMotionPhotoVideos(Object node, boolean motion, boolean video, int depth,
+            java.util.IdentityHashMap<Object, Boolean> seen, int[] budget, List<String> out) {
+        if (node == null || depth > 5 || budget[0]-- <= 0 || out.size() >= 8) return;
+        if (node instanceof CharSequence || node instanceof Uri || node instanceof File || node instanceof java.net.URL) {
+            if (!motion) return;
+            String value = node instanceof File ? ((File) node).getAbsolutePath() : node.toString();
+            String path = value.toLowerCase(java.util.Locale.ROOT).split("\\?", 2)[0];
+            if (!video && !path.endsWith(".mp4") && !path.endsWith(".mov")) return;
+            if (value.startsWith("/")) value = Uri.fromFile(new File(value)).toString();
+            if (value.startsWith("//")) value = "https:" + value;
+            Uri uri = Uri.parse(value);
+            String scheme = uri.getScheme();
+            if (value.length() <= 8192 && ("file".equals(scheme) || "content".equals(scheme)
+                    || "https".equals(scheme) || "http".equals(scheme)) && !out.contains(value)) out.add(value);
+            return;
+        }
+        if (node instanceof Context || node instanceof android.graphics.Bitmap || node instanceof Drawable
+                || node instanceof Runnable || node instanceof android.os.IBinder || node instanceof Number
+                || node instanceof Boolean || node instanceof Enum || node instanceof Class) return;
+        if (seen.put(node, Boolean.TRUE) != null) return;
+        if (node instanceof Iterable) {
+            int count = 0;
+            for (Object child : (Iterable<?>) node) {
+                if (count++ >= 8) break;
+                collectMotionPhotoVideos(child, motion, video, depth + 1, seen, budget, out);
+            }
+            return;
+        }
+        if (node instanceof Object[]) {
+            Object[] children = (Object[]) node;
+            for (int i = 0; i < Math.min(8, children.length); i++)
+                collectMotionPhotoVideos(children[i], motion, video, depth + 1, seen, budget, out);
+            return;
+        }
+        Class<?> type = node.getClass();
+        motion |= motionPhotoName(type.getSimpleName());
+        // Read explicit model flags first, so an unrelated ordinary video stays an ordinary video.
+        for (Class<?> owner = type; owner != null && owner != Object.class; owner = owner.getSuperclass()) {
+            if (owner.getName().startsWith("android.") || owner.getName().startsWith("java.")) break;
+            for (Field field : owner.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(field.getModifiers()) || !motionPhotoName(field.getName())
+                        || field.getType() != boolean.class && field.getType() != Boolean.class) continue;
+                try { field.setAccessible(true); motion |= Boolean.TRUE.equals(field.get(node)); }
+                catch (Exception | LinkageError ignored) { }
+            }
+            for (Method method : owner.getDeclaredMethods()) {
+                if (java.lang.reflect.Modifier.isStatic(method.getModifiers()) || method.getParameterCount() != 0
+                        || !method.getName().startsWith("is") && !method.getName().startsWith("get")
+                        || !motionPhotoName(method.getName())
+                        || method.getReturnType() != boolean.class && method.getReturnType() != Boolean.class) continue;
+                try { method.setAccessible(true); motion |= Boolean.TRUE.equals(method.invoke(node)); }
+                catch (Exception | LinkageError ignored) { }
+            }
+        }
+        for (Class<?> owner = type; owner != null && owner != Object.class; owner = owner.getSuperclass()) {
+            if (owner.getName().startsWith("android.") || owner.getName().startsWith("java.")) break;
+            for (Field field : owner.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(field.getModifiers()) || field.getType().isPrimitive()) continue;
+                String name = field.getName().toLowerCase(java.util.Locale.ROOT);
+                try {
+                    field.setAccessible(true);
+                    Object child = field.get(node);
+                    if (child instanceof View) continue;
+                    collectMotionPhotoVideos(child, motion || motionPhotoName(name), video || name.contains("video"),
+                            depth + 1, seen, budget, out);
+                } catch (Exception | LinkageError ignored) { }
+            }
+            for (Method method : owner.getDeclaredMethods()) {
+                String name = method.getName().toLowerCase(java.util.Locale.ROOT);
+                if (java.lang.reflect.Modifier.isStatic(method.getModifiers()) || method.getParameterCount() != 0
+                        || !name.startsWith("get") || method.getReturnType() == void.class
+                        || !(motionPhotoName(name) || name.contains("video") || name.contains("url")
+                            || name.contains("path") || name.contains("uri"))) continue;
+                try {
+                    method.setAccessible(true);
+                    Object child = method.invoke(node);
+                    if (child instanceof View) continue;
+                    collectMotionPhotoVideos(child, motion || motionPhotoName(name), video || name.contains("video"),
+                            depth + 1, seen, budget, out);
+                } catch (Exception | LinkageError ignored) { }
+            }
+        }
     }
 
     /** http(s) sources reachable from the selected view or the model bound to it. */
@@ -6785,6 +6979,11 @@ public final class Bridge {
                     }
                 }
             }
+            if (wantText && (v instanceof EditText
+                    || (v instanceof TextView && ((TextView) v).getTransformationMethod()
+                    instanceof android.text.method.PasswordTransformationMethod))) {
+                continue;
+            }
             if (wantText) {
                 Bundle custom = extractCustomText(v);
                 if (custom != null && isBundleMeaningful(custom)) return custom;
@@ -7853,8 +8052,9 @@ public final class Bridge {
         if (bounds == null || !boundsContainTouch(bounds, localX, localY, rawX, rawY)) {
             return;
         }
-        boolean exactHit = boundsContainExactTouch(bounds, localX, localY, rawX, rawY);
         Object config = getComposeConfig(node);
+        if (isComposePasswordSemantics(config)) return;
+        boolean exactHit = boundsContainExactTouch(bounds, localX, localY, rawX, rawY);
         List<Object> children = getComposeChildren(node);
         ComposeSemanticsMatch match = buildComposeMatch(node, config, bounds, depth, exactHit, viewWidth, viewHeight);
         if (match != null) {
@@ -7879,6 +8079,39 @@ public final class Bridge {
                 || keyName.contains("Action")
                 || keyName.contains("Result")
                 || keyName.startsWith("Set");
+    }
+
+    private static boolean isComposePasswordProperty(Object key, Object value) {
+        String keyName = getSemanticsKeyName(key);
+        if (keyName == null || value == null || !keyName.contains("Password")) return false;
+        if (value instanceof Boolean) return (Boolean) value;
+        // Compose's Password key stores kotlin.Unit; its presence marks a password node.
+        return true;
+    }
+
+    private static boolean isComposePasswordSemantics(Object config) {
+        if (config == null) return false;
+        try {
+            if (config instanceof Iterable) {
+                for (Object item : (Iterable<?>) config) {
+                    if (item instanceof Map.Entry) {
+                        Map.Entry<?, ?> entry = (Map.Entry<?, ?>) item;
+                        if (isComposePasswordProperty(entry.getKey(), entry.getValue())) return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Map<?, ?> props = findPropsMap(config);
+            if (props != null) {
+                for (Map.Entry<?, ?> entry : props.entrySet()) {
+                    if (isComposePasswordProperty(entry.getKey(), entry.getValue())) return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     private static boolean isSemanticsTextKey(String keyName) {
@@ -8194,13 +8427,15 @@ public final class Bridge {
     }
 
     private static void collectSubtreeTextsInBounds(Object node, Rect rowBounds, int depth,
-                                                    int[] visited, List<String> out) {        if (node == null || depth > 24 || visited[0] > 128) return;
+                                                    int[] visited, List<String> out) {
+        if (node == null || depth > 24 || visited[0] > 128) return;
         visited[0]++;
+        Object config = getComposeConfig(node);
+        if (isComposePasswordSemantics(config)) return;
         Rect nb = getComposeNodeBounds(node);
         if (nb != null && rowBounds != null && !Rect.intersects(nb, rowBounds)) {
             return;
         }
-        Object config = getComposeConfig(node);
         String[] textOut = new String[1];
         boolean[] imgOut = new boolean[1];
         extractFromSemanticsConfig(config, textOut, imgOut);
@@ -8235,10 +8470,11 @@ public final class Bridge {
                                         int depth, int[] visited, Object[] best, int[] bestRank) {
         if (node == null || depth > 24 || visited[0] > 400) return;
         visited[0]++;
+        Object config = getComposeConfig(node);
+        if (isComposePasswordSemantics(config)) return;
         Rect bounds = getComposeNodeBounds(node);
         int distance = rectDistance(bounds, touchX, touchY);
         if (distance <= maxDistance) {
-            Object config = getComposeConfig(node);
             String[] textOut = new String[1];
             boolean[] imgOut = new boolean[1];
             extractFromSemanticsConfig(config, textOut, imgOut);
@@ -8527,9 +8763,23 @@ public final class Bridge {
         }
     }
 
+    private static boolean isSensitiveAccessibilityNode(AccessibilityNodeInfo node) {
+        try {
+            if (node.isPassword()) return true;
+        } catch (Throwable ignored) {
+        }
+        if (Build.VERSION.SDK_INT >= 34) {
+            try {
+                if (node.isAccessibilityDataSensitive()) return true;
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
     private static void collectAccessibility(AccessibilityNodeInfo node, int depth, PointF point,
                                              Candidate best) {
-        if (node == null || depth > 40) {
+        if (node == null || depth > 40 || isSensitiveAccessibilityNode(node)) {
             return;
         }
         try {

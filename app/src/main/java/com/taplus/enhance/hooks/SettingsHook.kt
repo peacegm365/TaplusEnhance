@@ -528,7 +528,7 @@ object SettingsHook {
         setAny(category, "setTitle", CharSequence::class.java, ADDON_TITLE)
         setAny(category, "setVisible", BOOL, false)
         if (!addPref(root, category)) return
-        for (option in listOf(Config.APP_HOLD, Config.LAYOUT, Config.FORMAT_CONVERSION, Config.STICKER_FRAME_CAPTURE)) {
+        for (option in listOf(Config.APP_HOLD, Config.LAYOUT, Config.STICKER_FRAME_CAPTURE)) {
             val row = newPref(cls, ctx) ?: continue
             setKey(row, option.key)
             setAny(row, "setTitle", CharSequence::class.java, option.title)
@@ -537,10 +537,7 @@ object SettingsHook {
             val saved = Config.globalString(ctx, option.key)?.toBooleanStrictOrNull() ?: option.default
             setAny(row, "setChecked", BOOL, saved)
             if (!addPref(category, row)) continue
-            if (option == Config.FORMAT_CONVERSION) {
-                val format = addAnimationFormat(ctx, category, saved)
-                bindChangeListener(cls, row, option) { enabled -> setAny(format, "setVisible", BOOL, enabled) }
-            } else bindChangeListener(cls, row, option)
+            bindChangeListener(cls, row, option)
         }
         val group = java.lang.ref.WeakReference(category)
         AesHealth.observe(activity) { status ->
@@ -583,30 +580,6 @@ object SettingsHook {
         }
         L.i("Settings", "embedded ${added.size} switches")
         return added
-    }
-
-    private fun addAnimationFormat(ctx: Context, category: Any, enabled: Boolean): Any? {
-        val cls = hostLoader?.cls("miuix.preference.DropDownPreference") ?: return null
-        val pref = newPref(cls, category.callNoArgs("getContext") as? Context ?: ctx) ?: return null
-        val listener = changeListener ?: return null
-        return runCatching {
-            val formats = Config.ANIMATION_FORMATS
-            val textArray = Array<CharSequence>::class.java
-            setKey(pref, Config.ANIMATION_FORMAT)
-            setFieldDeep(pref, "mPersistent", false)
-            setFieldDeep(pref, "mCardEnable", true)
-            setAny(pref, "setTitle", CharSequence::class.java, "动图格式")
-            setAny(pref, "setVisible", BOOL, enabled)
-            cls.getMethod("setEntries", textArray).invoke(pref, formats.values.toTypedArray<CharSequence>())
-            cls.getMethod("setEntryValues", textArray).invoke(pref, formats.keys.toTypedArray<CharSequence>())
-            cls.getMethod("setValue", String::class.java).invoke(pref, Config.animationFormat(ctx))
-            val handler = java.lang.reflect.Proxy.newProxyInstance(listener.classLoader, arrayOf(listener)) { _, _, args ->
-                val value = args?.getOrNull(1) as? String
-                value != null && value in formats && Config.putGlobalString(ctx, Config.ANIMATION_FORMAT, value)
-            }
-            cls.getMethod("setOnPreferenceChangeListener", listener).invoke(pref, handler)
-            pref.takeIf { addPref(category, it) }
-        }.onFailure { L.w("Settings", "animation format dropdown: ${it.cause ?: it}") }.getOrNull()
     }
 
     private fun addBrowserChoice(ctx: Context, parent: Any, key: String, title: String): Any? {

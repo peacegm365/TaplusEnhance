@@ -3,19 +3,17 @@ package com.taplus.enhance.hooks
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
-import com.taplus.enhance.popup.LottieHost
 import com.taplus.inject.FrameEncoder
 import com.taplus.inject.ImageFormat
+import com.taplus.inject.MotionPhoto
 import android.os.Build
 import android.net.Uri
 import android.media.MediaMetadataRetriever
 import android.os.SystemClock
 import android.provider.MediaStore
-import com.taplus.enhance.config.Config
 import com.taplus.enhance.popup.MediaCapture
 import com.taplus.enhance.ui.ShareCache
 import com.taplus.enhance.util.L
-import com.taplus.enhance.xposed.HostWorkers
 import java.io.File
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
@@ -71,6 +69,21 @@ internal object AnimatedImageExport {
 
     /** Keep standard formats intact, even when Android can only preview their first frame. */
     fun pickedMedia(ctx: Context, source: Uri): MediaCapture? = withSource(ctx, source) { file ->
+        val motion = MotionPhoto.read(file)
+        if (motion != null) {
+            val primary = requireNotNull(ImageFormat.read(file))
+            val primaryName = "Taplus_live_photo.${primary.extension}"
+            val primaryUri = ShareCache.stageCapture(ctx, primary.extension, primaryName) { out ->
+                file.inputStream().use { it.copyTo(out) }
+            }
+            val primaryImage = MediaCapture(primaryUri.toString(),
+                if (primary.extension == "jpg") "image/jpeg" else "image/${primary.extension}", primaryName, false, false)
+            val name = "Taplus_live_photo.${motion.extension}"
+            val uri = ShareCache.stageCapture(ctx, motion.extension, name) { motion.copy(file, it) }
+            return@withSource MediaCapture(uri.toString(),
+                if (motion.extension == "mov") "video/quicktime" else "video/mp4", name, video = true, animated = false,
+                motionPhotoImage = primaryImage)
+        }
         val format = ImageFormat.read(file)
         val ext = format?.extension ?: stillImageExtension(file) ?: if (isMp4Video(file)) "mp4" else return@withSource null
         val mime = when (ext) {
@@ -85,7 +98,7 @@ internal object AnimatedImageExport {
     }
 
     fun preview(ctx: Context, frames: ViewGifCapture.Frames): Preview? = runCatching {
-        val format = conversionFormat(ctx) ?: "apng"
+        val format = "gif"
         val file = File.createTempFile("taplus_preview_", ".$format", ctx.cacheDir)
         var keep = false
         try {
@@ -104,41 +117,6 @@ internal object AnimatedImageExport {
             if (!keep) file.delete()
         }
     }.onFailure { L.w("AnimatedImage", "sampled animation unavailable: $it") }.getOrNull()
-
-    // Encoding must not queue behind the screenshot/preview worker, which may be awaiting frames.
-    private val encoder = HostWorkers.Worker()
-
-    fun conversionFormat(ctx: Context): String? = when {
-        !Config.addonAvailable() -> "apng" // Main-module guide animations and sampled frames.
-        Config.get(ctx, Config.FORMAT_CONVERSION.key) -> Config.animationFormat(ctx)
-        else -> null
-    }
-
-    class Conversion(ctx: Context, val format: String, write: (java.io.OutputStream) -> Unit) {
-        @Volatile var result: MediaCapture? = null
-            private set
-        private val task = encoder.submit {
-            result = runCatching {
-                val name = "Taplus.$format"
-                val uri = ShareCache.stageCapture(ctx, format, name, write)
-                MediaCapture(uri.toString(), "image/$format", name, video = false, animated = true)
-            }.onFailure { L.w("AnimatedImage", "$format conversion failed: ${it.cause ?: it}") }.getOrNull()
-        }
-        val converting get() = !task.isDone
-    }
-
-    // Start at capture time and reuse the result until the selected format changes.
-    fun prepare(ctx: Context, media: MediaCapture, format: String? = conversionFormat(ctx)): Conversion? {
-        if (format == null || !media.needsConversion || (media.wxgf && media.previewGif == null)) return null
-        media.conversion?.takeIf { it.format == format }?.let { return it }
-        return Conversion(ctx, format) { output ->
-            if (media.vector) {
-                val composition = requireNotNull(ctx.contentResolver.openInputStream(Uri.parse(media.uri)))
-                    .use { LottieHost.read(ctx, it) }
-                LottieHost.writeAnimation(ctx, composition, output, format)
-            } else GifTranscoder.write(requireNotNull(media.previewGif), output, format)
-        }.also { media.conversion = it }
-    }
 
     // Export only the file chosen at tap time. A failed save must never publish the source instead.
     fun exportMotion(ctx: Context, file: MediaCapture?, guide: ViewGifCapture.GuideAnimation?,

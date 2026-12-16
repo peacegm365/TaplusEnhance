@@ -6,14 +6,16 @@ APK=$(realpath "${1:?用法: bash tools/aes-framework/build.sh <对应的传送�
 AAPT2=${AAPT2:-/opt/aapt2-arm64/aapt2}
 badging=$("$AAPT2" dump badging "$APK")
 version=$(sed -n "s/^package: name='io.github.peacegm365.TaplusEnhance' .*versionName='\([^']*\)'.*/\1/p" <<< "$badging")
-if [[ ! $version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)((Alpha|RC)([0-9]+))?$ ]]; then
+if [[ ! $version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)((Alpha|RC)([0-9]+)|fix)?$ ]]; then
     echo "无法从传送门 APK 读取有效版本：$APK" >&2
     exit 1
 fi
 # The add-on uses its own version code derived from the release name and channel.
 major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]}
-channel=${BASH_REMATCH[5]} serial=${BASH_REMATCH[6]:-0}
-case $channel in Alpha) rank=0 ;; RC) rank=300 ;; *) rank=599 ;; esac
+channel=${BASH_REMATCH[5]} serial=${BASH_REMATCH[6]:-0} suffix=${BASH_REMATCH[4]}
+# A fix release follows the stable build and precedes the next patch's Alpha1.
+if [[ $suffix == fix ]]; then channel=fix; fi
+case $channel in Alpha) rank=0 ;; RC) rank=300 ;; fix) rank=600 ;; *) rank=599 ;; esac
 version_code=$(( (major * 10000 + minor * 100 + patch) * 600 + rank + serial ))
 SRC=$ROOT/tools/aes-framework
 WORK=${AES_WORK:-$ROOT/_build/aes-framework-package}
@@ -47,6 +49,7 @@ sed "s/return \"0\.4\.113\";/return \"$version\";/" \
     "$ROOT"/app/src/main/java/com/taplus/inject/{FrameEncoder,AnimatedPng,AnimatedGif,AnimatedWebp}.java \
     "$ROOT/app/src/main/java/com/taplus/inject/GuideAsset.java" \
     "$ROOT/app/src/main/java/com/taplus/inject/ImageFormat.java" \
+    "$ROOT/app/src/main/java/com/taplus/inject/MotionPhoto.java" \
     "$SRC"/interceptor/com/taplus/inject/{AnimatedViewRecorder,BallTouch,LayoutCapture,LottieRaster,PickedMedia}.java \
     "$WORK/ClientHealth.java"
 "$JAVA/bin/jar" cf "$WORK/client-classes.jar" -C "$WORK/classes" com/taplus/inject -C "$WORK/classes" dev/dragshare/catcher

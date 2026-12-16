@@ -82,15 +82,20 @@ object CopyDirectEngine {
         return if (search == null) regular else regular + search
     }
 
-    internal fun browserSearchIntent(ctx: Context, text: String, browser: String? = BubbleIcon.defaultBrowser(ctx)): Intent? {
+    internal fun browserSearchIntent(ctx: Context, text: String, browser: String? = BubbleIcon.selectedBrowser(ctx) ?: BubbleIcon.defaultBrowser(ctx)): Intent? {
         val query = text.trim()
-        if (query.isEmpty()) return null
-        if (browser != null) {
-            val search = Intent(Intent.ACTION_WEB_SEARCH).setPackage(browser).putExtra(SearchManager.QUERY, query)
+        if (query.isEmpty() || browser == null) return null
+        for (action in arrayOf(Intent.ACTION_WEB_SEARCH, Intent.ACTION_SEARCH)) {
+            val search = Intent(action).setPackage(browser).putExtra(SearchManager.QUERY, query)
             if (search.resolveActivity(ctx.packageManager) != null) return search
         }
-        val url = Uri.parse("https://www.google.com/search").buildUpon().appendQueryParameter("q", query).build()
-        return Intent(Intent.ACTION_VIEW, url).addCategory(Intent.CATEGORY_BROWSABLE).setPackage(browser)
+        // Baidu exposes its search page through a native URI instead of the Android search actions.
+        if (browser == "com.baidu.searchbox" || browser == "com.baidu.searchbox.lite") {
+            val uri = Uri.parse("baiduboxapp://search").buildUpon().appendQueryParameter("word", query).build()
+            val search = Intent(Intent.ACTION_VIEW, uri).setPackage(browser)
+            if (search.resolveActivity(ctx.packageManager) != null) return search
+        }
+        return null
     }
 
     private fun matches(ctx: Context, text: String, forBubble: Boolean, fromClipboard: Boolean): Sequence<Hit> = sequence {

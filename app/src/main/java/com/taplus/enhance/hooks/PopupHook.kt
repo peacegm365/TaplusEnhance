@@ -1567,7 +1567,12 @@ object PopupHook {
 
     private fun searchInBrowser(ctx: android.content.Context, text: String) {
         runCatching {
-            val intent = CopyDirectEngine.browserSearchIntent(ctx, text) ?: return
+            val intent = CopyDirectEngine.browserSearchIntent(ctx, text)
+            if (intent == null) {
+                if (text.isNotBlank()) android.widget.Toast.makeText(ctx,
+                    "当前浏览器未提供搜索入口，请复制文字到浏览器搜索", android.widget.Toast.LENGTH_LONG).show()
+                return
+            }
             ctx.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }.onFailure { L.w("Popup", "browser search failed: ${it.javaClass.simpleName}") }
     }
@@ -1623,37 +1628,18 @@ object PopupHook {
         val guide = model.guideAnimation.takeUnless { model.layoutMode }
         val sampled = model.animatedImage.takeUnless { model.layoutMode }
         if (media == null && guide == null && sampled == null) return
-        val format = AnimatedImageExport.conversionFormat(ctx)
-        val ready = when {
-            format == null -> media
-            media != null && !media.needsConversion -> media
-            media == null && guide == null -> null // Only a sampled animation is available.
-            media?.wxgf == true && media.previewGif == null && sampled?.format == format -> null
-            else -> {
-                val conversion = if (media != null) AnimatedImageExport.prepare(ctx, media, format)
-                    else guide?.prepare(ctx, format)
-                if (conversion?.converting == true) {
-                    android.widget.Toast.makeText(ctx, "转换中…", android.widget.Toast.LENGTH_SHORT).show()
-                    return
-                }
-                conversion?.result ?: run {
-                    android.widget.Toast.makeText(ctx, "动图转换失败", android.widget.Toast.LENGTH_SHORT).show()
-                    return
-                }
-            }
-        }
-        if (transfer && ready != null) {
+        if (transfer && media != null) {
             if (copy) {
-                copyMediaUri(ctx, Uri.parse(ready.uri), ready.mime, if (ready.video) "视频" else "动图")
+                copyMediaUri(ctx, Uri.parse(media.uri), media.mime, if (media.video) "视频" else "动图")
             } else {
-                MediaCaptureHook.share(ctx, ready)
+                MediaCaptureHook.share(ctx, media)
                 cancelTask(cl)
             }
             return
         }
         exportingImage = true
         imageWorker.execute {
-            val output = AnimatedImageExport.exportMotion(ctx, ready, guide.takeIf { format == null }, sampled, share = transfer)
+            val output = AnimatedImageExport.exportMotion(ctx, media, guide, sampled, share = transfer)
             main.post {
                 exportingImage = false
                 if (transfer && output != null) {

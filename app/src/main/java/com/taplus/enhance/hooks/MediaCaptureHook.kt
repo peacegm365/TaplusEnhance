@@ -88,7 +88,7 @@ object MediaCaptureHook {
                     CoroutineScope(Dispatchers.Main).launch {
                         try {
                             val media = withContext(Dispatchers.IO) {
-                                receiveCapture(context, transfer, mime, name, video, animated)
+                                receiveCapture(context, transfer, mime, name, video, animated, intent.getStringExtra("primaryMime"))
                             }
                             if (media != null) accept(pick, media)
                             else if (synchronized(pending) { pending.remove(pick) } != null) PopupHook.onCaptureStarted(pick)
@@ -116,7 +116,7 @@ object MediaCaptureHook {
     }
 
     private fun receiveCapture(
-        context: Context, transfer: IBinder, mime: String, name: String, video: Boolean, animated: Boolean,
+        context: Context, transfer: IBinder, mime: String, name: String, video: Boolean, animated: Boolean, primaryMime: String?,
     ): MediaCapture? = runCatching {
         val request = Parcel.obtain()
         val reply = Parcel.obtain()
@@ -143,6 +143,36 @@ object MediaCaptureHook {
                             }
                         }
                     }
+                    var capturedUri = uri.toString()
+                    var capturedMime = mime
+                    var capturedName = name
+                    var capturedVideo = video
+                    var capturedAnimated = animated
+                    var primaryImage: MediaCapture? = null
+                    if (video && primaryMime?.startsWith("image/") == true && preview != null &&
+                        preview.statSize in 1..(32L * 1024 * 1024)) {
+                        val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(primaryMime) ?: "jpg"
+                        val primaryName = "Taplus_live_photo.$ext"
+                        val primaryUri = ShareCache.stageCapture(context, ext, primaryName) { out ->
+                            ParcelFileDescriptor.AutoCloseInputStream(preview.dup()).use { it.copyTo(out) }
+                        }
+                        primaryImage = MediaCapture(primaryUri.toString(), primaryMime, primaryName, false, false)
+                    }
+                    if (!video) {
+                        val sourceFile = ShareCache.localFile(context, uri)
+                        val motion = runCatching { sourceFile?.let(com.taplus.inject.MotionPhoto::read) }.getOrNull()
+                        if (sourceFile != null && motion != null) {
+                            capturedName = "Taplus_live_photo.${motion.extension}"
+                            capturedMime = if (motion.extension == "mov") "video/quicktime" else "video/mp4"
+                            capturedUri = ShareCache.stageCapture(context, motion.extension, capturedName) { out ->
+                                motion.copy(sourceFile, out)
+                            }.toString()
+                            capturedVideo = true
+                            capturedAnimated = false
+                            primaryImage = MediaCapture(uri.toString(), mime, name, false, false)
+                            L.i("Media", "embedded motion photo extracted as ${motion.extension} bytes=${motion.length}")
+                        }
+                    }
                     val vectorPreview = mime == "application/vnd.android.vector+xml"
                     val vectorPreviewUri = if (vectorPreview && preview != null &&
                         preview.statSize in 1..(32L * 1024 * 1024)) runCatching {
@@ -152,15 +182,15 @@ object MediaCaptureHook {
                     }.getOrNull() else null
                     val gif = runCatching {
                         val length = preview?.statSize ?: 0L
-                        if (vectorPreview || preview == null || length !in 16L..(8L * 1024 * 1024)) null
+                        if (vectorPreview || primaryMime != null || preview == null || length !in 16L..(8L * 1024 * 1024)) null
                         else DataInputStream(ParcelFileDescriptor.AutoCloseInputStream(preview.dup())).use { stream ->
                             ByteArray(length.toInt()).also(stream::readFully)
                         }
                     }.getOrNull()
                     val wxgf = mime == "application/octet-stream" && name.endsWith(".wxgf", true)
-                    MediaCapture(uri.toString(), mime, name, video, animated || wxgf, gif, vectorPreviewUri)
+                    MediaCapture(capturedUri, capturedMime, capturedName, capturedVideo,
+                        capturedAnimated || (wxgf && !capturedVideo), gif, vectorPreviewUri, primaryImage)
                         .resolveJxlFrames(context)
-                        .also { AnimatedImageExport.prepare(context, it) }
                 }
             }
         } finally {

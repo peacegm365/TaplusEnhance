@@ -72,11 +72,6 @@ object Config {
 
     val APP_HOLD = SwitchMeta(AES_SUPPRESS_APP_HOLD, "屏蔽手势", "传送门接受双指长按时，取消当前应用的长按动作", false)
     val LAYOUT = SwitchMeta(LAYOUT_CAPTURE, "捕获布局", "唤醒传送门时抓取当前窗口的控件，并在控件页显示选框", true)
-    val FORMAT_CONVERSION = SwitchMeta(PREFIX + "aes_format_conversion", "格式转换", "将动画 JSON、WXGF 转为所选动图格式，关闭后复制、分享和保存原件", true)
-    const val ANIMATION_FORMAT = PREFIX + "aes_animation_format"
-    val ANIMATION_FORMATS = linkedMapOf("apng" to "APNG", "gif" to "GIF", "webp" to "WebP")
-    fun animationFormat(ctx: Context): String = globalString(ctx, ANIMATION_FORMAT)?.takeIf { it in ANIMATION_FORMATS } ?: "apng"
-
     val STICKER_FRAME_CAPTURE = SwitchMeta(PREFIX + "aes_sticker_frame_capture", "逐帧抓取表情", "抓取不到动图原图时逐帧录制并合成动图", false)
 
     /** 设置页显示顺序即这里的顺序。 */
@@ -154,7 +149,7 @@ object Config {
     )
 
     val EDIT_CLIPBOARD = SwitchMeta(PREFIX + "edit_clipboard", "编辑复制内容", "复制文本后显示编辑入口", true)
-    private val defaults: Map<String, Boolean> = (SWITCHES + EDIT_CLIPBOARD + APP_HOLD + FORMAT_CONVERSION).associate { it.key to it.default }
+    private val defaults: Map<String, Boolean> = (SWITCHES + EDIT_CLIPBOARD + APP_HOLD).associate { it.key to it.default }
     private val cache = ConcurrentHashMap<String, Boolean>()
 
     @Volatile private var observerResolver: android.content.ContentResolver? = null
@@ -259,7 +254,7 @@ object Config {
         if (observerResolver != null) return
         synchronized(bindLock) {
             if (observersRetired || observerResolver != null) return
-            val switches = if (addonAvailable()) SWITCHES + APP_HOLD + FORMAT_CONVERSION else SWITCHES
+            val switches = if (addonAvailable()) SWITCHES + APP_HOLD else SWITCHES
             switches.forEach { s ->
                 runCatching {
                     ctx.contentResolver.registerContentObserver(

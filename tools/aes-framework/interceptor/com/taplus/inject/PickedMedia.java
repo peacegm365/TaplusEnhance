@@ -52,8 +52,20 @@ public final class PickedMedia {
             });
     /** Selected view for the capture currently running on the single worker thread. */
 
+    /** Most recent native touch-down and AES long-press, used only for semantic fallback. */
+    private static volatile float sTouchDownRawX = Float.NaN;
+    private static volatile float sTouchDownRawY = Float.NaN;
+    private static volatile long sTouchDownAt;
+    private static volatile long sLongPressAt;
+
     public static void touch(android.view.MotionEvent event) {
-        if (event.getActionMasked() == android.view.MotionEvent.ACTION_POINTER_DOWN) {
+        if (event == null) return;
+        if (event.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
+            sTouchDownRawX = event.getRawX();
+            sTouchDownRawY = event.getRawY();
+            sTouchDownAt = android.os.SystemClock.uptimeMillis();
+            sLongPressAt = 0;
+        } else if (event.getActionMasked() == android.view.MotionEvent.ACTION_POINTER_DOWN) {
             Log.i(TAG, "AES pointer down count=" + event.getPointerCount());
         }
     }
@@ -63,6 +75,7 @@ public final class PickedMedia {
     }
 
     public static void longPress() {
+        sLongPressAt = android.os.SystemClock.uptimeMillis();
         Log.i(TAG, "AES long-press selection entered");
     }
 
@@ -104,12 +117,13 @@ public final class PickedMedia {
             Drawable vector = vectorDrawable(view);
             Bitmap vectorPreview = vector == null ? null : renderDrawable(view, vector, true);
             int vectorRes = vectorPreview == null ? 0 : vectorResourceId(view);
+            java.util.List<String> chatSources = snapshotChatSources(ctx, view);
             WORKER.execute(() -> {
                 if (vectorPreview == null || !publishVector(ctx, view.getResources(), pick, vectorRes, vectorPreview)) {
                     Uri video = selectedVideo(view, bitmap);
                     Uri bound = bitmap ? Bridge.selectedImageRequestUri(view) : null;
                     Uri request = bound != null ? bound : (bitmap ? nearbyImageRequest(view, new int[] {64}, 0) : null);
-                    captureView(ctx, view, pick, video, image, request, bitmap, animated, stockBitmap);
+                    captureView(ctx, view, pick, video, image, request, bitmap, animated, stockBitmap, chatSources);
                 } else {
                     finishCapturing(ctx, pick);
                 }
@@ -142,6 +156,7 @@ public final class PickedMedia {
             int vectorRes = vectorPreview == null ? 0 : vectorResourceId(view);
             Bitmap fallback = vector == null ? layoutDrawableBitmap(view, animated, hostBitmap) : hostBitmap;
             String guide = GuideAsset.find(view);
+            java.util.List<String> chatSources = snapshotChatSources(ctx, view);
             WORKER.execute(() -> {
                 if (guide != null) {
                     try {
@@ -157,7 +172,7 @@ public final class PickedMedia {
                 Uri video = selectedVideo(view, bitmap);
                 Uri bound = bitmap ? Bridge.selectedImageRequestUri(view) : null;
                 Uri request = bound != null ? bound : (bitmap ? nearbyImageRequest(view, new int[] {64}, 0) : null);
-                captureView(ctx, view, pick, video, source, request, bitmap, animated, fallback);
+                captureView(ctx, view, pick, video, source, request, bitmap, animated, fallback, chatSources);
             });
         } catch (Exception | LinkageError e) {
             logFailure("layout original source", e);
@@ -168,6 +183,8 @@ public final class PickedMedia {
         if (stock != null && !stock.isEmpty()) return stock;
         try {
             if (view == null || !allowed(activity)) return stock;
+            Bundle semanticText = semanticTextAtTouch(activity, view);
+            if (semanticText != null) return semanticText;
             boolean video = videoUri(view) != null;
             if (!video && view instanceof android.view.TextureView && isWeChatPlayer(view)) {
                 android.view.TextureView texture = (android.view.TextureView) view;
@@ -200,6 +217,19 @@ public final class PickedMedia {
             logFailure("recognize attachment", e);
             return stock;
         }
+    }
+
+    private static Bundle semanticTextAtTouch(Activity activity, View view) {
+        long downAt = sTouchDownAt;
+        long longPressAt = sLongPressAt;
+        long now = android.os.SystemClock.uptimeMillis();
+        float rawX = sTouchDownRawX;
+        float rawY = sTouchDownRawY;
+        if (downAt <= 0 || longPressAt < downAt || now - longPressAt < 0 || now - longPressAt > 1500
+                || now - downAt > 10000 || Float.isNaN(rawX) || Float.isNaN(rawY)) {
+            return null;
+        }
+        return Bridge.extractSemanticTextAtPoint(activity, view, rawX, rawY);
     }
 
     private static boolean isWeChatPlayer(View view) {
@@ -339,8 +369,9 @@ public final class PickedMedia {
     }
 
     private static void captureView(Context ctx, View view, String pick, Uri video, Uri image,
-                                    Uri request, boolean bitmap, boolean animated, Bitmap stockBitmap) {
-        boolean found = captureViewSources(ctx, view, pick, video, image, request, bitmap, animated);
+                                    Uri request, boolean bitmap, boolean animated, Bitmap stockBitmap,
+                                    java.util.List<String> chatSources) {
+        boolean found = captureViewSources(ctx, view, pick, video, image, request, bitmap, animated, stockBitmap, chatSources);
         if (!found && animated && isChatStickerView(ctx, view)
                 && "true".equals(android.provider.Settings.Global.getString(ctx.getContentResolver(),
                     "taplus_enh_aes_sticker_frame_capture"))) {
@@ -371,10 +402,15 @@ public final class PickedMedia {
     }
 
     private static boolean captureViewSources(Context ctx, View view, String pick, Uri video,
-                                              Uri image, Uri request, boolean bitmap, boolean animated) {
+                                              Uri image, Uri request, boolean bitmap, boolean animated, Bitmap stockBitmap,
+                                              java.util.List<String> chatSources) {
         try {
+            for (String paired : Bridge.selectedMotionPhotoVideos(view)) {
+                if (captureMotionPhotoPair(ctx, view, pick, Uri.parse(paired), image, request, stockBitmap)) return true;
+            }
             if (video != null && captureSource(ctx, video, pick)) return true;
-            if (isChatStickerView(ctx, view) && captureChatStickerOriginal(ctx, view, pick)) return true;
+            if ((isChatStickerView(ctx, view) || isDouyinFrescoView(ctx, view))
+                    && captureChatStickerOriginal(ctx, view, pick, chatSources)) return true;
             Bundle source = Bridge.resolveSelectedFile(view);
             Log.i(TAG, pick + " file source=" + (source != null) + " attachment="
                     + (source != null && source.getBoolean("selectedAttachment")));
@@ -663,7 +699,78 @@ public final class PickedMedia {
         return null;
     }
 
-    private static boolean captureChatStickerOriginal(Context ctx, View view, String pick) {
+    private static java.util.List<String> snapshotChatSources(Context ctx, View view) {
+        if (!"com.ss.android.ugc.aweme".equals(ctx.getPackageName()) || !isChatStickerView(ctx, view))
+            return java.util.Collections.emptyList();
+        return douyinChatSources(view);
+    }
+
+    /** Read only this row's GifCellUI, while its binding still belongs to the selected view. */
+    static java.util.List<String> douyinChatSources(View selected) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        View current = selected;
+        for (int depth = 0; current != null && depth < 12; depth++) {
+            Object holder = boundField(current.getLayoutParams(), "mViewHolder");
+            if (holder != null) {
+                // CellComposeViewHolder.n is its cell UI list (Douyin 41.5.0).
+                Object cells = boundField(holder, "n");
+                if (!(cells instanceof Iterable)) return out;
+                int count = 0;
+                for (Object cell : (Iterable<?>) cells) {
+                    if (count++ >= 64) break;
+                    if (cell == null || !"com.ss.android.ugc.aweme.im.business.chat.msgcell.common.content.root.gif.GifCellUI"
+                            .equals(cell.getClass().getName()) || boundField(cell, "q") != selected) continue;
+                    Object content = boundField(cell, "r");
+                    appendChatUrls(boundField(boundField(content, "animateUrl"), "urlModel"), out);
+                    appendChatUrls(boundField(content, "url"), out);
+                    return out;
+                }
+                return out; // Never walk past this row into an outer list or another message.
+            }
+            android.view.ViewParent parent = current.getParent();
+            current = parent instanceof View ? (View) parent : null;
+        }
+        return out;
+    }
+
+    private static Object boundField(Object node, String name) {
+        for (Class<?> owner = node == null ? null : node.getClass(); owner != null; owner = owner.getSuperclass()) {
+            try {
+                java.lang.reflect.Field field = owner.getDeclaredField(name);
+                field.setAccessible(true);
+                return field.get(node);
+            } catch (NoSuchFieldException ignored) {
+                // The holder's fields can be declared on its base class.
+            } catch (Exception | LinkageError ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static void appendChatUrls(Object model, java.util.List<String> out) {
+        Object urls = boundField(model, "urlList");
+        if (urls instanceof Iterable) {
+            int count = 0;
+            for (Object url : (Iterable<?>) urls) {
+                if (count++ >= 8) break;
+                appendChatUrl(url, out);
+            }
+        }
+        appendChatUrl(boundField(model, "uri"), out);
+    }
+
+    private static void appendChatUrl(Object value, java.util.List<String> out) {
+        if (!(value instanceof String) || out.size() >= 8) return;
+        String url = (String) value;
+        if (url.length() > 8192 || out.contains(url)) return;
+        String scheme = Uri.parse(url).getScheme();
+        if ("https".equals(scheme) || "http".equals(scheme) || "file".equals(scheme) || "content".equals(scheme))
+            out.add(url);
+    }
+
+    private static boolean captureChatStickerOriginal(Context ctx, View view, String pick,
+                                                       java.util.List<String> chatSources) {
         try {
             if ("com.tencent.mobileqq".equals(ctx.getPackageName())) {
                 // QQ versions may rename the keyed-tag resource; the bound Libra request is the
@@ -707,10 +814,23 @@ public final class PickedMedia {
                 scanForImageRequests(controller == null ? view : controller, requestType, requests);
             }
             if (requests.isEmpty()) scanForImageRequests(view, requestType, requests);
-            Log.i(TAG, pick + " Douyin requests=" + requests.size()
+            Log.i(TAG, pick + " Douyin requests=" + requests.size() + " boundChatSources=" + chatSources.size()
                     + " controller=" + (controller == null ? "null" : controller.getClass().getName()));
             for (Object bound : requests) {
                 if (captureDouyinRequest(ctx, pick, loader, requestType, bound)) return true;
+            }
+            for (String url : chatSources) {
+                Object bound;
+                try {
+                    bound = requestType.getMethod("fromUri", String.class).invoke(null, url);
+                } catch (Exception | LinkageError ignored) {
+                    if (captureSource(ctx, Uri.parse(url), pick)) return true;
+                    continue;
+                }
+                if (bound != null && captureDouyinRequest(ctx, pick, loader, requestType, bound)) {
+                    Log.i(TAG, pick + " Douyin selected chat model original captured");
+                    return true;
+                }
             }
             return false;
         } catch (Exception | LinkageError e) {
@@ -882,6 +1002,14 @@ public final class PickedMedia {
         return captureSource(ctx, uri, pick);
     }
 
+    private static boolean isDouyinFrescoView(Context ctx, View view) {
+        if (!"com.ss.android.ugc.aweme".equals(ctx.getPackageName())) return false;
+        for (Class<?> type = view.getClass(); type != null; type = type.getSuperclass()) {
+            if ("com.facebook.drawee.view.DraweeView".equals(type.getName())) return true;
+        }
+        return false;
+    }
+
     private static boolean isChatStickerView(Context ctx, View view) {
         String pkg = ctx.getPackageName();
         String name = view.getClass().getName();
@@ -895,13 +1023,7 @@ public final class PickedMedia {
         if (view == null) return false;
         File tmp = null;
         try {
-            String format = "apng";
-            if (!"false".equals(android.provider.Settings.Global.getString(ctx.getContentResolver(),
-                    "taplus_enh_aes_format_conversion"))) {
-                String selected = android.provider.Settings.Global.getString(ctx.getContentResolver(),
-                        "taplus_enh_aes_animation_format");
-                if ("gif".equals(selected) || "webp".equals(selected)) format = selected;
-            }
+            String format = "gif";
             byte[] animation = AnimatedViewRecorder.record(view, format);
             if (animation == null || animation.length < 64) return false;
             tmp = File.createTempFile("taplus_anim_", "." + format, ctx.getCacheDir());
@@ -1237,13 +1359,16 @@ public final class PickedMedia {
                 Object controller = getter.invoke(view);
                 if (controller == null) return false;
                 Class<?> contract = getter.getReturnType();
-                try {
-                    return contract.getMethod("getAnimatable").invoke(controller)
-                            instanceof android.graphics.drawable.Animatable;
-                } catch (NoSuchMethodException e) {
-                    return contract.getMethod("LIZJ").invoke(controller)
-                            instanceof android.graphics.drawable.Animatable;
+                // Obfuscated names change between Douyin releases. In 41.5 LIZJ() releases
+                // the image; call only a no-argument accessor whose return type is Animatable.
+                for (java.lang.reflect.Method method : contract.getMethods()) {
+                    if (method.getParameterCount() == 0
+                            && !java.lang.reflect.Modifier.isStatic(method.getModifiers())
+                            && android.graphics.drawable.Animatable.class.isAssignableFrom(method.getReturnType())) {
+                        return method.invoke(controller) instanceof android.graphics.drawable.Animatable;
+                    }
                 }
+                return false;
             } catch (Exception | LinkageError ignored) {
                 return false;
             }
@@ -1255,6 +1380,7 @@ public final class PickedMedia {
         if (!(view instanceof android.widget.ImageView)) return false;
         try {
             android.graphics.drawable.Drawable drawable = ((android.widget.ImageView) view).getDrawable();
+            if (hasLayoutAnimation(view, drawable)) return true;
             if (drawable == null) return false;
             for (Class<?> type = drawable.getClass(); type != null && type != Object.class; type = type.getSuperclass()) {
                 String name = type.getName().toLowerCase(java.util.Locale.ROOT);
@@ -1302,6 +1428,83 @@ public final class PickedMedia {
         String scheme = uri.getScheme();
         if (!"content".equals(scheme) && !"http".equals(scheme) && !"https".equals(scheme)) return null;
         return uri.getHost() == null || uri.getUserInfo() != null ? null : uri;
+    }
+
+    private static File stageSource(Context ctx, Uri source) throws Exception {
+        if (source == null) return null;
+        File file = File.createTempFile("taplus_pair_", ".tmp", ctx.getCacheDir());
+        HttpURLConnection connection = null;
+        boolean keep = false;
+        try {
+            InputStream input;
+            String scheme = source.getScheme();
+            if ("file".equals(scheme) || "content".equals(scheme)) {
+                input = ctx.getContentResolver().openInputStream(source);
+            } else {
+                Uri uri = parseUri(source.toString());
+                if (uri == null) return null;
+                connection = (HttpURLConnection) new URL(uri.toString()).openConnection();
+                connection.setInstanceFollowRedirects(false);
+                connection.setConnectTimeout(2500);
+                connection.setReadTimeout(2500);
+                if (connection.getResponseCode() != 200 || connection.getContentLengthLong() > LIMIT) return null;
+                input = connection.getInputStream();
+            }
+            if (input == null) return null;
+            try (InputStream in = input; OutputStream out = new java.io.FileOutputStream(file)) { copy(in, out); }
+            keep = file.length() > 0;
+            return keep ? file : null;
+        } finally {
+            if (connection != null) connection.disconnect();
+            if (!keep) file.delete();
+        }
+    }
+
+    private static boolean captureMotionPhotoPair(Context ctx, View view, String pick, Uri movie,
+                                                  Uri image, Uri request, Bitmap bitmap) {
+        File video = null, photo = null;
+        try {
+            video = stageSource(ctx, movie);
+            if (video == null) return false;
+            String extension = videoExtension(video);
+            if (extension == null) return false;
+            for (Uri uri : new Uri[] {image, request}) {
+                if (uri == null) continue;
+                try {
+                    photo = stageSource(ctx, uri);
+                    ImageFormat format = photo == null ? null : ImageFormat.read(photo);
+                    if (format != null && !format.animated) break;
+                } catch (Exception | LinkageError ignored) { }
+                if (photo != null) { photo.delete(); photo = null; }
+            }
+            if (photo == null) {
+                Bundle source = Bridge.resolveSelectedFile(view);
+                ParcelFileDescriptor fd = source == null ? null : source.getParcelable("filePfd", ParcelFileDescriptor.class);
+                if (fd != null) {
+                    photo = File.createTempFile("taplus_primary_", ".tmp", ctx.getCacheDir());
+                    try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(fd);
+                         OutputStream out = new java.io.FileOutputStream(photo)) { copy(in, out); }
+                    ImageFormat format = ImageFormat.read(photo);
+                    if (format == null || format.animated) { photo.delete(); photo = null; }
+                }
+            }
+            if (photo == null && bitmap != null && !bitmap.isRecycled()) {
+                photo = File.createTempFile("taplus_primary_", ".png", ctx.getCacheDir());
+                try (OutputStream out = new java.io.FileOutputStream(photo)) {
+                    if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) { photo.delete(); photo = null; }
+                }
+            }
+            ImageFormat primary = photo == null ? null : ImageFormat.read(photo);
+            String mime = primary == null ? null : "jpg".equals(primary.extension) ? "image/jpeg" : "image/" + primary.extension;
+            Log.i(TAG, pick + " selected Live Photo paired video captured; primary=" + (mime != null));
+            return publish(ctx, video, pick, "Taplus_live_photo", extension, null, null, photo, mime);
+        } catch (Exception | LinkageError e) {
+            logFailure(pick + " paired Live Photo", e);
+            return false;
+        } finally {
+            if (video != null) video.delete();
+            if (photo != null) photo.delete();
+        }
     }
 
     private static boolean captureSource(Context ctx, Uri source, String pick) {
@@ -1377,11 +1580,29 @@ public final class PickedMedia {
                 return false;
             }
             repairGifHeader(tmp);
+            MotionPhoto motion = MotionPhoto.read(tmp);
+            if (motion != null) {
+                File movie = File.createTempFile("taplus_motion_", "." + motion.extension, ctx.getCacheDir());
+                try {
+                    try (OutputStream out = new java.io.FileOutputStream(movie)) { motion.copy(tmp, out); }
+                    if (videoExtension(movie) != null) {
+                        Log.i(TAG, pick + " embedded motion photo captured bytes=" + motion.length);
+                        ImageFormat primary = ImageFormat.read(tmp);
+                        String primaryMime = "jpg".equals(primary.extension) ? "image/jpeg" : "image/" + primary.extension;
+                        return publish(ctx, movie, pick, "Taplus_live_photo", motion.extension, null, null, tmp, primaryMime);
+                    }
+                } finally { movie.delete(); }
+            }
             ImageFormat format = ImageFormat.read(tmp);
             if (format != null && format.animated) {
                 byte[] preview = "wxgf".equals(format.extension) && "com.tencent.mm".equals(ctx.getPackageName())
                         ? wxgfPreview(tmp, loader != null ? loader : ctx.getClassLoader(), pick) : null;
                 return publish(ctx, tmp, pick, name, format.extension, null, preview);
+            }
+            if (format != null && !format.animated && !allowStatic && !attachment
+                    && !"jxl".equals(format.extension)) {
+                Log.i(TAG, pick + " skipped still source while resolving animation");
+                return false;
             }
             if (format != null && (allowStatic || attachment || declaredMime != null || "jxl".equals(format.extension))) {
                 String ext = format.extension;
@@ -1393,7 +1614,8 @@ public final class PickedMedia {
                 }
                 return publish(ctx, tmp, pick, fileName, null, mime, null);
             }
-            if (format == null && isMp4(tmp)) return publish(ctx, tmp, pick, name, "mp4", null, null);
+            String videoExt = format == null ? videoExtension(tmp) : null;
+            if (videoExt != null) return publish(ctx, tmp, pick, name, videoExt, null, null);
             if (looksLikeVectorAnimation(tmp) && publishVectorAnimation(ctx, tmp, pick)) return true;
             if (allowStatic) {
                 android.graphics.BitmapFactory.Options opts = new android.graphics.BitmapFactory.Options();
@@ -1440,19 +1662,22 @@ public final class PickedMedia {
         }
     }
 
-    private static boolean isMp4(File file) throws Exception {
+    private static String videoExtension(File file) throws Exception {
+        boolean quickTime;
         try (RandomAccessFile in = new RandomAccessFile(file, "r")) {
-            if (in.length() < 16) return false;
+            if (in.length() < 16) return null;
             in.seek(4);
-            if (in.readInt() != 0x66747970) return false;
+            if (in.readInt() != 0x66747970) return null;
+            quickTime = in.readInt() == 0x71742020;
         }
         android.media.MediaMetadataRetriever probe = new android.media.MediaMetadataRetriever();
         try {
             probe.setDataSource(file.getAbsolutePath());
-            return "yes".equals(probe.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO))
-                    && "video/mp4".equals(probe.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_MIMETYPE));
+            if (!"yes".equals(probe.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO))) return null;
+            String mime = probe.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_MIMETYPE);
+            return quickTime || "video/quicktime".equals(mime) ? "mov" : "video/mp4".equals(mime) ? "mp4" : null;
         } catch (RuntimeException e) {
-            return false;
+            return null;
         } finally { probe.release(); }
     }
 
@@ -1484,10 +1709,15 @@ public final class PickedMedia {
 
     private static boolean publish(Context ctx, File file, String pick, String name, String ext,
                                    String declaredMime, byte[] preview, File vectorPreview) throws Exception {
+        return publish(ctx, file, pick, name, ext, declaredMime, preview, vectorPreview, null);
+    }
+
+    private static boolean publish(Context ctx, File file, String pick, String name, String ext,
+                                   String declaredMime, byte[] preview, File vectorPreview, String primaryMime) throws Exception {
         boolean wxgf = "wxgf".equals(ext);
         String mime = wxgf ? "application/octet-stream" : ext == null ? declaredMime
                 : "json".equals(ext) ? "application/json"
-                : "mp4".equals(ext) ? "video/mp4" : "image/" + ext;
+                : "mp4".equals(ext) ? "video/mp4" : "mov".equals(ext) ? "video/quicktime" : "image/" + ext;
         boolean video = mime.startsWith("video/");
         boolean animation = ext != null && !video;
         if (name != null) name = new File(name).getName().replace('\\', '_');
@@ -1515,7 +1745,7 @@ public final class PickedMedia {
             Intent intent = new Intent("com.taplus.enhance.MEDIA_CAPTURED").setPackage(PORTAL)
                     .addFlags(Intent.FLAG_RECEIVER_FOREGROUND).putExtras(payload)
                     .putExtra(PICK_ID, pick).putExtra("mime", mime).putExtra("fileName", name)
-                    .putExtra("isVideo", video).putExtra("isAnimated", animation);
+                    .putExtra("isVideo", video).putExtra("isAnimated", animation).putExtra("primaryMime", primaryMime);
             ctx.sendBroadcast(intent);
             new Handler(Looper.getMainLooper()).postDelayed(transfer::close, 30000L);
             return true;

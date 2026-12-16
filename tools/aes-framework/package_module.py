@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Package the offline patcher and its native system overlay."""
+import hashlib
 import pathlib
 import sys
 import zipfile
@@ -40,8 +41,16 @@ def main(runtime, apktool, dex, output, version, version_code):
         module.writestr('files/tools/media.dex', dex_bytes)
         for name in ('repair.sh', 'check_interface.py', 'patch_factory.py', 'patch_client.py', 'merge_framework.py'):
             module.write(src / name, 'files/tools/' + name)
+    with zipfile.ZipFile(pending) as module:
+        bad_entry = module.testzip()
+        if bad_entry is not None:
+            pending.unlink()
+            raise ValueError(f'安装 ZIP 校验失败：{bad_entry}')
     pending.replace(output)
+    checksum = hashlib.sha256(output.read_bytes()).hexdigest()
+    output.with_suffix('.zip.sha256').write_text(f'{checksum}  {output.name}\n', encoding='ascii')
     print('Module package:', output)
+    print('SHA-256:', checksum)
 
 
 if __name__ == '__main__':

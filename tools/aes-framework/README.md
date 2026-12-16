@@ -14,6 +14,10 @@
 
 安装失败时，安装器会尝试将诊断报告导出到 `Download/Taplus_AES_安装日志.txt`，无法写入时尝试 `/tmp/Taplus_AES_安装日志.txt`。停用或卸载模块后重启设备即可撤销叠加。
 
+若 KernelSU 在 `Extracting module files` 后报告 `Invalid checksum`（issue #3），说明安装 ZIP 的内容校验失败，此时尚未运行本模块的 `customize.sh`，也尚未生成增强组件。请重新下载对应版本 ZIP，按同目录的 `.zip.sha256` 核对文件；不要解压后重新压缩。构建脚本会在产物落地前逐项核对 ZIP 的 CRC，并生成 SHA-256 校验文件。软重启或更换挂载方式不能修复损坏的 ZIP。如果文件大小及 SHA-256 与发布文件一致仍然报错，请保留原 ZIP 和管理器完整安装日志，进一步核对解压器或存储读取问题。
+
+旧模块显示“未挂载”需要另行查看 `/data/adb/modules/taplus_modules/log/patch.log`，不能据此认定与 ZIP 校验失败同因。首次安装和自行挂载模式的更新需要完整重启设备；仅重启 Android 框架不能重新执行开机挂载。管理器挂载模式还需检查是否安装并启用了提供系统叠加的 metamodule。
+
 ## 安装目录
 
 模块目录为 `/data/adb/modules/taplus_modules`。根目录存放管理器入口、系统叠加层以及管理器生成的挂载文件。
