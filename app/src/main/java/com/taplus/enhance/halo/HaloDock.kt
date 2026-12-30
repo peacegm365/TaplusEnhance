@@ -27,7 +27,6 @@ import android.util.TypedValue
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.animation.AccelerateInterpolator
-import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
@@ -36,6 +35,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.taplus.enhance.hooks.DragGesture
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -63,7 +63,6 @@ internal class HaloDock(
     private var dockExpanded = false
     private var targetsReady = false
     private val dockWidth = dp(66)
-    private val dockEnterStartX = -dp(16)
     private val rail = LinearLayout(ctx).apply {
         orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER_HORIZONTAL
@@ -76,7 +75,7 @@ internal class HaloDock(
         gravity = Gravity.CENTER_HORIZONTAL
         clipChildren = false
         clipToPadding = false
-        setPadding(dp(6), dp(5), dp(6), dp(5))
+        setPadding(dp(6), dp(4), dp(6), dp(4))
     }
     private val footer = LinearLayout(ctx).apply {
         orientation = LinearLayout.VERTICAL
@@ -336,7 +335,7 @@ internal class HaloDock(
             dockVerticalPadPx
         }
         val totalMaxDockH = (metrics.height * 0.58f).toInt()
-        val scrollMaxH = (totalMaxDockH - pinnedReservePx).coerceAtLeast(dp(200))
+        val scrollMaxH = (totalMaxDockH - pinnedReservePx).coerceAtLeast(dp(254))
         scroll = MaxHeightScrollView(ctx, scrollMaxH).apply {
             isVerticalScrollBarEnabled = false
             isVerticalFadingEdgeEnabled = false
@@ -423,34 +422,19 @@ internal class HaloDock(
         }
     }
 
-    private fun animateSlotViewsEntrance(views: List<View>, fromRefresh: Boolean) {
-        val interp = if (fromRefresh) OvershootInterpolator(1.08f) else DecelerateInterpolator(1.6f)
-        val startScale = if (fromRefresh) 0.86f else 0.92f
-        val startOffsetY = dp(if (fromRefresh) 6 else 10).toFloat()
-        val duration = if (fromRefresh) 175L else 185L
-        views.forEachIndexed { idx, slotView ->
-            val animTarget = (slotView as? ViewGroup)?.getChildAt(0) ?: slotView
-            animTarget.animate().cancel()
-            animTarget.scaleX = startScale
-            animTarget.scaleY = startScale
-            animTarget.translationY = startOffsetY
-            val delayMs = idx.coerceAtMost(8) * 24L
-            animTarget.animate()
-                .scaleX(1f)
-                .scaleY(1f)
-                .translationY(0f)
-                .setStartDelay(delayMs)
-                .setDuration(duration)
-                .setInterpolator(interp)
-                .withEndAction {
-                    animTarget.animate().setStartDelay(0L)
-                }
-                .start()
+    private fun animateAppIcons(interpolator: TimeInterpolator) {
+        repeat(apps.childCount) { idx ->
+            val icon = (apps.getChildAt(idx) as ViewGroup).getChildAt(0)
+            icon.animate().cancel()
+            icon.scaleX = 0.94f
+            icon.scaleY = 0.94f
+            icon.translationY = dp(6).toFloat()
+            icon.animate().scaleX(1f).scaleY(1f).translationY(0f)
+                .setStartDelay(idx.coerceAtMost(6) * 10L)
+                .setDuration(160L).setInterpolator(interpolator)
+                .withEndAction { icon.animate().setStartDelay(0L) }.start()
         }
     }
-
-    // Fixed actions must be visible even before the glass and app entrance are ready.
-    private fun slotViews() = List(apps.childCount) { apps.getChildAt(it) }
 
     private fun configure(dialog: Dialog, view: View, title: String, radius: Int, width: Int = WRAP_CONTENT) {
         val win = requireNotNull(dialog.window)
@@ -563,102 +547,42 @@ internal class HaloDock(
     }
 
     private fun expandOrSwitchDock(newSide: PortalSide) {
-        if (!closed) {
-            if (!dockExpanded && side == null) {
-                dockExpanded = true
-                side = newSide
-                dragCard.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                dock.window?.let { win ->
-                    val lp = win.attributes
-                    // DragPointer keeps delivering coordinates while the dock is visible.
-                    lp.gravity = (if (newSide == PortalSide.LEFT) Gravity.START else Gravity.END) or
-                        Gravity.CENTER_VERTICAL
-                    lp.x = dockEnterStartX
-                    lp.alpha = 1f
-                    if (dock.isShowing && win.decorView.isAttachedToWindow) {
-                        runCatching { win.windowManager.updateViewLayout(win.decorView, lp) }
-                            .onFailure { win.attributes = lp }
-                    } else {
-                        win.attributes = lp
-                    }
-                }
-                if (!dock.isShowing) {
-                    runCatching { dock.show() }
-                }
-
-                HyperMaterialHelper.runWhenMaterialReady(dock) {
-                    if (closed || !dock.isShowing || side != newSide) {
-                        return@runWhenMaterialReady
-                    }
-                    animateSlotViewsEntrance(slotViews(), false)
-                    animateDialogWindow(
-                        dialog = dock,
-                        fromX = dockEnterStartX,
-                        toX = dp(11),
-                        fromAlpha = 1f,
-                        toAlpha = 1f,
-                        durationMs = 170L,
-                        interpolator = DecelerateInterpolator(1.6f)
-                    ) {
-                        scheduleFrame()
-                    }
-                    rail.post {
-                        scheduleFrame()
-                    }
-                }
-            } else if (side != newSide) {
-                side = newSide
-                dockExpanded = false
-                select(null)
-                resetScroll()
-                setDockHover(false)
-                dragCard.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                val curX = dock.window?.attributes?.x ?: dp(11)
-                val curAlpha = dock.window?.attributes?.alpha ?: 1f
-                animateDialogWindow(
-                    dialog = dock,
-                    fromX = curX,
-                    toX = -dp(24),
-                    fromAlpha = curAlpha,
-                    toAlpha = 0f,
-                    durationMs = 95L,
-                    interpolator = AccelerateInterpolator()
-                ) {
-                    if (closed) return@animateDialogWindow
-                    val targetSide = side ?: PortalSide.RIGHT
-                    dock.window?.let { win ->
-                        val lp = win.attributes
-                        lp.gravity = (if (targetSide == PortalSide.LEFT) Gravity.START else Gravity.END) or
-                            Gravity.CENTER_VERTICAL
-                        lp.x = dockEnterStartX
-                        lp.alpha = 1f
-                        runCatching {
-                            win.windowManager.updateViewLayout(win.decorView, lp)
-                        }.onFailure {
-                            win.attributes = lp
-                        }
-                    }
-                    scroll.scrollTo(0, 0)
-                    dockExpanded = true
-                    HyperMaterialHelper.runWhenMaterialReady(dock) {
-                        if (closed || !dock.isShowing || side != targetSide) {
-                            return@runWhenMaterialReady
-                        }
-                        animateSlotViewsEntrance(slotViews(), false)
-                        animateDialogWindow(
-                            dialog = dock,
-                            fromX = dockEnterStartX,
-                            toX = dp(11),
-                            fromAlpha = 1f,
-                            toAlpha = 1f,
-                            durationMs = 165L,
-                            interpolator = DecelerateInterpolator(1.6f)
-                        ) {
-                            scheduleFrame()
-                        }
-                    }
-                }
+        val switching = side != null
+        side = newSide
+        dragCard.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        if (!switching) {
+            enterDock(newSide)
+            return
+        }
+        dockExpanded = false
+        select(null)
+        resetScroll()
+        setDockHover(false)
+        val lp = requireNotNull(dock.window).attributes
+        animateDialogWindow(dock, lp.x, -dp(24), lp.alpha, 0f, 95L, AccelerateInterpolator()) {
+            if (!closed && side == newSide) {
+                scroll.scrollTo(0, 0)
+                enterDock(newSide)
             }
+        }
+    }
+
+    private fun enterDock(target: PortalSide) {
+        val win = requireNotNull(dock.window)
+        win.attributes = win.attributes.apply {
+            gravity = (if (target == PortalSide.LEFT) Gravity.LEFT else Gravity.RIGHT) or Gravity.CENTER_VERTICAL
+            x = -dockWidth
+            alpha = 1f
+        }
+        HyperMaterialHelper.runWhenMaterialReady(dock) {
+            if (closed || !dock.isShowing || side != target) return@runWhenMaterialReady
+            dockExpanded = true
+            val curve = OverlayDesignTokens.enterInterpolator()
+            animateAppIcons(curve)
+            animateDialogWindow(dock, -dockWidth, dp(11), 1f, 1f, OverlayDesignTokens.PANEL_ENTER_MS, curve) {
+                scheduleFrame()
+            }
+            scheduleFrame()
         }
     }
 
@@ -691,16 +615,21 @@ internal class HaloDock(
                     .start()
             }
         }
+        if (targetsReady && !releasing) {
+            val edge = DragGesture.atEdge(lastX, metrics.width, density)
+            if (pulled || (side == null && edge)) {
+                val anchor = if (edge) lastX else origin.x
+                val next = SmartHoldSideResolver.resolveNextSide(side, lastX, anchor, metrics.width, dp(20).toFloat())
+                if (next != null && next != side) expandOrSwitchDock(next)
+            }
+        }
         if (!moving) return
         if (!releasing) {
             val w = card.width.coerceAtLeast(dp(108))
             val h = card.height.coerceAtLeast(dp(64))
             updateDialogWindowPosition(lift, (lastX - w / 2f).roundToInt(), (lastY - h / 2f).roundToInt())
         }
-        if (targetsReady && pulled && !releasing) {
-            val next = SmartHoldSideResolver.resolveNextSide(side, lastX, origin.x, metrics.width, dp(20).toFloat())
-            if (next != null && next != side) expandOrSwitchDock(next)
-        }
+        if (!pulled) return
         if (capsule.isShowing && capsule.updatePointer(lastX, lastY)) resetScroll() else updateHover(time, releasing)
     }
 

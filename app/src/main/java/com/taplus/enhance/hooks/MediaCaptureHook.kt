@@ -192,7 +192,7 @@ object MediaCaptureHook {
                     val wxgf = mime == "application/octet-stream" && name.endsWith(".wxgf", true)
                     MediaCapture(capturedUri, capturedMime, capturedName, capturedVideo,
                         capturedAnimated || (wxgf && !capturedVideo), gif, vectorPreviewUri, primaryImage)
-                        .resolveJxlFrames(context)
+                        .resolveImageFrames(context)
                 }
             }
         } finally {
@@ -219,6 +219,18 @@ object MediaCaptureHook {
 
     internal fun awaitShortcutLayout(pick: String, packageName: String, ready: () -> Unit) {
         shortcutLayout = ShortcutLayout(pick, packageName, ready)
+    }
+
+    // Called only on the drag capture worker. Register and recheck on the layout receiver's looper.
+    internal fun awaitDragLayout(pick: String, pkg: String): Pair<String?, String>? {
+        val ready = java.util.concurrent.CountDownLatch(1)
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        main.post {
+            if (layoutFor(pick) != null || shortcutLayout != null) ready.countDown()
+            else awaitShortcutLayout(pick, pkg) { ready.countDown() }
+        }
+        if (!ready.await(650L, java.util.concurrent.TimeUnit.MILLISECONDS)) main.post { finishShortcutLayout(pick) }
+        return layoutFor(pick)
     }
 
     internal fun finishShortcutLayout(pick: String) {

@@ -93,7 +93,7 @@ internal object AnimatedImageExport {
         }
         val uri = ShareCache.stageCapture(ctx, ext, "Taplus.$ext") { out -> file.inputStream().use { it.copyTo(out) } }
         MediaCapture(uri.toString(), mime, "Taplus.$ext", video = ext == "mp4", animated = format?.animated == true)
-            .resolveJxlFrames(ctx)
+            .resolveImageFrames(ctx)
     }
 
     fun preview(ctx: Context, frames: GifFrames): AnimatedPreview? = runCatching {

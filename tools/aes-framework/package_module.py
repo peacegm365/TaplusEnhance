@@ -6,11 +6,9 @@ import pathlib
 import sys
 import zipfile
 
-REPO = 'https://github.com/peacegm365/TaplusEnhance'
-UPDATE_JSON_URL = os.environ.get(
-    'UPDATE_JSON_URL',
-    'https://raw.githubusercontent.com/peacegm365/TaplusEnhance/main/update.json',
-)
+PACKAGES = 'https://gitlab.com/api/v4/projects/89965781/packages/generic/TaplusEnhance'
+RAW = 'https://gitlab.com/FengGuan/TaplusEnhance/-/raw/main'
+UPDATE_JSON_URL = os.environ.get('UPDATE_JSON_URL', f'{RAW}/update.json')
 
 PROP = '''id=taplus_modules
 name=传送门增强附加模块
@@ -22,13 +20,14 @@ updateJson={update_url}
 '''
 
 
-def update_json(version, version_code):
-    """生成 Root 管理器读取的正式版更新描述。"""
+def update_json(version, version_code, apk_code):
+    # GitLab 发布标签使用 APK 版本代码，管理器比较的是附加模块版本代码。
+    tag = f"{int(apk_code)}-{version}"
     data = {
         'version': version,
         'versionCode': int(version_code),
-        'zipUrl': f'{REPO}/releases/latest/download/Taplus-AES-Magisk-v{version}.zip',
-        'changelog': 'https://raw.githubusercontent.com/peacegm365/TaplusEnhance/main/docs/addon-changelog.md',
+        'zipUrl': f'{PACKAGES}/{tag}/Taplus-AES-Magisk-v{version}.zip',
+        'changelog': f'{RAW}/docs/addon-changelog.md',
     }
     return json.dumps(data, ensure_ascii=False, indent=2) + '\n'
 
@@ -40,7 +39,7 @@ def add_script(module, source, name):
     module.writestr(info, source.read_bytes())
 
 
-def main(runtime, apktool, dex, output, version, version_code):
+def main(runtime, apktool, dex, output, version, version_code, apk_code):
     src = pathlib.Path(__file__).resolve().parent
     output = pathlib.Path(output)
     dex_bytes = pathlib.Path(dex).read_bytes()
@@ -69,10 +68,11 @@ def main(runtime, apktool, dex, output, version, version_code):
             pending.unlink()
             raise ValueError(f'安装 ZIP 校验失败：{bad_entry}')
     pending.replace(output)
-    # 测试包不应覆盖管理器的正式版更新源。
+    public = src.parents[1] / 'TaplusEnhance-mian'
+    data = update_json(version, version_code, apk_code)
+    (public / 'update-beta.json').write_text(data, encoding='utf-8')
     if 'Alpha' not in version and 'RC' not in version:
-        feed = src.parents[1] / 'update.json'
-        feed.write_text(update_json(version, version_code), encoding='utf-8')
+        (public / 'update.json').write_text(data, encoding='utf-8')
     print('Module package:', output)
 
 

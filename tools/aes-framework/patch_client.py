@@ -56,32 +56,16 @@ INTERCEPTOR = 'Lcom/miui/contentcatcher/Interceptor;'
 PRESS = '(Landroid/graphics/PointF;Landroid/graphics/PointF;Landroid/view/View;)Z'
 
 
-def patch_compose_groups(interceptor):
-    text = interceptor.read_text()
-    # The walkers' obfuscated signatures vary by OS/AES version. OS2 changed
-    # HashMap to Map and added a trailing Size to the recursive ViewGroup walk.
-    walkers = re.compile(
-        r'(?ms)^\.method [^\n]+\(Landroid/view/View;(?:'
-        r'Landroid/graphics/PointF;Landroid/graphics/PointF;Ljava/util/ArrayList;'
-        r'Ljava/util/(?:HashMap|Map);|'
-        r'Ljava/util/ArrayList;I(?:Landroid/util/Size;)?'
-        r')\)V\n.*?^\.end method')
-    patched = 0
-    def rewrite(match):
-        nonlocal patched
-        body = match.group(0)
-        group = re.search(r'^    instance-of (v[0-9]+), (v[0-9]+|p1), Landroid/view/ViewGroup;$', body, re.MULTILINE)
-        if group is None:
-            return body # The leaf fetcher has the same short signature but never walks children.
-        target, view = group.groups()
-        patched += 1
-        return body[:group.start()] + (
-            f'    invoke-static {{{view}}}, Lcom/taplus/inject/PickedMedia;->shouldHandleAsViewGroup(Landroid/view/View;)Z\n'
-            f'    move-result {target}') + body[group.end():]
-    text = walkers.sub(rewrite, text)
-    if patched != 2:
-        raise ValueError(f'Expected two content walkers, found {patched}')
-    interceptor.write_text(text)
+def patch_press_roots(text, expected):
+    # Keep the event's root in place; validate its window instead of requiring the main decor.
+    pattern = (r'(->getDecorView\(\)Landroid/view/View;\n\n    move-result-object (\w+)\n\n)'
+               r'    if-ne (\w+), \2, (:cond_\w+)')
+    patched, count = re.subn(pattern, r'\1    invoke-static {\2, \3}, Lcom/taplus/inject/PickedMedia;'
+                             r'->isPressRoot(Landroid/view/View;Landroid/view/View;)Z\n'
+                             r'    move-result \2\n    if-eqz \2, \4', text)
+    if count != expected:
+        raise ValueError(f'Expected {expected} AES press window checks, found {count}')
+    return patched
 
 
 def patch(root, suppress_app_hold=False):
@@ -139,8 +123,6 @@ def patch(root, suppress_app_hold=False):
     one(listener.read_text(), r'^\.method public final ' + re.escape(method + signature) + '$', 'listener method')
     load = one(body, rf'iget-object {receiver}, p0, {INTERCEPTOR}->[\w$]+:{re.escape(listener_type)}\n\n'
                rf'    if-eqz {receiver}, (:cond_\w+)', 'listener load')
-    touch = call[0] if original else '    invoke-static {p1}, Landroid/view/MotionEvent;->obtain(Landroid/view/MotionEvent;)Landroid/view/MotionEvent;'
-    body = replace_once(body, touch, '    invoke-static {p1}, Lcom/taplus/inject/PickedMedia;->touch(Landroid/view/MotionEvent;)V\n' + touch)
     if suppress_app_hold:
         if original:
             body = replace_once(body, '.locals 1', '.locals 2')
@@ -155,7 +137,10 @@ def patch(root, suppress_app_hold=False):
     invoke-static {{{context}, p1, p2, {receiver}}}, Lcom/taplus/inject/ClientHealth;->gateAppHold(Landroid/app/Activity;Landroid/view/MotionEvent;Landroid/view/View;Z)Z
     move-result {receiver}
     if-nez {receiver}, {skip}''')
+    listener.write_text(patch_press_roots(listener.read_text(), 2))
     patch_hold(root, listener, listener_type, press[1], legacy, suppress_app_hold)
+    end = text.index('.end method', press.end())
+    text = text[:press.end()] + patch_press_roots(text[press.end():end], 1) + text[end:]
     start = body.index('\n', body.index('    .locals ')) + 1
     body = body[:start] + f'''
     iget-object v0, p0, {activity}
@@ -167,24 +152,10 @@ def patch(root, suppress_app_hold=False):
     :taplus_native_hold_enabled
 ''' + body[start:]
     text = replace_once(text, dispatch[0], body)
-    text = replace_once(text, press[0], press[0] + '''
-    move-object/from16 v1, p1
-    invoke-static/range {p1 .. p3}, Lcom/taplus/inject/PickedMedia;->selectTouchPoint(Landroid/graphics/PointF;Landroid/graphics/PointF;Landroid/view/View;)Landroid/graphics/PointF;
-    move-result-object v0
-    if-nez v0, :taplus_hold_selected
-    const/4 v0, 0x0
-    return v0
-    :taplus_hold_selected
-    if-eq v0, v1, :taplus_touch_order_ready
-    move-object/from16 p2, v1
-    :taplus_touch_order_ready
-    move-object/from16 p1, v0
-''')
     if not legacy:
         gesture = '    move-object/from16 v8, p1\n\n    move-object/from16 v2, p3'
         text = replace_once(text, gesture, '    invoke-static {}, Lcom/taplus/inject/PickedMedia;->longPress()V\n' + gesture)
     interceptor.write_text(text)
-    patch_compose_groups(interceptor)
     add_health(interceptor, activity)
 
     # Follow the selected Bundle into its submitter; reuse the paired View read.
@@ -192,6 +163,32 @@ def patch(root, suppress_app_hold=False):
                    r'iget-object v1, v3, (L[\w$/]+;)->[\w$]+:Landroid/os/Bundle;\s+(?:\.line \d+\s+)?'
                    r'(    invoke-virtual \{v0, v1\}, (\1->[\w$]+\(Landroid/os/Bundle;\)V))$', 'selected submission')
     submit = selected[4]
+    # Only supplement an empty OEM result list, after WebView/SurfaceView dispatch.
+    # Feed the pair back through the same EditText check and submitter as native hits.
+    loop = one(text, r'^    invoke-virtual \{v0\}, Ljava/util/ArrayList;->size\(\)I\n\n'
+               r'    move-result v1\n\n    (?:move v2, v10|const/4 v2, 0x0)\n\n    :goto_\w+\n'
+               r'    if-ge v2, v1, :cond_\w+\n\n(?:    \.line \d+\n)?'
+               r'    invoke-virtual \{v0, v2\}, Ljava/util/ArrayList;->get\(I\)Ljava/lang/Object;\n\n'
+               rf'    move-result-object v3\n\n    check-cast v3, {re.escape(selected[2])}$', 'pick results')[0]
+    edit(interceptor, loop, f"""    invoke-virtual {{v0}}, Ljava/util/ArrayList;->isEmpty()Z
+    move-result v1
+    if-eqz v1, :taplus_results
+    iget-object v1, v7, {activity}
+    move-object/from16 v2, p3
+    move-object/from16 v3, p1
+    move-object/from16 v4, p2
+    invoke-static {{v1, v2, v3, v4}}, Lcom/taplus/inject/PressSelection;->fallback(Landroid/app/Activity;Landroid/view/View;Landroid/graphics/PointF;Landroid/graphics/PointF;)Landroid/util/Pair;
+    move-result-object v1
+    if-eqz v1, :taplus_results
+    iget-object v2, v1, Landroid/util/Pair;->first:Ljava/lang/Object;
+    check-cast v2, Landroid/view/View;
+    iget-object v3, v1, Landroid/util/Pair;->second:Ljava/lang/Object;
+    check-cast v3, Landroid/os/Bundle;
+    new-instance v1, {selected[2]}
+    invoke-direct {{v1, v2, v3}}, {selected[2]}-><init>(Landroid/view/View;Landroid/os/Bundle;)V
+    invoke-virtual {{v0, v1}}, Ljava/util/ArrayList;->add(Ljava/lang/Object;)Z
+    :taplus_results
+""" + loop)
     view = one(text, rf'^    iget-object v4, v3, {re.escape(selected[2])}->[\w$]+:Landroid/view/View;$', 'selected view')[0]
     edit(interceptor, selected[3], view + f'''
     iget-object v5, v7, {activity}
@@ -216,57 +213,15 @@ def patch(root, suppress_app_hold=False):
     invoke-static {{v8, p1, {bundle}}}, Lcom/taplus/inject/PickedMedia;->fromSource(Landroid/app/Activity;Ljava/lang/String;Landroid/os/Bundle;)V
 
 ''' + anchor)
-    if legacy:
-        patch_legacy_results(interceptor, leaf[0], activity, submit)
-        return
-    self_draw_client = 'const-string v14, "isPureColor"' in text
-    if self_draw_client:
-        self_draw = '''    if-nez v0, :cond_6
-
-    goto :goto_1
-
-    :cond_6
-    invoke-virtual {v0, v14}, Landroid/os/Bundle;->getBoolean(Ljava/lang/String;)Z'''
-        if surface_client:
-            self_draw = self_draw.replace(':cond_6', ':cond_7')
-        edit(interceptor, self_draw, f'''    iget-object v1, v7, {activity}
-    invoke-static {{v1, v8, v0}}, Lcom/taplus/inject/PickedMedia;->attachmentResult(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;)Landroid/os/Bundle;
-    move-result-object v0
-
-''' + self_draw)
-    edit(interceptor, leaf[0], leaf[0].replace('.locals 6', '.locals 7') + f'''
-
-    iget-object v6, p0, {activity}''')
-    leaf_result = '''    :goto_0
-    if-eqz p0, :cond_3
-
-    const-string p3, "isPureColor"'''
-    edit(interceptor, leaf_result, '''    :goto_0
-    invoke-static {v6, p1, p0}, Lcom/taplus/inject/PickedMedia;->attachmentResult(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;)Landroid/os/Bundle;
-    move-result-object p0
-
-    if-eqz p0, :cond_3
-
-    const-string p3, "isPureColor"''')
     if surface_client:
         patch_surface_results(root, interceptor, activity, submit)
-    elif not self_draw_client:
-        hit = '''    :goto_1
-    if-eqz v0, :cond_7
-
-    const-string v1, "isPureColor"'''
-        edit(interceptor, hit, f'''    :goto_1
-    iget-object v1, v7, {activity}
-    invoke-static {{v1, p1, v0}}, Lcom/taplus/inject/PickedMedia;->attachmentResult(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;)Landroid/os/Bundle;
-    move-result-object v0
-
-    if-eqz v0, :cond_7
-
-    const-string v1, "isPureColor"''')
-        pure = f'    invoke-virtual {{v2, v1}}, {submit}'
-        edit(interceptor, pure, f'''    iget-object v3, v7, {activity}
-    invoke-static {{v3, p1, v0, v1, v7}}, Lcom/taplus/inject/PickedMedia;->fromView(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;Landroid/os/Bundle;Ljava/lang/Object;)V
-''' + pure)
+    elif legacy or 'const-string v14, "isPureColor"' not in text:
+        # Pair the OEM pure-colour screenshot with its original result.
+        ctx, result, screenshot = ('v5', 'v1', 'v0') if legacy else ('v3', 'v0', 'v1')
+        pure = f'    invoke-virtual {{v2, {screenshot}}}, {submit}'
+        edit(interceptor, pure, f"""    iget-object {ctx}, v7, {activity}
+    invoke-static {{{ctx}, p1, {result}, {screenshot}, v7}}, Lcom/taplus/inject/PickedMedia;->fromView(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;Landroid/os/Bundle;Ljava/lang/Object;)V
+""" + pure)
 
 
 def patch_hold(root, listener, kind, press, legacy, suppress):
@@ -333,16 +288,6 @@ def patch_hold(root, listener, kind, press, legacy, suppress):
 
 def patch_surface_results(root, interceptor, activity, submit):
     # AES 5.2.1 keeps the selected result, screenshot and async PixelCopy paths separate.
-    hit = '''    :goto_4
-    if-eqz v0, :cond_12
-
-    invoke-virtual {v0, v14}, Landroid/os/Bundle;->getBoolean(Ljava/lang/String;)Z'''
-    edit(interceptor, hit, hit.replace('    if-eqz', f'''    iget-object v1, v7, {activity}
-    invoke-static {{v1, v8, v0}}, Lcom/taplus/inject/PickedMedia;->attachmentResult(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;)Landroid/os/Bundle;
-    move-result-object v0
-
-    if-eqz''', 1))
-
     # Give the pure-colour screenshot the same pick ID as its selected View result.
     signature = '(Landroid/graphics/PointF;Landroid/graphics/PointF;Ljava/util/HashMap;)V'
     extended = signature.replace(')V', 'Landroid/view/View;Landroid/os/Bundle;)V')
@@ -391,42 +336,6 @@ def patch_surface_results(root, interceptor, activity, submit):
     invoke-static {{v8, v6, v3, v7}}, Lcom/taplus/inject/PickedMedia;->fromView(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;Ljava/lang/Object;)V
     :taplus_surface_result
 ''' + result)
-
-
-def patch_legacy_results(interceptor, leaf, activity, submit):
-    edit(interceptor, leaf, leaf.replace('.locals 10', '.locals 11'))
-    edit(interceptor, '''    const-string v0, "Interceptor_Catcher"
-
-    if-nez p1, :cond_0
-
-    const-string p0, "view is null"''', f'''    iget-object v10, p0, {activity}
-
-    const-string v0, "Interceptor_Catcher"
-
-    if-nez p1, :cond_0
-
-    const-string p0, "view is null"''')
-    leaf_result = '''    :goto_0
-    if-eqz v2, :cond_3
-
-    const-string p0, "isPureColor"'''
-    edit(interceptor, leaf_result, leaf_result.replace('    if-eqz', '''    invoke-static {v10, p1, v2}, Lcom/taplus/inject/PickedMedia;->attachmentResult(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;)Landroid/os/Bundle;
-    move-result-object v2
-
-    if-eqz''', 1))
-    hit = '''    :goto_1
-    if-eqz v1, :cond_7
-
-    const-string v0, "isPureColor"'''
-    edit(interceptor, hit, hit.replace('    if-eqz', f'''    iget-object v0, v7, {activity}
-    invoke-static {{v0, p1, v1}}, Lcom/taplus/inject/PickedMedia;->attachmentResult(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;)Landroid/os/Bundle;
-    move-result-object v1
-
-    if-eqz''', 1))
-    pure = '    invoke-virtual {v2, v0}, ' + submit
-    edit(interceptor, pure, f'''    iget-object v5, v7, {activity}
-    invoke-static {{v5, p1, v1, v0, v7}}, Lcom/taplus/inject/PickedMedia;->fromView(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;Landroid/os/Bundle;Ljava/lang/Object;)V
-''' + pure)
 
 
 if __name__ == '__main__':

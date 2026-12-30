@@ -6,6 +6,8 @@ APK=$(realpath "${1:?用法: bash tools/aes-framework/build.sh <对应的传送�
 AAPT2=${AAPT2:-/opt/aapt2-arm64/aapt2}
 badging=$("$AAPT2" dump badging "$APK")
 version=$(sed -n "s/^package: name='io.github.peacegm365.TaplusEnhance' .*versionName='\([^']*\)'.*/\1/p" <<< "$badging")
+apk_code=$(sed -n "s/^package: .*versionCode='\([0-9]*\)'.*/\1/p" <<< "$badging")
+[[ $apk_code =~ ^[1-9][0-9]*$ ]] || { echo '无法读取 APK versionCode' >&2; exit 1; }
 if [[ ! $version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)((Alpha|RC)([0-9]+)|fix)?$ ]]; then
     echo "无法从传送门 APK 读取有效版本：$APK" >&2
     exit 1
@@ -36,6 +38,7 @@ mkdir -p "$runtime/bin" "$runtime/lib/aarch64-linux-gnu"
 py=$(readlink -f "$(command -v python3)")
 cp "$py" "$runtime/bin/python3"
 cp -L /bin/sh /usr/bin/env "$runtime/bin/"
+cp "$(dirname "$D8")/apksigner.jar" "$runtime/"
 cp -rL "$(python3 -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" "$runtime/lib/"
 # Keep the ELF interpreter at its native absolute path inside the chroot.
 cp -L /lib/ld-linux-aarch64.so.1 "$runtime/lib/"
@@ -47,12 +50,12 @@ sed "s/return \"0\.4\.113\";/return \"$version\";/" \
     "$SRC/interceptor/com/taplus/inject/ClientHealth.java" > "$WORK/ClientHealth.java"
 "$JAVA/bin/javac" --release 8 -classpath "$SDK" -d "$WORK/classes" \
     "$ROOT"/tools/aes/src/dev/dragshare/catcher/*.java \
-    "$ROOT"/app/src/main/java/com/taplus/inject/{FrameEncoder,AnimatedGif}.java \
-    "$ROOT/app/src/main/java/com/taplus/inject/GuideAsset.java" \
-    "$ROOT/app/src/main/java/com/taplus/inject/ImageFormat.java" \
-    "$ROOT/app/src/main/java/com/taplus/inject/MotionPhoto.java" \
+    "$ROOT"/TaplusEnhance-mian/app/src/main/java/com/taplus/inject/{FrameEncoder,AnimatedGif}.java \
+    "$ROOT/TaplusEnhance-mian/app/src/main/java/com/taplus/inject/GuideAsset.java" \
+    "$ROOT/TaplusEnhance-mian/app/src/main/java/com/taplus/inject/ImageFormat.java" \
+    "$ROOT/TaplusEnhance-mian/app/src/main/java/com/taplus/inject/MotionPhoto.java" \
     "$SRC"/interceptor/com/taplus/inject/{AnimatedViewRecorder,BallTouch,CaptureDispatcher,LayoutCapture,LottieRaster,PickedMedia,PressSelection}.java \
     "$WORK/ClientHealth.java"
 "$JAVA/bin/jar" cf "$WORK/client-classes.jar" -C "$WORK/classes" com/taplus/inject -C "$WORK/classes" dev/dragshare/catcher
 "$JAVA/bin/java" -cp "$D8" com.android.tools.r8.D8 --min-api 29 --output "$WORK/dex" "$WORK/client-classes.jar"
-python3 "$SRC/package_module.py" "$WORK/runtime.tar.gz" "$APKTOOL" "$WORK/dex/classes.dex" "$OUT" "$version" "$version_code"
+python3 "$SRC/package_module.py" "$WORK/runtime.tar.gz" "$APKTOOL" "$WORK/dex/classes.dex" "$OUT" "$version" "$version_code" "$apk_code"

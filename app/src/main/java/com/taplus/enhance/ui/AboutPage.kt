@@ -39,7 +39,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -79,7 +78,8 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 internal class AboutPage(private val activity: Activity) {
     private val appName = hostView<TextView>("tv_app_name").text.toString()
     private val version = hostView<TextView>("tv_version").text.toString()
-    private val icon = requireNotNull(hostView<ImageView>("icon").drawable).let { drawable ->
+    private val icon by lazy {
+        val drawable = requireNotNull(hostView<ImageView>("icon").drawable)
         val size = (88 * activity.resources.displayMetrics.density).toInt().coerceAtLeast(1)
         drawable.toBitmap(size, size).asImageBitmap()
     }
@@ -125,7 +125,7 @@ internal class AboutPage(private val activity: Activity) {
                             if (activity.intent.getBooleanExtra(UpdateMonitor.EXTRA_PAGE, false)) {
                                 UpdateContent(activity, icon)
                             } else {
-                                AboutContent(icon, appName, version, playing,
+                                AboutContent(appName, version, playing,
                                     onBack = activity::finish, onOpenUrl = ::openUrl,
                                     onUpdates = { activity.startActivity(UpdateMonitor.pageIntent(activity)) })
                             }
@@ -200,14 +200,26 @@ internal class AboutPage(private val activity: Activity) {
 }
 
 @Composable
+internal fun rememberModuleIcon(): androidx.compose.ui.graphics.ImageBitmap {
+    val resources = LocalContext.current.resources
+    // Resolve the vector gradients against the module APK, not the host theme.
+    return remember(resources) { requireNotNull(resources.getDrawable(R.drawable.ic_module, null)).toBitmap().asImageBitmap() }
+}
+
+@Composable
+internal fun ModuleIcon(description: String, modifier: Modifier) {
+    Image(rememberModuleIcon(), description, modifier.clip(RoundedCornerShape(25)))
+}
+
+@Composable
 internal fun AboutContent(
-    icon: ImageBitmap,
     appName: String,
     version: String,
     playing: Boolean,
     onBack: () -> Unit,
     onOpenUrl: (String) -> Unit,
     onUpdates: () -> Unit,
+    projectActions: @Composable () -> Unit = {},
 ) {
     val context = LocalContext.current
     val current = remember(context) { UpdateMonitor.installedVersionCode(context) }
@@ -267,13 +279,7 @@ internal fun AboutContent(
                             .padding(top = 52.dp, bottom = 64.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Image(icon, contentDescription = null,
-                            modifier = Modifier.size(88.dp).clip(RoundedCornerShape(22.dp)).graphicsLayer {
-                                val progress = ((scrollProgress.value - 0.35f) / 0.15f).coerceIn(0f, 1f)
-                                alpha = 1f - progress
-                                scaleX = 1f - progress * 0.05f
-                                scaleY = scaleX
-                            })
+                        ModuleIcon(appName, Modifier.size(88.dp))
                         Text(appName, fontSize = 35.sp, fontWeight = FontWeight.Bold,
                             color = MiuixTheme.colorScheme.onBackground,
                             modifier = Modifier.padding(top = 12.dp, bottom = 5.dp).graphicsLayer {
@@ -297,7 +303,7 @@ internal fun AboutContent(
                 }
                 item(key = "project") {
                     Column(Modifier.fillMaxWidth()) {
-                        val titleMargin = PaddingValues(start = 16.dp, top = 20.dp, end = 16.dp, bottom = 8.dp)
+                        val titleMargin = PaddingValues(start = 28.dp, top = 20.dp, end = 16.dp, bottom = 8.dp)
                         SmallTitle(text = "关于项目", insideMargin = titleMargin)
                         PortalPageCard(backdrop, Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
                             BasicComponent(
@@ -305,6 +311,7 @@ internal fun AboutContent(
                                 summary = "github.com/peacegm365/TaplusEnhance",
                                 onClick = { onOpenUrl("https://github.com/peacegm365/TaplusEnhance") },
                             )
+                            projectActions()
                         }
                         SmallTitle(text = stringResource(R.string.about_open_source_licenses), insideMargin = titleMargin)
                         PortalPageCard(backdrop, Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {

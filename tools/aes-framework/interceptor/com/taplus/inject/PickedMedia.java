@@ -31,13 +31,21 @@ import java.io.File;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import dev.dragshare.catcher.Bridge;
+import dev.dragshare.catcher.CaptureRules;
+import dev.dragshare.catcher.DrawnContent;
+import dev.dragshare.catcher.MediaCache;
 
 /** Works only on the media source supplied by the native selection. */
 public final class PickedMedia {
@@ -74,10 +82,6 @@ public final class PickedMedia {
     }
 
     // Stable signatures used by the installed AES client.
-    public static void touch(android.view.MotionEvent event) {
-        PressSelection.touch(event);
-    }
-
     public static void attachLayout(Object interceptor, Activity activity) {
         LayoutCapture.attach(activity, interceptor);
     }
@@ -86,8 +90,19 @@ public final class PickedMedia {
         return PressSelection.enabled(context);
     }
 
-    public static PointF selectTouchPoint(PointF first, PointF second, View root) {
-        return PressSelection.select(first, second, root);
+    // The gesture listener and the delayed pick must agree on the dispatched window.
+    public static boolean isPressRoot(View decor, View root) {
+        if (decor == null || root == null || !decor.isAttachedToWindow() || !root.isAttachedToWindow()
+                || !root.isShown() || root.getWindowVisibility() != View.VISIBLE
+                || !(root.getLayoutParams() instanceof WindowManager.LayoutParams)) return false;
+        WindowManager.LayoutParams params = (WindowManager.LayoutParams) root.getLayoutParams();
+        if ((params.flags & (WindowManager.LayoutParams.FLAG_SECURE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)) != 0)
+            return false;
+        if (root == decor) return true;
+        if (!(decor.getLayoutParams() instanceof WindowManager.LayoutParams) || params.token == null) return false;
+        WindowManager.LayoutParams main = (WindowManager.LayoutParams) decor.getLayoutParams();
+        return (main.flags & WindowManager.LayoutParams.FLAG_SECURE) == 0
+                && (params.token == main.token || params.token == decor.getWindowToken());
     }
 
     public static void longPress() {
@@ -113,12 +128,14 @@ public final class PickedMedia {
                 return;
             }
             if (result == null || result.containsKey(PICK_ID)) return;
+            PressSelection.selectDanmaku(activity, view, result, screenshot);
             // The interceptor dispatches this screenshot before the original result for the same view.
             String pick = mark(result);
             if (screenshot != null) screenshot.putString(PICK_ID, pick);
             // Snapshot the hit before the async export or a recycled list item can move it.
             Rect bounds = result.getParcelable("taplus_compose_rect", Rect.class);
             if (bounds == null) bounds = result.getParcelable("taplus_flutter_rect", Rect.class);
+            if (bounds == null) bounds = result.getParcelable("taplus_drawn_rect", Rect.class);
             if (bounds != null && !bounds.isEmpty()) {
                 result.putParcelable("view_rect", new Rect(bounds));
                 if (screenshot != null) screenshot.putParcelable("view_rect", new Rect(bounds));
@@ -131,26 +148,46 @@ public final class PickedMedia {
             }
             Context ctx = activity.getApplicationContext();
             Bitmap stockBitmap = result.getParcelable("viewBitmap", Bitmap.class);
-            boolean bitmap = stockBitmap != null || result.getInt("catchType", 0) == 2;
+            Uri local = result.getParcelable("taplus_compose_source", Uri.class);
+            result.remove("taplus_compose_source");
+            String vectorXml = result.getString("taplus_compose_vector");
+            result.remove("taplus_compose_vector");
+            Uri image = imageUri(result);
+            boolean bitmap = stockBitmap != null || result.getInt("catchType", 0) == 2 || image != null
+                    || view instanceof ImageView;
             boolean animated = isAnimatedView(view) || isAnimatedDrawable(view);
-            Uri image = parseUri(result.getString("imgUrl"));
             LayoutCapture.attach(activity, interceptor);
             LayoutCapture.publish(ctx, activity, view, pick, result, image, interceptor);
-            if (image != null && result.containsKey("taplus_compose_rect")) {
-                fromLayoutImage(ctx, activity, pick, image);
+            if (result.containsKey("taplus_drawn_rect")) {
+                if (stockBitmap != null) {
+                    int index = result.getInt("taplus_drawn_index", -1);
+                    java.util.List<DrawnContent.Part> parts = LayoutCapture.drawnParts(view);
+                    DrawnContent.Part part = index >= 0 && index < parts.size() ? parts.get(index) : null;
+                    if (part != null && part.text == null && bounds.equals(part.bounds)) {
+                        fromDrawnPart(ctx, pick, view, part, stockBitmap, true);
+                    } else fromDrawnImage(ctx, pick, stockBitmap);
+                }
                 return;
             }
+            if (result.containsKey("taplus_compose_rect") && (local != null || image != null || stockBitmap != null)) {
+                if (local != null || image != null) fromLayoutImage(ctx, activity, pick, local != null ? local : image);
+                else if (vectorXml != null) fromComposeVector(ctx, pick, vectorXml, stockBitmap);
+                else if (!result.getBoolean("taplus_compose_preview")) fromDrawnImage(ctx, pick, stockBitmap);
+                return;
+            }
+            if (!bitmap && (result.containsKey("taplus_flutter_rect") || result.containsKey("taplus_compose_rect"))) return;
             Drawable vector = vectorDrawable(view);
             Bitmap vectorPreview = vector == null ? null : renderDrawable(view, vector, true);
-            int vectorRes = vectorPreview == null ? 0 : vectorResourceId(view);
-            Uri bound = bitmap ? Bridge.selectedImageRequestUri(view) : null;
-            Uri request = bound != null ? bound : (bitmap ? nearbyImageRequest(view, new int[] {64}, 0) : null);
-            java.util.List<String> motionSources = Bridge.selectedMotionPhotoVideos(view);
+            int vectorRes = vectorPreview == null ? 0 : vectorResourceId((ImageView) view, vector);
+            Uri request = !bitmap ? null : vector != null ? Bridge.selectedImageRequestUri(view)
+                    : nearbyImageRequest(view, new int[] {64}, 0);
+            java.util.List<String> motionSources = bitmap ? Bridge.selectedMotionPhotoVideos(view)
+                    : java.util.Collections.emptyList();
             java.util.List<String> chatSources = motionSources.isEmpty()
-                    ? snapshotChatSources(ctx, view) : java.util.Collections.emptyList();
+                    ? snapshotChatSources(view) : java.util.Collections.emptyList();
             if (animated) notifyCapturing(ctx, pick);
             CaptureDispatcher.submit(ctx, pick, () -> {
-                if (vectorPreview == null || !publishVector(ctx, view.getResources(), pick, vectorRes, vectorPreview)) {
+                if (vectorPreview == null || !publishVector(ctx, view.getResources(), pick, vectorRes, vectorPreview, image, request, null)) {
                     Uri video = motionSources.isEmpty() ? selectedVideo(view, bitmap) : null;
                     captureView(ctx, view, pick, video, image, request, bitmap, animated, stockBitmap, chatSources, motionSources);
                 } else {
@@ -165,9 +202,23 @@ public final class PickedMedia {
     /** A Compose layout item already has its own bound request; don't search the host's neighbours. */
     static void fromLayoutImage(Context ctx, Activity activity, String pick, Uri image) {
         if (!allowed(activity) || image == null) return;
+        if ("android.resource".equals(image.getScheme())) {
+            if (!ctx.getPackageName().equals(image.getAuthority())) return;
+            try {
+                int id = Integer.parseInt(image.getLastPathSegment());
+                Drawable drawable = activity.getDrawable(id);
+                if (!(drawable instanceof VectorDrawable)) return;
+                Bitmap preview = renderDrawable(activity.getWindow().getDecorView(), drawable, true);
+                if (preview == null) return;
+                CaptureDispatcher.submit(ctx, pick, () -> {
+                    if (!publishVector(ctx, activity.getResources(), pick, id, preview, null, null, null)) finishCapturing(ctx, pick);
+                });
+            } catch (RuntimeException e) { logFailure(pick + " Compose vector", e); }
+            return;
+        }
         notifyCapturing(ctx, pick);
         CaptureDispatcher.submit(ctx, pick, () -> {
-            if (!captureUri(ctx, image, pick, true)) {
+            if (!captureSource(ctx, image, pick, true)) {
                 finishCapturing(ctx, pick);
                 Log.w(TAG, pick + " no usable Compose image original");
             }
@@ -186,20 +237,20 @@ public final class PickedMedia {
             Bitmap hostBitmap = stockBitmap != null ? stockBitmap
                     : (result == null ? null : result.getParcelable("viewBitmap", Bitmap.class));
             int catchType = result == null ? 0 : result.getInt("catchType", 0);
-            boolean bitmap = hostBitmap != null || catchType == 2 || image != null
-                    || view instanceof android.widget.ImageView;
+            Uri source = image != null ? image : imageUri(result);
+            boolean bitmap = hostBitmap != null || catchType == 2 || source != null || view instanceof ImageView;
             boolean animated = isAnimatedView(view) || isAnimatedDrawable(view);
-            Uri source = image != null ? image : (result == null ? null : parseUri(result.getString("imgUrl")));
             Drawable vector = vectorDrawable(view);
             Bitmap vectorPreview = vector == null ? null : renderDrawable(view, vector, true);
-            int vectorRes = vectorPreview == null ? 0 : vectorResourceId(view);
+            int vectorRes = vectorPreview == null ? 0 : vectorResourceId((ImageView) view, vector);
             Bitmap fallback = vector == null ? layoutDrawableBitmap(view, animated, hostBitmap) : hostBitmap;
             String guide = GuideAsset.find(view);
-            Uri bound = bitmap ? Bridge.selectedImageRequestUri(view) : null;
-            Uri request = bound != null ? bound : (bitmap ? nearbyImageRequest(view, new int[] {64}, 0) : null);
-            java.util.List<String> motionSources = Bridge.selectedMotionPhotoVideos(view);
+            Uri request = !bitmap ? null : vector != null ? Bridge.selectedImageRequestUri(view)
+                    : nearbyImageRequest(view, new int[] {64}, 0);
+            java.util.List<String> motionSources = bitmap ? Bridge.selectedMotionPhotoVideos(view)
+                    : java.util.Collections.emptyList();
             java.util.List<String> chatSources = motionSources.isEmpty()
-                    ? snapshotChatSources(ctx, view) : java.util.Collections.emptyList();
+                    ? snapshotChatSources(view) : java.util.Collections.emptyList();
             if (animated) notifyCapturing(ctx, pick);
             CaptureDispatcher.submit(ctx, pick, () -> {
                 if (guide != null) {
@@ -209,7 +260,7 @@ public final class PickedMedia {
                         logFailure(pick + " open guide animation", e);
                     }
                 }
-                if (vectorPreview != null && publishVector(ctx, view.getResources(), pick, vectorRes, vectorPreview)) {
+                if (vectorPreview != null && publishVector(ctx, view.getResources(), pick, vectorRes, vectorPreview, source, request, null)) {
                     finishCapturing(ctx, pick);
                     return;
                 }
@@ -221,26 +272,226 @@ public final class PickedMedia {
         }
     }
 
-    /** Virtual Compose nodes must reach the leaf fetch path. */
-    public static boolean shouldHandleAsViewGroup(View view) {
-        if (!(view instanceof ViewGroup)) return false;
-        try {
-            if (Bridge.isFlutterHost(view)) return false;
-            if (!Bridge.isComposeHost(view)) return true;
-            return Bridge.walkComposeChildren((ViewGroup) view, PressSelection.current());
-        } catch (RuntimeException | LinkageError failure) {
-            logFailure("group classification", failure);
-            return true;
-        }
+    static void fromComposeVector(Context ctx, String pick, String xml, Bitmap preview) {
+        if (preview == null) return;
+        CaptureDispatcher.submit(ctx, pick, () -> {
+            if (!publishVector(ctx, ctx.getResources(), pick, 0, preview, null, null, xml)) finishCapturing(ctx, pick);
+        });
     }
 
-    public static Bundle attachmentResult(Activity activity, View view, Bundle stock) {
-        if (stock != null && !stock.isEmpty() && !Bridge.isComposeHost(view) && !Bridge.isFlutterHost(view)) return stock;
+    static void fromDrawnImage(Context ctx, String pick, Bitmap bitmap) {
+        if (bitmap == null) return;
+        CaptureDispatcher.submit(ctx, pick, () -> {
+            if (!publishStockBitmap(ctx, pick, bitmap)) finishCapturing(ctx, pick);
+        });
+    }
+
+    static void fromDrawnPart(Context ctx, String pick, View host, DrawnContent.Part part,
+                              Bitmap bitmap, boolean sameImage) {
+        java.util.List<String> sources = new java.util.ArrayList<>();
+        boolean virtualImages = drawnSources(host, part.bounds, sources);
+        if (!sources.isEmpty()) notifyCapturing(ctx, pick);
+        CaptureDispatcher.submit(ctx, pick, () -> {
+            if (!sources.isEmpty() && captureBoundImage(ctx, host, pick, sources, false)) {
+                Log.i(TAG, pick + " drawn original captured");
+                return;
+            }
+            // Never substitute a recording for an original from a virtual image receiver.
+            if (!virtualImages && bitmap != null && frameCaptureEnabled(ctx)) {
+                byte[] gif = recordDrawn(ctx, pick, host, part, bitmap);
+                if (gif != null && publishAnimation(ctx, pick, null, gif)) return;
+            }
+            if (!sameImage || bitmap == null || !publishStockBitmap(ctx, pick, bitmap)) finishCapturing(ctx, pick);
+        });
+    }
+
+    // A virtual row may subclass the rendering host without declaring any renderer fields itself.
+    private static boolean drawnSources(View host, Rect bounds, java.util.List<String> urls) {
+        if (!(host instanceof ViewGroup) || ((ViewGroup) host).getChildCount() != 0) return false;
+        boolean rendererFound = false;
         try {
-            if (view == null || !allowed(activity)) return stock;
-            Bundle semanticContent = semanticContentAtTouch(activity, view);
-            if (semanticContent != null) return semanticContent;
-            if (stock != null && !stock.isEmpty()) return stock;
+            ClassLoader loader = host.getClass().getClassLoader();
+            Class<?> animation = Class.forName("com.facebook.fresco.animation.drawable.AnimatedDrawable2", false, loader);
+            int[] origin = new int[2];
+            host.getLocationOnScreen(origin);
+            Rect local = new Rect(bounds);
+            local.offset(host.getScrollX() - origin[0], host.getScrollY() - origin[1]);
+            Object selected = null;
+            for (Class<?> owner = host.getClass(); owner != null && owner.getClassLoader() != View.class.getClassLoader();
+                    owner = owner.getSuperclass()) {
+                for (Field field : owner.getDeclaredFields()) {
+                    if (Modifier.isStatic(field.getModifiers()) || field.getType().getClassLoader() != owner.getClassLoader()) continue;
+                    java.util.Map<?, ?> nodes = drawingNodes(host, field);
+                    if (nodes == null || nodes.size() > 128) continue;
+                    rendererFound = true;
+                    for (Object node : nodes.values()) {
+                        if (!(node instanceof Drawable.Callback) || node instanceof View) continue;
+                        Object delegate = boundField(node, "delegate");
+                        if (delegate == null || !matchesDrawnBounds(node, local)) continue;
+                        Object receiver = animationReceiver(delegate, animation);
+                        if (receiver == null) continue;
+                        if (selected != null && selected != receiver) return true;
+                        selected = receiver;
+                    }
+                }
+            }
+            if (selected != null) {
+                for (Field field : selected.getClass().getDeclaredFields()) {
+                    if (Modifier.isStatic(field.getModifiers()) || field.getType() != String.class) continue;
+                    field.setAccessible(true);
+                    String value = (String) field.get(selected);
+                    if (value == null || value.length() > 32768) continue;
+                    for (String url : value.split("[|]", 4)) {
+                        if (urls.size() == 2) break;
+                        if (url.startsWith("https://") || url.startsWith("http://")) appendChatUrl(url, urls);
+                    }
+                }
+            }
+            Log.i(TAG, "drawn host=" + host.getClass().getName() + " renderer=" + rendererFound
+                    + " receiver=" + (selected != null) + " sources=" + urls.size());
+        } catch (ClassNotFoundException absent) {
+            return false;
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+            urls.clear();
+            logFailure("drawn image binding", error);
+        }
+        return rendererFound;
+    }
+
+    private static java.util.Map<?, ?> drawingNodes(View host, Field field) throws IllegalAccessException {
+        Field map = null;
+        boolean matrix = false;
+        for (Field member : field.getType().getDeclaredFields()) {
+            if (Modifier.isStatic(member.getModifiers())) continue;
+            if (java.util.Map.class.isAssignableFrom(member.getType())) map = member;
+            if (member.getType() == android.graphics.Matrix.class) matrix = true;
+        }
+        if (map == null || !matrix) return null;
+        field.setAccessible(true);
+        Object renderer = field.get(host);
+        map.setAccessible(true);
+        return renderer == null ? null : (java.util.Map<?, ?>) map.get(renderer);
+    }
+
+    private static Object animationReceiver(Object delegate, Class<?> animation) throws IllegalAccessException {
+        for (Field link : delegate.getClass().getDeclaredFields()) {
+            if (Modifier.isStatic(link.getModifiers()) || link.getType().getClassLoader() != delegate.getClass().getClassLoader()) continue;
+            for (Field image : link.getType().getDeclaredFields()) {
+                if (Modifier.isStatic(image.getModifiers()) || !animation.isAssignableFrom(image.getType())) continue;
+                link.setAccessible(true);
+                Object receiver = link.get(delegate);
+                image.setAccessible(true);
+                if (receiver != null && image.get(receiver) != null) return receiver;
+            }
+        }
+        return null;
+    }
+
+    private static boolean matchesDrawnBounds(Object node, Rect target) throws IllegalAccessException {
+        android.graphics.Matrix transform = null;
+        Rect bounds = null;
+        for (Field field : node.getClass().getFields()) {
+            if (Modifier.isStatic(field.getModifiers())) continue;
+            if (field.getType() == android.graphics.Matrix.class && Modifier.isFinal(field.getModifiers())) {
+                transform = (android.graphics.Matrix) field.get(node);
+            } else if (field.getType() == Rect.class) {
+                Rect rect = (Rect) field.get(node);
+                if (rect != null && !rect.isEmpty()) {
+                    if (bounds != null && !bounds.equals(rect)) return false;
+                    bounds = rect;
+                }
+            }
+        }
+        if (bounds == null) return false;
+        android.graphics.RectF mapped = new android.graphics.RectF(bounds);
+        if (transform != null) transform.mapRect(mapped);
+        // Fit-center can leave padding on one axis. Require both centers and one full dimension.
+        return Math.abs(mapped.centerX() - target.exactCenterX()) <= 2
+                && Math.abs(mapped.centerY() - target.exactCenterY()) <= 2
+                && target.width() <= mapped.width() + 4 && target.height() <= mapped.height() + 4
+                && (Math.abs(mapped.width() - target.width()) <= 4 || Math.abs(mapped.height() - target.height()) <= 4);
+    }
+
+    private static boolean frameCaptureEnabled(Context ctx) {
+        return "true".equals(android.provider.Settings.Global.getString(ctx.getContentResolver(),
+                "taplus_enh_aes_sticker_frame_capture"));
+    }
+
+    private static byte[] recordDrawn(Context ctx, String pick, View host, DrawnContent.Part part, Bitmap first) {
+        Handler handler = host.getHandler();
+        if (handler == null) return null;
+        float scale = Math.min(1f, 384f / Math.max(first.getWidth(), first.getHeight()));
+        int width = Math.max(1, Math.round(first.getWidth() * scale));
+        int height = Math.max(1, Math.round(first.getHeight() * scale));
+        int[][] frames = new int[64][];
+        long[] times = new long[frames.length];
+        int count = 0, changes = 0, lastChange = 0;
+        Bitmap frame = first;
+        long start = android.os.SystemClock.uptimeMillis();
+        try {
+            while (true) {
+                long elapsed = android.os.SystemClock.uptimeMillis() - start;
+                int[] pixels = frames[0];
+                if (count == 0 || frame != first) {
+                    Bitmap scaled = Bitmap.createScaledBitmap(frame, width, height, true);
+                    pixels = new int[width * height];
+                    scaled.getPixels(pixels, 0, width, 0, 0, width, height);
+                    if (scaled != frame) scaled.recycle();
+                }
+                if (count > 0 && !Arrays.equals(frames[count - 1], pixels)) {
+                    lastChange = count;
+                    if (++changes == 1) notifyCapturing(ctx, pick);
+                }
+                frames[count] = pixels;
+                times[count++] = elapsed;
+                // A single transition can be a placeholder replaced by a still image.
+                if (changes == 0 && elapsed >= 360) return null;
+                if (count == frames.length || elapsed >= 4000) break;
+                FutureTask<Bitmap> next = new FutureTask<>(() -> {
+                    if (!host.isAttachedToWindow()) return null;
+                    DrawnContent.Part current = part.frameIn(LayoutCapture.drawnParts(host));
+                    if (current == null) return null;
+                    return part.sameImage(current) ? first : current.bitmap();
+                });
+                if (!handler.postDelayed(next, 60)) return null;
+                frame = next.get(500, TimeUnit.MILLISECONDS);
+                if (frame == null) return null;
+            }
+            if (changes < 2) return null;
+            // A paused host repeats the final bitmap. Do not encode the pause as a multi-second delay.
+            if (times[count - 1] - times[lastChange] > 500) count = lastChange + 1;
+            return AnimatedViewRecorder.encodeFrames(Arrays.copyOf(frames, count), times, width, height);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (Exception | LinkageError error) {
+            logFailure(pick + " record drawn image", error);
+        }
+        return null;
+    }
+
+    static Bundle attachmentResult(Activity activity, View view, PointF point, PointF other, android.graphics.Region area) {
+        try {
+            android.view.accessibility.AccessibilityNodeProvider flutter = CaptureRules.flutterProvider(view);
+            if (flutter != null || CaptureRules.isComposeHost(view)) {
+                return Bridge.extractSemanticContentAtPoint(activity, view, point.x, point.y, other, flutter);
+            }
+            DrawnContent.Part part = LayoutCapture.drawnHit(view, point, area);
+            if (part != null) {
+                Bundle hit = new Bundle();
+                if (part.text != null) {
+                    hit.putString("viewContent", part.text);
+                    hit.putInt("catchType", 1);
+                } else {
+                    Bitmap bitmap = part.bitmap();
+                    if (bitmap == null) return null;
+                    hit.putInt("taplus_drawn_index", part.index());
+                    hit.putParcelable("viewBitmap", bitmap);
+                    hit.putInt("catchType", 2);
+                }
+                hit.putParcelable("taplus_drawn_rect", part.bounds);
+                hit.putString("coordinate", (int) point.x + "-" + (int) point.y);
+                return hit;
+            }
             boolean video = videoUri(view) != null;
             if (!video && view instanceof android.view.TextureView && isWeChatPlayer(view)) {
                 android.view.TextureView texture = (android.view.TextureView) view;
@@ -258,12 +509,7 @@ public final class PickedMedia {
                     }
                 }
             }
-            if (!video && !Bridge.isSelectedWeChatAttachment(view)) {
-                if ("com.tencent.mm".equals(activity.getPackageName())) {
-                    Log.i(TAG, "WeChat view has no stock result: " + view.getClass().getName());
-                }
-                return stock;
-            }
+            if (!video && !Bridge.isSelectedWeChatAttachment(view)) return null;
             Log.i(TAG, "recognized " + (video ? "selected video" : "WeChat attachment") + " with no stock result");
             Bundle result = new Bundle();
             result.putInt("catchType", video ? 2 : 1);
@@ -271,13 +517,8 @@ public final class PickedMedia {
             return result;
         } catch (Exception | LinkageError e) {
             logFailure("recognize attachment", e);
-            return stock;
+            return null;
         }
-    }
-
-    private static Bundle semanticContentAtTouch(Activity activity, View view) {
-        PointF point = PressSelection.current();
-        return point == null ? null : Bridge.extractSemanticContentAtPoint(activity, view, point.x, point.y);
     }
 
     private static boolean isWeChatPlayer(View view) {
@@ -311,7 +552,7 @@ public final class PickedMedia {
         budget[0]--;
         try {
             Uri uri = Bridge.selectedImageRequestUri(view);
-            if (uri != null) return uri;
+            if (uri != null || (depth == 0 && isFrescoView(view))) return uri;
         } catch (Exception | LinkageError ignored) {
             // A view outside the image pipeline simply has no request.
         }
@@ -424,10 +665,9 @@ public final class PickedMedia {
                                     Uri request, boolean bitmap, boolean animated, Bitmap stockBitmap,
                                     java.util.List<String> chatSources, java.util.List<String> motionSources) {
         boolean found = captureViewSources(ctx, view, pick, video, image, request, bitmap, animated, stockBitmap, chatSources, motionSources);
-        if (!found && animated && isChatStickerView(ctx, view)
-                && "true".equals(android.provider.Settings.Global.getString(ctx.getContentResolver(),
-                    "taplus_enh_aes_sticker_frame_capture"))) {
-            found = publishAnimation(ctx, view, pick);
+        if (!found && animated && (isQqSticker(view) || (isFrescoView(view) && isAnimatedView(view)))
+                && frameCaptureEnabled(ctx)) {
+            found = publishAnimation(ctx, pick, view, null);
         }
         if (!found && stockBitmap != null && !stockBitmap.isRecycled()) {
             found = publishStockBitmap(ctx, pick, stockBitmap);
@@ -476,8 +716,8 @@ public final class PickedMedia {
                 return false;
             }
             if (video != null && captureSource(ctx, video, pick)) return true;
-            if ((isChatStickerView(ctx, view) || isDouyinFrescoView(ctx, view))
-                    && captureChatStickerOriginal(ctx, view, pick, chatSources)) return true;
+            if ((isQqSticker(view) || isFrescoView(view))
+                    && captureBoundImage(ctx, view, pick, chatSources, bitmap && !animated)) return true;
             Bundle source = Bridge.resolveSelectedFile(view);
             Log.i(TAG, pick + " file source=" + (source != null) + " attachment="
                     + (source != null && source.getBoolean("selectedAttachment")));
@@ -501,15 +741,15 @@ public final class PickedMedia {
             if (!java.util.Objects.equals(drawable, image) && captureSource(ctx, drawable, pick, bitmap && !animated)) return true;
             if (request != null && !request.equals(image) && !request.equals(drawable)
                     && captureSource(ctx, request, pick, bitmap && !animated)) return true;
-            Uri fallback = source == null ? null : parseUri(source.getString("imageUrl"));
+            Uri fallback = imageUri(source);
             if (fallback != null && !fallback.equals(image) && !fallback.equals(request)
                     && captureSource(ctx, fallback, pick, bitmap && !animated)) return true;
             java.util.List<String> candidates = mediaCandidatesOnUi(view);
             for (String candidate : candidates) {
                 if (captureSource(ctx, parseUri(candidate), pick)) return true;
             }
-            Log.i(TAG, pick + " source report view=" + view.getClass().getName() + " video=" + video
-                    + " image=" + image + " request=" + request + " candidates="
+            Log.i(TAG, pick + " source report view=" + view.getClass().getName() + " video=" + (video != null)
+                    + " image=" + (image != null) + " request=" + (request != null) + " candidates="
                     + candidates.size() + " animated=" + animated);
             Log.w(TAG, pick + " no usable original");
         } catch (Exception | LinkageError e) {
@@ -543,15 +783,31 @@ public final class PickedMedia {
         return rendered != null ? rendered : stockBitmap;
     }
 
-    private static int vectorResourceId(View view) {
+    private static int vectorResourceId(ImageView view, Drawable vector) {
         try {
-            // ImageView clears mResource when its drawable is replaced directly.
             java.lang.reflect.Field field = ImageView.class.getDeclaredField("mResource");
             field.setAccessible(true);
-            return field.getInt(view);
-        } catch (Exception | LinkageError ignored) {
-            return 0;
-        }
+            int id = field.getInt(view);
+            if (id != 0) return id;
+        } catch (Exception | LinkageError ignored) { }
+        // srcCompat can set the drawable directly. Never export a stale layout placeholder.
+        if (view.getId() == View.NO_ID || android.os.Build.VERSION.SDK_INT < 29) return 0;
+        int layout = view.getSourceLayoutResId();
+        Drawable.ConstantState state = vector.getConstantState();
+        if (layout == 0 || state == null) return 0;
+        try (android.content.res.XmlResourceParser xml = view.getResources().getLayout(layout)) {
+            while (xml.next() != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+                if (xml.getEventType() != org.xmlpull.v1.XmlPullParser.START_TAG
+                        || xml.getIdAttributeResourceValue(0) != view.getId()) continue;
+                for (int i = 0; i < xml.getAttributeCount(); i++) {
+                    String name = xml.getAttributeName(i);
+                    if (!"src".equals(name) && !"srcCompat".equals(name)) continue;
+                    int id = xml.getAttributeResourceValue(i, 0);
+                    if (id != 0 && view.getContext().getDrawable(id).getConstantState() == state) return id;
+                }
+            }
+        } catch (Exception | LinkageError ignored) { }
+        return 0;
     }
 
     /** Render the selected drawable, not its window or background. */
@@ -613,13 +869,22 @@ public final class PickedMedia {
 
     /** Keep the resource bytes and the high-resolution preview in separate transfer slots. */
     private static boolean publishVector(Context ctx, android.content.res.Resources resources, String pick,
-                                         int resourceId, Bitmap bitmap) {
+                                         int resourceId, Bitmap bitmap, Uri image, Uri bound, String generated) {
         File png = null;
         File xml = null;
         try {
+            if (captureSource(ctx, image, pick, true) || (bound != null && !bound.equals(image)
+                    && captureSource(ctx, bound, pick, true))) return true;
             png = File.createTempFile("taplus_vector_", ".png", ctx.getCacheDir());
             try (OutputStream out = new java.io.FileOutputStream(png)) {
                 if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) return false;
+            }
+            if (generated != null) {
+                xml = File.createTempFile("taplus_vector_", ".xml", ctx.getCacheDir());
+                try (OutputStream out = new java.io.FileOutputStream(xml)) {
+                    out.write(generated.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+                return publish(ctx, xml, pick, "Taplus_compose_vector.xml", null, "application/vnd.android.vector+xml", null, png);
             }
             if (resourceId != 0) {
                 try (android.content.res.XmlResourceParser parser = resources.getXml(resourceId)) {
@@ -645,7 +910,7 @@ public final class PickedMedia {
             logFailure(pick + " publish vector preview", e);
             return false;
         } finally {
-            bitmap.recycle();
+            if (generated == null) bitmap.recycle();
             if (png != null) png.delete();
             if (xml != null) xml.delete();
         }
@@ -767,38 +1032,58 @@ public final class PickedMedia {
         return null;
     }
 
-    private static java.util.List<String> snapshotChatSources(Context ctx, View view) {
-        if (!"com.ss.android.ugc.aweme".equals(ctx.getPackageName()) || !isChatStickerView(ctx, view))
-            return java.util.Collections.emptyList();
-        return douyinChatSources(view);
-    }
-
-    /** Read only this row's GifCellUI, while its binding still belongs to the selected view. */
-    static java.util.List<String> douyinChatSources(View selected) {
+    private static java.util.List<String> snapshotChatSources(View selected) {
+        if (!isFrescoView(selected) || !isAnimatedView(selected)) return java.util.Collections.emptyList();
         java.util.List<String> out = new java.util.ArrayList<>();
         View current = selected;
         for (int depth = 0; current != null && depth < 12; depth++) {
             Object holder = boundField(current.getLayoutParams(), "mViewHolder");
             if (holder != null) {
-                // CellComposeViewHolder.n is its cell UI list (Douyin 41.5.0).
-                Object cells = boundField(holder, "n");
-                if (!(cells instanceof Iterable)) return out;
-                int count = 0;
-                for (Object cell : (Iterable<?>) cells) {
-                    if (count++ >= 64) break;
-                    if (cell == null || !"com.ss.android.ugc.aweme.im.business.chat.msgcell.common.content.root.gif.GifCellUI"
-                            .equals(cell.getClass().getName()) || boundField(cell, "q") != selected) continue;
-                    Object content = boundField(cell, "r");
-                    appendChatUrls(boundField(boundField(content, "animateUrl"), "urlModel"), out);
-                    appendChatUrls(boundField(content, "url"), out);
-                    return out;
+                // Only inspect cells bound to this exact view in the nearest RecyclerView row.
+                try {
+                    for (Class<?> type = holder.getClass(); type != null; type = type.getSuperclass()) {
+                        for (Field field : type.getDeclaredFields()) {
+                            if (Modifier.isStatic(field.getModifiers()) || !java.util.List.class.isAssignableFrom(field.getType())) continue;
+                            field.setAccessible(true);
+                            java.util.List<?> cells = (java.util.List<?>) field.get(holder);
+                            if (cells == null) continue;
+                            for (int i = 0; i < Math.min(64, cells.size()); i++) {
+                                Object cell = cells.get(i);
+                                if (cell == null || cell instanceof View) continue;
+                                readBoundCell(cell, selected, out);
+                                if (!out.isEmpty()) return out;
+                            }
+                        }
+                    }
+                } catch (Exception | LinkageError ignored) {
+                    // A missing model does not prevent capture through the image controller.
                 }
-                return out; // Never walk past this row into an outer list or another message.
+                break;
             }
             android.view.ViewParent parent = current.getParent();
             current = parent instanceof View ? (View) parent : null;
         }
         return out;
+    }
+
+    private static void readBoundCell(Object cell, View selected, java.util.List<String> out) throws IllegalAccessException {
+        Field[] fields = cell.getClass().getDeclaredFields();
+        for (Field field : fields) {
+            if (Modifier.isStatic(field.getModifiers()) || !View.class.isAssignableFrom(field.getType())) continue;
+            field.setAccessible(true);
+            if (field.get(cell) != selected) continue;
+            for (Field model : fields) {
+                if (Modifier.isStatic(model.getModifiers()) || model.getType().isPrimitive()
+                        || View.class.isAssignableFrom(model.getType())) continue;
+                model.setAccessible(true);
+                Object content = model.get(cell);
+                Object animation = boundField(content, "animateUrl");
+                if (animation != null) appendChatUrls(boundField(animation, "urlModel"), out);
+                appendChatUrls(boundField(content, "url"), out);
+                if (!out.isEmpty()) return;
+            }
+            return;
+        }
     }
 
     private static Object boundField(Object node, String name) {
@@ -837,10 +1122,10 @@ public final class PickedMedia {
             out.add(url);
     }
 
-    private static boolean captureChatStickerOriginal(Context ctx, View view, String pick,
-                                                       java.util.List<String> chatSources) {
+    private static boolean captureBoundImage(Context ctx, View view, String pick,
+                                             java.util.List<String> chatSources, boolean allowStatic) {
         try {
-            if ("com.tencent.mobileqq".equals(ctx.getPackageName())) {
+            if (isQqSticker(view)) {
                 // QQ versions may rename the keyed-tag resource; the bound Libra request is the
                 // source of truth, so try the known tag and then inspect View's keyed tags.
                 java.util.LinkedHashSet<Object> requests = new java.util.LinkedHashSet<>();
@@ -869,23 +1154,18 @@ public final class PickedMedia {
             ClassLoader loader = view.getClass().getClassLoader();
             Class<?> requestType = Class.forName("com.facebook.imagepipeline.request.ImageRequest", false, loader);
             java.util.LinkedHashSet<Object> requests = new java.util.LinkedHashSet<>();
-            Object controller = null;
-            try {
-                Class<?> drawee = Class.forName("com.facebook.drawee.view.DraweeView", false, loader);
-                controller = drawee.getMethod("getController").invoke(view);
-                collectDouyinControllerRequests(controller, requestType, requests);
-            } catch (Exception | LinkageError e) {
-                logFailure(pick + " sticker controller", e);
+            Object controller = isFrescoView(view) ? invokeNoArg(view, "getController") : null;
+            if (controller != null) {
+                try {
+                    Class<?> supplierType = Class.forName("com.facebook.common.internal.Supplier", false, loader);
+                    collectFrescoRequests(controller, requestType, supplierType, requests, 0, new int[] {32});
+                } catch (ClassNotFoundException | LinkageError ignored) {
+                    // The selected row can still provide a bound URL without the supplier API.
+                }
             }
-            // The controller can be detached while a sent message scrolls; walk the view graph too.
-            if (requests.isEmpty()) {
-                scanForImageRequests(controller == null ? view : controller, requestType, requests);
-            }
-            if (requests.isEmpty()) scanForImageRequests(view, requestType, requests);
-            Log.i(TAG, pick + " Douyin requests=" + requests.size() + " boundChatSources=" + chatSources.size()
-                    + " controller=" + (controller == null ? "null" : controller.getClass().getName()));
+            Log.i(TAG, pick + " Fresco requests=" + requests.size() + " boundChatSources=" + chatSources.size());
             for (Object bound : requests) {
-                if (captureDouyinRequest(ctx, pick, loader, requestType, bound)) return true;
+                if (captureFrescoRequest(ctx, pick, loader, requestType, bound, allowStatic)) return true;
             }
             for (String url : chatSources) {
                 Object bound;
@@ -895,140 +1175,54 @@ public final class PickedMedia {
                     if (captureSource(ctx, Uri.parse(url), pick)) return true;
                     continue;
                 }
-                if (bound != null && captureDouyinRequest(ctx, pick, loader, requestType, bound)) {
-                    Log.i(TAG, pick + " Douyin selected chat model original captured");
+                if (bound != null && captureFrescoRequest(ctx, pick, loader, requestType, bound, false)) {
+                    Log.i(TAG, pick + " bound chat image captured");
                     return true;
                 }
             }
             return false;
         } catch (Exception | LinkageError e) {
-            logFailure(pick + " bound sticker original", e);
+            logFailure(pick + " bound image original", e);
             return false;
         }
     }
 
-    private static void collectDouyinControllerRequests(Object controller, Class<?> requestType,
-                                                       java.util.Set<Object> requests)
-            throws ReflectiveOperationException {
-        String requestField = null;
-        String supplierField = null;
-        for (Class<?> type = controller == null ? null : controller.getClass(); type != null; type = type.getSuperclass()) {
-            switch (type.getName()) {
-                case "com.im.infra.async_fresco.originfresco.IMPipelineDraweeController":
-                    // IM's async controller is a separate hierarchy, not a Fresco PipelineDraweeController.
-                    supplierField = "I";
-                    break;
-                case "com.im.infra.async_fresco.originfresco.IMAbstractDraweeController":
-                    requestField = "v";
-                    break;
-                case "com.facebook.drawee.backends.pipeline.PipelineDraweeController":
-                    supplierField = "N";
-                    break;
-                case "com.facebook.drawee.controller.AbstractDraweeController":
-                    requestField = "y";
-                    break;
-            }
-            if (requestField != null) {
-                java.lang.reflect.Field field = type.getDeclaredField(requestField);
-                field.setAccessible(true);
-                Object request = field.get(controller);
-                if (requestType.isInstance(request)) requests.add(request);
-                break;
-            }
-        }
-        if (supplierField != null) {
-            collectDouyinRequests(controller.getClass().getField(supplierField).get(controller), requestType, requests, 0);
-        }
-    }
-
-    /** Last resort: any ImageRequest reachable from the sticker's view or controller graph. */
-    private static void scanForImageRequests(Object root, Class<?> requestType, java.util.Set<Object> requests) {
-        try {
-            scanImageRequests(root, requestType, requests, 0,
-                    new java.util.IdentityHashMap<>(), new int[] {300});
-        } catch (Exception | LinkageError ignored) {
-            // A partial walk is still useful.
-        }
-    }
-
-    private static void scanImageRequests(Object node, Class<?> requestType, java.util.Set<Object> requests,
-                                          int depth, java.util.IdentityHashMap<Object, Boolean> seen, int[] budget) {
-        if (node == null || depth > 5 || budget[0] <= 0 || requests.size() >= 12) return;
-        if (requestType.isInstance(node)) {
-            requests.add(node);
-            return;
-        }
-        if (node instanceof Context || node instanceof android.graphics.Bitmap || node instanceof android.graphics.Paint
-                || node instanceof android.graphics.Rect || node instanceof Runnable
-                || node instanceof java.util.concurrent.Executor || node instanceof android.os.IBinder) return;
-        if (seen.put(node, Boolean.TRUE) != null) return;
-        budget[0]--;
-        for (Class<?> owner = node.getClass(); owner != null; owner = owner.getSuperclass()) {
-            if (!"X.17HA".equals(owner.getName())) continue;
-            // The supplier builds its request lazily, so the request never sits in a plain field.
-            try {
-                Object request = owner.getMethod("LIZIZ").invoke(node);
-                if (requestType.isInstance(request)) requests.add(request);
-            } catch (Throwable ignored) {
-                // A supplier that refuses to build is simply skipped.
-            }
-            return;
-        }
-        if (node instanceof Iterable) {
-            for (Object item : (Iterable<?>) node) scanImageRequests(item, requestType, requests, depth + 1, seen, budget);
-            return;
-        }
-        Object[] values = new Object[24];
-        int count = 0;
-        try {
-            for (Class<?> owner = node.getClass(); owner != null && owner != Object.class && count < values.length;
-                 owner = owner.getSuperclass()) {
-                for (java.lang.reflect.Field field : owner.getDeclaredFields()) {
-                    if (java.lang.reflect.Modifier.isStatic(field.getModifiers()) || field.getType().isPrimitive()) continue;
-                    String name = field.getName();
-                    // Parents walk back into the whole window; contexts and attach info are huge.
-                    if ("mParent".equals(name) || "mContext".equals(name) || "mAttachInfo".equals(name)) continue;
-                    try {
-                        field.setAccessible(true);
-                        Object value = field.get(node);
-                        if (value != null && count < values.length) values[count++] = value;
-                    } catch (Throwable ignored) {
-                        // Inaccessible fields are skipped.
+    // Follow only the selected controller's request and supplier edges. Never invoke Supplier.get():
+    // it can start a fetch. Captured requests may be stored as Object after type erasure.
+    private static void collectFrescoRequests(Object node, Class<?> requestType, Class<?> supplierType,
+                                               java.util.Set<Object> requests, int depth, int[] budget) {
+        if (node == null || depth > 4 || budget[0]-- <= 0 || requests.size() >= 12) return;
+        for (Class<?> owner = node.getClass(); owner != null && owner != Object.class; owner = owner.getSuperclass()) {
+            for (Field field : owner.getDeclaredFields()) {
+                Class<?> type = field.getType();
+                if (Modifier.isStatic(field.getModifiers()) || type.isPrimitive()) continue;
+                if (type != Object.class && !requestType.isAssignableFrom(type) && !supplierType.isAssignableFrom(type)
+                        && !(depth > 0 && java.util.List.class.isAssignableFrom(type))) continue;
+                try {
+                    field.setAccessible(true);
+                    Object value = field.get(node);
+                    if (requestType.isInstance(value)) requests.add(value);
+                    else if (supplierType.isInstance(value)) {
+                        collectFrescoRequests(value, requestType, supplierType, requests, depth + 1, budget);
+                    } else if (depth > 0 && value instanceof java.util.List) {
+                        java.util.List<?> children = (java.util.List<?>) value;
+                        for (int i = 0; i < Math.min(12, children.size()) && budget[0] > 0; i++) {
+                            Object child = children.get(i);
+                            if (supplierType.isInstance(child)) {
+                                collectFrescoRequests(child, requestType, supplierType, requests, depth + 1, budget);
+                            }
+                        }
                     }
+                } catch (Exception | LinkageError ignored) {
+                    // An inaccessible field does not invalidate other request sources.
                 }
+                if (requests.size() >= 12) return;
             }
-        } catch (Throwable ignored) {
-            // A partial walk is still useful.
-        }
-        for (int index = 0; index < count; index++) {
-            scanImageRequests(values[index], requestType, requests, depth + 1, seen, budget);
         }
     }
 
-    private static void collectDouyinRequests(Object supplier, Class<?> requestType,
-                                              java.util.Set<Object> requests, int depth)
-            throws ReflectiveOperationException {
-        if (supplier == null || depth > 2) return;
-        Class<?> type = supplier.getClass();
-        for (Class<?> owner = type; owner != null; owner = owner.getSuperclass()) {
-            if (!"X.17HA".equals(owner.getName())) continue;
-            Object request = owner.getMethod("LIZIZ").invoke(supplier);
-            if (requestType.isInstance(request)) requests.add(request);
-            return;
-        }
-        switch (type.getName()) {
-            case "com.facebook.datasource.FirstAvailableDataSourceSupplier":
-            case "com.facebook.datasource.IncreasingQualityDataSourceSupplier":
-                java.util.List<?> children = (java.util.List<?>) type.getField("LIZ").get(supplier);
-                for (int i = 0; i < Math.min(12, children.size()); i++) {
-                    collectDouyinRequests(children.get(i), requestType, requests, depth + 1);
-                }
-                break;
-        }
-    }
-
-    private static boolean captureDouyinRequest(Context ctx, String pick, ClassLoader loader,
-                                                Class<?> requestType, Object request)
+    private static boolean captureFrescoRequest(Context ctx, String pick, ClassLoader loader,
+                                                Class<?> requestType, Object request, boolean allowStatic)
             throws ReflectiveOperationException {
         Uri uri = (Uri) requestType.getMethod("getSourceUri").invoke(request);
         try {
@@ -1042,14 +1236,23 @@ public final class PickedMedia {
             Class<?> keyType = Class.forName("com.facebook.cache.common.CacheKey", false, loader);
             Object cache;
             // Match Fresco's cache choice for this request; IM can use a named cache.
-            Enum<?> choice = (Enum<?>) requestType.getField("LIZ").get(request);
-            switch (choice.name()) {
+            Object choice = invokeNoArg(request, "getCacheChoice");
+            if (choice == null) {
+                for (Field field : requestType.getFields()) {
+                    if (!Modifier.isStatic(field.getModifiers()) && field.getType().isEnum()
+                            && field.getType().getSimpleName().equals("CacheChoice")) {
+                        choice = field.get(request);
+                        break;
+                    }
+                }
+            }
+            switch (choice instanceof Enum ? ((Enum<?>) choice).name() : "DEFAULT") {
                 case "SMALL":
-                    cache = factoryType.getMethod("LJIJJLI").invoke(factory);
+                    cache = invokeNoArg(factory, "getSmallImageFileCache");
+                    if (cache == null) cache = uniqueAccessor(factoryType, factory, cacheType, "getMainFileCache");
                     break;
                 case "CUSTOM":
-                    java.util.Map<?, ?> caches = (java.util.Map<?, ?>) factoryType.getMethod("LJIIJ").invoke(factory);
-                    cache = caches.get(requestType.getField("LJIL").get(request));
+                    cache = namedFileCache(factory, request, cacheType);
                     break;
                 default:
                     cache = factoryType.getMethod("getMainFileCache").invoke(factory);
@@ -1058,41 +1261,67 @@ public final class PickedMedia {
             Object resource = cache == null ? null : cacheType.getMethod("getResource", keyType).invoke(cache, key);
             if (resource != null) {
                 Class<?> binary = Class.forName("com.facebook.binaryresource.BinaryResource", false, loader);
-                InputStream bytes = (InputStream) binary.getMethod("LIZ").invoke(resource);
-                if (capture(ctx, bytes, pick, null, null, false)) {
-                    Log.i(TAG, pick + " Douyin Fresco original captured");
+                InputStream bytes = (InputStream) uniqueAccessor(binary, resource, InputStream.class, null);
+                if (capture(ctx, bytes, pick, null, null, false, loader, allowStatic)) {
+                    Log.i(TAG, pick + " Fresco original captured");
                     return true;
                 }
             }
         } catch (Exception | LinkageError e) {
-            logFailure(pick + " sticker disk cache", e);
+            logFailure(pick + " Fresco disk cache", e);
         }
-        return captureSource(ctx, uri, pick);
+        return captureSource(ctx, uri, pick, allowStatic);
     }
 
-    private static boolean isDouyinFrescoView(Context ctx, View view) {
-        if (!"com.ss.android.ugc.aweme".equals(ctx.getPackageName())) return false;
+    private static Object uniqueAccessor(Class<?> owner, Object target, Class<?> result, String exclude)
+            throws ReflectiveOperationException {
+        Method match = null;
+        for (Method method : owner.getMethods()) {
+            if (Modifier.isStatic(method.getModifiers()) || method.getParameterCount() != 0
+                    || method.getReturnType() != result || method.getName().equals(exclude)) continue;
+            if (match != null) return null;
+            match = method;
+        }
+        return match == null ? null : match.invoke(target);
+    }
+
+    // Use only a live cache keyed by this request; never choose an arbitrary named cache.
+    private static Object namedFileCache(Object factory, Object request, Class<?> cacheType) throws IllegalAccessException {
+        Object match = null;
+        for (Field field : factory.getClass().getFields()) {
+            if (Modifier.isStatic(field.getModifiers()) || !java.util.Map.class.isAssignableFrom(field.getType())) continue;
+            java.util.Map<?, ?> caches = (java.util.Map<?, ?>) field.get(factory);
+            if (caches == null || caches.isEmpty()) continue;
+            for (Field key : request.getClass().getFields()) {
+                if (Modifier.isStatic(key.getModifiers()) || key.getType() != String.class) continue;
+                Object name = key.get(request);
+                if (name == null) continue;
+                Object value = caches.get(name);
+                if (!cacheType.isInstance(value)) continue;
+                if (match != null && match != value) return null;
+                match = value;
+            }
+        }
+        return match;
+    }
+
+    private static boolean isFrescoView(View view) {
         for (Class<?> type = view.getClass(); type != null; type = type.getSuperclass()) {
             if ("com.facebook.drawee.view.DraweeView".equals(type.getName())) return true;
         }
         return false;
     }
 
-    private static boolean isChatStickerView(Context ctx, View view) {
-        String pkg = ctx.getPackageName();
-        String name = view.getClass().getName();
-        return ("com.tencent.mobileqq".equals(pkg) && "com.tencent.mobileqq.qqui.widget.RoundBubbleImageView".equals(name))
-                || ("com.ss.android.ugc.aweme".equals(pkg)
-                    && "com.ss.android.ugc.aweme.im.business.chat.msgcell.vh.gif.ReverseRemoteImageView".equals(name));
+    private static boolean isQqSticker(View view) {
+        return "com.tencent.mobileqq.qqui.widget.RoundBubbleImageView".equals(view.getClass().getName());
     }
 
     /** Records only the selected sticker, not the overlaid portal window. */
-    private static boolean publishAnimation(Context ctx, View view, String pick) {
-        if (view == null) return false;
+    private static boolean publishAnimation(Context ctx, String pick, View view, byte[] animation) {
         File tmp = null;
         try {
             String format = "gif";
-            byte[] animation = AnimatedViewRecorder.record(view, format);
+            if (view != null) animation = AnimatedViewRecorder.record(view, format);
             if (animation == null || animation.length < 64) return false;
             tmp = File.createTempFile("taplus_anim_", "." + format, ctx.getCacheDir());
             try (OutputStream out = new java.io.FileOutputStream(tmp)) { out.write(animation); }
@@ -1113,6 +1342,20 @@ public final class PickedMedia {
                     || name.contains("emoji") || name.contains("sticker")) return true;
         }
         return false;
+    }
+
+    private static boolean isSvg(File file) {
+        try (java.io.FileInputStream in = new java.io.FileInputStream(file)) {
+            // Parse only the root tag, never load external resources or render the document.
+            byte[] prefix = new byte[(int) Math.min(file.length(), 8192)];
+            new java.io.DataInputStream(in).readFully(prefix);
+            org.xmlpull.v1.XmlPullParser xml = android.util.Xml.newPullParser();
+            xml.setInput(new java.io.ByteArrayInputStream(prefix), null);
+            return xml.nextTag() == org.xmlpull.v1.XmlPullParser.START_TAG && "svg".equals(xml.getName())
+                    && (xml.getNamespace().isEmpty() || "http://www.w3.org/2000/svg".equals(xml.getNamespace()));
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     /** Lottie/bodymovin JSON: the animation source QQ ships instead of an image file. */
@@ -1427,8 +1670,7 @@ public final class PickedMedia {
                 Object controller = getter.invoke(view);
                 if (controller == null) return false;
                 Class<?> contract = getter.getReturnType();
-                // Obfuscated names change between Douyin releases. In 41.5 LIZJ() releases
-                // the image; call only a no-argument accessor whose return type is Animatable.
+                // Only call an Animatable accessor; other controller methods can release the image.
                 for (java.lang.reflect.Method method : contract.getMethods()) {
                     if (method.getParameterCount() == 0
                             && !java.lang.reflect.Modifier.isStatic(method.getModifiers())
@@ -1461,7 +1703,7 @@ public final class PickedMedia {
         return false;
     }
 
-    private static boolean allowed(Activity activity) {
+    static boolean allowed(Activity activity) {
         return activity != null && !activity.isDestroyed() && activity.getWindow() != null
                 && (activity.getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) == 0;
     }
@@ -1489,6 +1731,12 @@ public final class PickedMedia {
         } catch (Exception | LinkageError e) {
             logFailure("selected URL", e);
         }
+    }
+
+    static Uri imageUri(Bundle result) {
+        if (result == null) return null;
+        Uri uri = parseUri(result.getString("imgUrl"));
+        return uri != null ? uri : parseUri(result.getString("imageUrl"));
     }
 
     static Uri parseUri(String value) {
@@ -1669,11 +1917,25 @@ public final class PickedMedia {
             if ("content".equals(source.getScheme())) {
                 return capture(ctx, ctx.getContentResolver().openInputStream(source), pick, null, null, false, null, allowStatic);
             }
-            connection = (HttpURLConnection) new URL(source.toString()).openConnection();
-            connection.setInstanceFollowRedirects(false);
-            connection.setConnectTimeout(2500);
-            connection.setReadTimeout(2500);
-            int code = connection.getResponseCode();
+            InputStream cached = MediaCache.open(ctx, source, LIMIT);
+            if (cached != null && capture(ctx, cached, pick, null, null, false, null, allowStatic)) {
+                Log.i(TAG, pick + " selected original from local cache");
+                return true;
+            }
+            URL url = new URL(source.toString());
+            int code;
+            for (int redirects = 0; ; redirects++) {
+                connection = (HttpURLConnection) url.openConnection();
+                connection.setInstanceFollowRedirects(false);
+                connection.setConnectTimeout(2500);
+                connection.setReadTimeout(2500);
+                code = connection.getResponseCode();
+                if (code == 200 || redirects == 3) break;
+                URL next = imageRedirect(url, code, connection.getHeaderField("Location"));
+                if (next == null) break;
+                connection.disconnect();
+                url = next;
+            }
             if (code != 200 || connection.getContentLengthLong() > LIMIT) {
                 Log.w(TAG, pick + " HTTP source rejected: status=" + code + " length=" + connection.getContentLengthLong());
                 return false;
@@ -1687,11 +1949,41 @@ public final class PickedMedia {
         }
     }
 
+    private static URL imageRedirect(URL from, int code, String location) throws java.net.MalformedURLException {
+        if (location == null || location.trim().isEmpty() || location.length() > 8192
+                || (code != 301 && code != 302 && code != 303 && code != 307 && code != 308)) return null;
+        URL to = new URL(from, location);
+        if (to.getHost().isEmpty() || to.getUserInfo() != null || to.toString().length() > 8192) return null;
+        if ("https".equals(to.getProtocol())) return to;
+        return "http".equals(from.getProtocol()) && "http".equals(to.getProtocol())
+                && from.getHost().equalsIgnoreCase(to.getHost()) && from.getPort() == to.getPort() ? to : null;
+    }
+
     private static boolean isXTimelinePlaylist(Context ctx, Uri source) {
         String path = source.getPath();
         return "com.twitter.android".equals(ctx.getPackageName())
                 && "https".equals(source.getScheme()) && "video.twimg.com".equalsIgnoreCase(source.getHost())
                 && path != null && path.toLowerCase(java.util.Locale.ROOT).endsWith(".m3u8");
+    }
+
+    private static final class XHlsPart {
+        final Uri uri;
+        final long offset, length;
+
+        XHlsPart(Uri uri, String range, long implicitOffset) throws java.io.IOException {
+            this.uri = uri;
+            if (range == null) {
+                offset = 0;
+                length = -1;
+                return;
+            }
+            if (!range.matches("[0-9]+(@[0-9]+)?")) throw new java.io.IOException("invalid X HLS byte range");
+            int at = range.indexOf('@');
+            length = Long.parseLong(at < 0 ? range : range.substring(0, at));
+            offset = at < 0 ? implicitOffset : Long.parseLong(range.substring(at + 1));
+            if (length <= 0 || length > LIMIT || offset < 0 || offset > Long.MAX_VALUE - length)
+                throw new java.io.IOException("invalid X HLS offset or length");
+        }
     }
 
     /** X publishes VOD GIFs as HLS master playlists with fragmented MP4 segments. */
@@ -1702,29 +1994,23 @@ public final class PickedMedia {
             Uri mediaPlaylist = source;
             String playlist = null;
             for (int depth = 0; depth < 4; depth++) {
-                playlist = readXPlaylist(mediaPlaylist, deadline);
+                playlist = readXPlaylist(ctx, mediaPlaylist, deadline);
                 Uri variant = xPlaylistVariant(playlist, mediaPlaylist);
                 if (variant == null) break;
                 mediaPlaylist = variant;
             }
             if (playlist == null || !playlist.contains("#EXT-X-ENDLIST")) return false;
-            String upper = playlist.toUpperCase(java.util.Locale.ROOT);
-            if (upper.contains("#EXT-X-BYTERANGE")
-                    || (upper.contains("#EXT-X-KEY:") && !upper.contains("METHOD=NONE"))) {
-                Log.w(TAG, pick + " X HLS uses unsupported encryption or byte ranges");
-                return false;
-            }
-            Uri initialization = xPlaylistMap(playlist, mediaPlaylist);
+            XHlsPart initialization = xPlaylistMap(playlist, mediaPlaylist);
             if (initialization == null) {
                 Log.w(TAG, pick + " X HLS has no fragmented MP4 initialization segment");
                 return false;
             }
-            java.util.List<Uri> segments = xPlaylistSegments(playlist, mediaPlaylist);
-            if (segments.isEmpty() || segments.size() > 128) return false;
+            java.util.List<XHlsPart> segments = xPlaylistSegments(playlist, mediaPlaylist);
+            if (segments.isEmpty()) return false;
             assembled = File.createTempFile("taplus_x_hls_", ".mp4", ctx.getCacheDir());
             try (OutputStream out = new java.io.FileOutputStream(assembled)) {
-                downloadXHlsPart(initialization, out, assembled, deadline);
-                for (Uri segment : segments) downloadXHlsPart(segment, out, assembled, deadline);
+                downloadXHlsPart(ctx, initialization, out, assembled, deadline);
+                for (XHlsPart segment : segments) downloadXHlsPart(ctx, segment, out, assembled, deadline);
             }
             if (!isIsoBmff(assembled)) {
                 Log.w(TAG, pick + " X HLS assembled data is not an MP4 container");
@@ -1741,28 +2027,23 @@ public final class PickedMedia {
         }
     }
 
-    private static String readXPlaylist(Uri source, long deadline) throws Exception {
+    private static String readXPlaylist(Context ctx, Uri source, long deadline) throws Exception {
         HttpURLConnection connection = null;
         try {
             if (!isXTimelinePlaylistHost(source)) throw new java.io.IOException("untrusted X playlist host");
-            int timeout = (int) Math.max(1, Math.min(2500, deadline - android.os.SystemClock.elapsedRealtime()));
-            connection = (HttpURLConnection) new URL(source.toString()).openConnection();
-            connection.setInstanceFollowRedirects(false);
-            connection.setConnectTimeout(timeout);
-            connection.setReadTimeout(timeout);
-            if (connection.getResponseCode() != 200 || connection.getContentLengthLong() > 1024 * 1024)
-                throw new java.io.IOException("X playlist HTTP response rejected");
-            java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
-            try (InputStream in = connection.getInputStream()) {
-                byte[] buffer = new byte[4096];
-                int total = 0, count;
-                while ((count = in.read(buffer)) != -1) {
-                    if (android.os.SystemClock.elapsedRealtime() >= deadline || total + count > 1024 * 1024)
-                        throw new java.net.SocketTimeoutException("X playlist limit");
-                    bytes.write(buffer, 0, count);
-                    total += count;
-                }
+            InputStream input = MediaCache.open(ctx, source, 1024 * 1024);
+            if (input == null) {
+                int timeout = (int) Math.max(1, Math.min(2500, deadline - android.os.SystemClock.elapsedRealtime()));
+                connection = (HttpURLConnection) new URL(source.toString()).openConnection();
+                connection.setInstanceFollowRedirects(false);
+                connection.setConnectTimeout(timeout);
+                connection.setReadTimeout(timeout);
+                if (connection.getResponseCode() != 200 || connection.getContentLengthLong() > 1024 * 1024)
+                    throw new java.io.IOException("X playlist HTTP response rejected");
+                input = connection.getInputStream();
             }
+            java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+            try (InputStream in = input) { copy(in, bytes, deadline, 1024 * 1024); }
             String playlist = bytes.toString("UTF-8");
             if (!playlist.trim().startsWith("#EXTM3U")) throw new java.io.IOException("invalid X playlist");
             return playlist;
@@ -1798,30 +2079,49 @@ public final class PickedMedia {
         return selected == null ? null : resolveXPlaylistUri(base, selected);
     }
 
-    private static Uri xPlaylistMap(String playlist, Uri base) throws Exception {
+    private static XHlsPart xPlaylistMap(String playlist, Uri base) throws Exception {
         for (String raw : playlist.split("\\r?\\n")) {
             String line = raw.trim();
             if (!line.startsWith("#EXT-X-MAP:")) continue;
-            int start = line.indexOf("URI=\"");
-            if (start < 0) return null;
-            start += 5;
-            int end = line.indexOf('"', start);
-            if (end <= start) return null;
-            return resolveXPlaylistUri(base, line.substring(start, end));
+            String reference = xHlsAttribute(line, "URI");
+            if (reference == null) return null;
+            Uri uri = resolveXPlaylistUri(base, reference);
+            return uri == null ? null : new XHlsPart(uri, xHlsAttribute(line, "BYTERANGE"), 0);
         }
         return null;
     }
 
-    private static java.util.List<Uri> xPlaylistSegments(String playlist, Uri base) throws Exception {
-        java.util.List<Uri> segments = new java.util.ArrayList<>();
+    private static String xHlsAttribute(String line, String name) throws java.io.IOException {
+        int start = line.indexOf(name + "=");
+        if (start < 0) return null;
+        start += name.length() + 1;
+        int end = line.indexOf('"', start + 1);
+        if (end <= start + 1 || line.charAt(start) != '"') throw new java.io.IOException("invalid X HLS attribute");
+        return line.substring(start + 1, end);
+    }
+
+    private static java.util.List<XHlsPart> xPlaylistSegments(String playlist, Uri base) throws Exception {
+        java.util.List<XHlsPart> segments = new java.util.ArrayList<>();
+        String range = null;
+        XHlsPart previous = null;
         for (String raw : playlist.split("\\r?\\n")) {
             String line = raw.trim();
+            if (line.startsWith("#EXT-X-KEY:") && !line.equals("#EXT-X-KEY:METHOD=NONE"))
+                throw new java.io.IOException("encrypted X HLS playlist");
+            if (line.startsWith("#EXT-X-BYTERANGE:")) {
+                if (range != null) throw new java.io.IOException("duplicate X HLS byte range");
+                range = line.substring(line.indexOf(':') + 1).trim();
+            }
             if (line.isEmpty() || line.startsWith("#")) continue;
-            Uri segment = resolveXPlaylistUri(base, line);
-            if (segment == null) return java.util.Collections.emptyList();
-            segments.add(segment);
+            Uri uri = resolveXPlaylistUri(base, line);
+            if (uri == null || segments.size() == 128) return java.util.Collections.emptyList();
+            long next = previous != null && previous.length > 0 && uri.equals(previous.uri)
+                    ? previous.offset + previous.length : -1;
+            previous = new XHlsPart(uri, range, next);
+            segments.add(previous);
+            range = null;
         }
-        return segments;
+        return range == null ? segments : java.util.Collections.emptyList();
     }
 
     private static Uri resolveXPlaylistUri(Uri base, String reference) throws Exception {
@@ -1836,25 +2136,70 @@ public final class PickedMedia {
                 && "video.twimg.com".equalsIgnoreCase(source.getHost()) && source.getUserInfo() == null;
     }
 
-    private static void downloadXHlsPart(Uri source, OutputStream out, File assembled, long deadline) throws Exception {
-        if (!isXTimelinePlaylistHost(source)) throw new java.io.IOException("untrusted X media segment host");
+    private static void downloadXHlsPart(Context ctx, XHlsPart part, OutputStream out, File assembled, long deadline) throws Exception {
+        if (!isXTimelinePlaylistHost(part.uri)) throw new java.io.IOException("untrusted X media segment host");
+        long remaining = LIMIT - assembled.length();
+        if (remaining <= 0 || part.length > remaining) throw new java.io.IOException("X HLS size limit");
+        if (part.length < 0) {
+            try (InputStream cached = MediaCache.open(ctx, part.uri, remaining)) {
+                if (cached != null) {
+                    copy(cached, out, deadline, remaining);
+                    return;
+                }
+            }
+        }
         int timeout = (int) Math.max(1, Math.min(2500, deadline - android.os.SystemClock.elapsedRealtime()));
-        HttpURLConnection connection = (HttpURLConnection) new URL(source.toString()).openConnection();
+        HttpURLConnection connection = (HttpURLConnection) new URL(part.uri.toString()).openConnection();
         try {
             connection.setInstanceFollowRedirects(false);
             connection.setConnectTimeout(timeout);
             connection.setReadTimeout(timeout);
-            if (connection.getResponseCode() != 200 || connection.getContentLengthLong() > LIMIT)
-                throw new java.io.IOException("X media segment HTTP response rejected");
-            try (InputStream in = connection.getInputStream()) { copy(in, out, deadline); }
-            if (assembled.length() > LIMIT) throw new java.io.IOException("X media segment limit");
+            String range = part.offset + "-" + (part.offset + part.length - 1);
+            if (part.length > 0) connection.setRequestProperty("Range", "bytes=" + range);
+            int status = connection.getResponseCode();
+            long size = connection.getContentLengthLong();
+            if (status != (part.length > 0 ? 206 : 200) || size > remaining)
+                throw new java.io.IOException("X media segment HTTP response rejected: " + status);
+            if (part.length > 0) {
+                String actual = connection.getHeaderField("Content-Range");
+                if (actual == null || !actual.startsWith("bytes " + range + "/") || (size >= 0 && size != part.length))
+                    throw new java.io.IOException("X HLS range mismatch");
+            }
+            try (InputStream in = connection.getInputStream()) {
+                long copied = copy(in, out, deadline, part.length > 0 ? part.length : remaining);
+                if (copied == 0 || (part.length > 0 && copied != part.length))
+                    throw new java.io.IOException("incomplete X media segment");
+            }
         } finally {
             connection.disconnect();
         }
     }
 
-    private static String xVideoExtension(File file) throws Exception {
-        return isIsoBmff(file) ? "mp4" : null;
+    // X writes a reserved flag in some MP4 composition-time tables. Android rejects
+    // the whole track. Normalize only the staged copy, never the player's cache.
+    private static void normalizeXVideoTiming(File file) throws java.io.IOException {
+        try (RandomAccessFile mp4 = new RandomAccessFile(file, "rw")) {
+            long end = mp4.length();
+            for (String box : new String[] {"moov", "trak", "mdia", "minf", "stbl", "ctts"}) {
+                while (true) {
+                    long start = mp4.getFilePointer();
+                    if (end - start < 8) return;
+                    long size = mp4.readInt() & 0xffffffffL;
+                    if (size < 8 || size > end - start) return;
+                    byte[] type = new byte[4];
+                    mp4.readFully(type);
+                    if (box.equals(new String(type, java.nio.charset.StandardCharsets.US_ASCII))) {
+                        end = start + size;
+                        break;
+                    }
+                    mp4.seek(start + size);
+                }
+            }
+            long flags = mp4.getFilePointer();
+            if (end - flags < 16 || mp4.readInt() != 1 || mp4.readInt() * 8L != end - flags - 8) return;
+            mp4.seek(flags + 3);
+            mp4.writeByte(0);
+        }
     }
 
     private static boolean isIsoBmff(File file) throws Exception {
@@ -1912,9 +2257,9 @@ public final class PickedMedia {
             }
             // X serves animated timeline media as MP4. Verify that signature before a
             // still-image classifier can reject the bytes or export only a poster.
-            if ("com.twitter.android".equals(ctx.getPackageName())) {
-                String videoExt = xVideoExtension(tmp);
-                if (videoExt != null) return publish(ctx, tmp, pick, name, videoExt, null, null);
+            if ("com.twitter.android".equals(ctx.getPackageName()) && isIsoBmff(tmp)) {
+                normalizeXVideoTiming(tmp);
+                return publish(ctx, tmp, pick, name, "mp4", null, null);
             }
             ImageFormat format = ImageFormat.read(tmp);
             if (format != null && format.animated) {
@@ -1941,6 +2286,11 @@ public final class PickedMedia {
             if (videoExt != null) return publish(ctx, tmp, pick, name, videoExt, null, null);
             if (looksLikeVectorAnimation(tmp) && publishVectorAnimation(ctx, tmp, pick)) return true;
             if (allowStatic) {
+                if (isSvg(tmp)) {
+                    String svgName = name != null && name.toLowerCase(java.util.Locale.ROOT).endsWith(".svg")
+                            ? name : "Taplus_" + System.currentTimeMillis() + ".svg";
+                    return publish(ctx, tmp, pick, svgName, null, "image/svg+xml", null);
+                }
                 android.graphics.BitmapFactory.Options opts = new android.graphics.BitmapFactory.Options();
                 opts.inJustDecodeBounds = true;
                 android.graphics.BitmapFactory.decodeFile(tmp.getAbsolutePath(), opts);
@@ -2069,6 +2419,10 @@ public final class PickedMedia {
                     .addFlags(Intent.FLAG_RECEIVER_FOREGROUND).putExtras(payload)
                     .putExtra(PICK_ID, pick).putExtra("mime", mime).putExtra("fileName", name)
                     .putExtra("isVideo", video).putExtra("isAnimated", animation).putExtra("primaryMime", primaryMime);
+            if (animation && !pick.startsWith("layout:")) {
+                transfer.delivery = intent;
+                pendingAnimation = transfer;
+            }
             ctx.sendBroadcast(intent);
             new Handler(Looper.getMainLooper()).postDelayed(transfer::close, 30000L);
             return true;
@@ -2079,10 +2433,26 @@ public final class PickedMedia {
         }
     }
 
+    // The first broadcast may predate the portal receiver. Reuse only this pick's unclaimed Binder.
+    private static volatile CaptureTransfer pendingAnimation;
+
+    static void replayAnimation(Context context, String pick) {
+        CaptureTransfer transfer = pendingAnimation;
+        if (transfer == null) return;
+        synchronized (transfer) {
+            Intent intent = transfer.delivery;
+            if (intent != null && pick.equals(intent.getStringExtra(PICK_ID))) {
+                transfer.delivery = null;
+                context.sendBroadcast(intent);
+            }
+        }
+    }
+
     // Intents cannot carry file descriptors. A single-use Binder passes read-only handles
     // to the portal UID without publishing a file or granting access to an app directory.
     private static final class CaptureTransfer extends Binder {
         private final int portalUid;
+        private Intent delivery;
         private ParcelFileDescriptor original;
         private ParcelFileDescriptor preview;
 
@@ -2108,6 +2478,7 @@ public final class PickedMedia {
         }
 
         synchronized void close() {
+            delivery = null;
             closeFd(original);
             closeFd(preview);
             original = null;
@@ -2124,6 +2495,10 @@ public final class PickedMedia {
     }
 
     private static void copy(InputStream in, OutputStream out, long deadline) throws Exception {
+        copy(in, out, deadline, LIMIT);
+    }
+
+    private static long copy(InputStream in, OutputStream out, long deadline, long limit) throws Exception {
         byte[] bytes = new byte[8192];
         long total = 0;
         for (;;) {
@@ -2132,9 +2507,9 @@ public final class PickedMedia {
             int n = in.read(bytes);
             if (Thread.currentThread().isInterrupted() || android.os.SystemClock.elapsedRealtime() >= deadline)
                 throw new java.net.SocketTimeoutException("media deadline");
-            if (n == -1) return;
+            if (n == -1) return total;
             total += n;
-            if (total > LIMIT) throw new java.io.IOException("media limit");
+            if (total > limit) throw new java.io.IOException("media limit");
             out.write(bytes, 0, n);
         }
     }

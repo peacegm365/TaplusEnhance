@@ -2,6 +2,7 @@ package com.taplus.enhance.config
 
 import com.taplus.enhance.browser.BrowserRouting
 import android.content.Context
+import com.taplus.enhance.reflect.BOOL
 import android.provider.Settings
 import com.taplus.enhance.hooks.ScreenHoldHook
 
@@ -16,6 +17,17 @@ internal object PortalSettings {
     private val sections = setOf("copy_password_enabled", "copy_address_enabled", "copy_tracking_number_enabled", "copy_link_enabled", "copy_website_enabled")
     private val apps = Regex("copy_app_check_[A-Za-z0-9._]{1,200}")
 
+    private const val UTILS = "com.miui.contentextension.utils."
+
+    fun enabled(ctx: Context, key: String): Boolean {
+        if (Settings.System.getInt(ctx.contentResolver, key, 0) != 1) return false
+        val getter = if (key == ENABLE) "isTaplusEnable" else "isClipboardSettingOpen"
+        return runCatching {
+            ctx.classLoader.loadClass(UTILS + "TaplusSettingUtils").getMethod(getter, Context::class.java)
+                .invoke(null, ctx) == true
+        }.getOrDefault(true)
+    }
+
     fun write(ctx: Context, key: String, value: String): Boolean {
         val cr = ctx.contentResolver
         fun mode(n: Int) = Settings.System.putInt(cr, MODE, n) && Settings.Global.putInt(cr, MODE, n)
@@ -24,13 +36,23 @@ internal object PortalSettings {
         return when (key) {
             BROWSER -> value in BrowserRouting.browserChoices(ctx) && BrowserRouting.saveBrowserChoice(ctx, value)
             ENABLE, CLIP -> {
-                if (flag == null || !Settings.System.putInt(cr, key, if (flag) 1 else 0)) return false
-                val keep = Settings.System.getInt(cr, CLIP, 0) == 1 ||
-                    (ctx.resources.configuration.smallestScreenWidthDp < 600 && Settings.System.getInt(cr, ENABLE, 0) == 1)
-                Settings.System.putInt(cr, "open_content_extension_clipboard_mode", if (keep) 1 else 0)
+                if (flag == null) return false
+                val loader = ctx.classLoader
+                // The service checks its own preferences in addition to the system switches.
+                val settings = loader.loadClass(UTILS + "TaplusSettingUtils")
+                if (key == ENABLE) {
+                    settings.getMethod("setTaplusEnableStatus", Context::class.java, BOOL).invoke(null, ctx, flag)
+                } else {
+                    settings.getMethod("setClipboardSettings", Context::class.java, BOOL).invoke(null, ctx, flag)
+                    loader.loadClass(UTILS + "ContentCatcherUtil")
+                        .getMethod("setCatcherClipboardEnable", Context::class.java, BOOL).invoke(null, ctx, flag)
+                }
+                Settings.System.getInt(cr, key, 0) == if (flag) 1 else 0
             }
             MODE -> n != null && n in 0..2 && (n != 1 || Config.set(ctx, Config.LONG_PRESS_DRAG, false)) && mode(n)
             Config.LONG_PRESS_DRAG -> flag != null && (!flag || Settings.System.getInt(cr, MODE, 1) != 1 || mode(2)) && Config.set(ctx, key, flag)
+            Config.CAPTURE_MOUSE_BUTTON, Config.DRAG_MOUSE_BUTTON ->
+                n != null && n in Config.MOUSE_BUTTONS && Config.putGlobalString(ctx, key, value)
             Config.NATIVE_HOLD_DELAY, Config.DRAG_HOLD_DELAY -> n != null && n in Config.NATIVE_HOLD_CHOICES &&
                 Config.putGlobalString(ctx, key, value) && (key != Config.NATIVE_HOLD_DELAY || Settings.System.putInt(cr, "support_long_press_time_out", n))
             Config.FORCE_HOLD_EXTRA -> n != null && n in Config.FORCE_HOLD_EXTRA_CHOICES && Config.putGlobalString(ctx, key, value)

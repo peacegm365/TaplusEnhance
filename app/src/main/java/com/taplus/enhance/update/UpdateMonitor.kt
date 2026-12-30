@@ -15,7 +15,6 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.pm.PackageInfoCompat
 import com.taplus.enhance.R
 import com.taplus.enhance.config.Config
-import com.taplus.enhance.copydirect.RuleRepository
 import com.taplus.enhance.compose.forModuleCompose
 import com.taplus.enhance.util.L
 import com.taplus.enhance.runtime.HostWorkers
@@ -26,8 +25,6 @@ internal object UpdateMonitor {
     const val EXTRA_PAGE = "com.taplus.enhance.CHECK_UPDATES"
     const val EXTRA_SETTINGS = "com.taplus.enhance.UPDATE_SETTINGS"
     private const val TESTING = "taplus_enh_update_prerelease"
-    private const val MIRROR_URL = "taplus_enh_update_mirror_url"
-    private const val MIRROR_ENABLED = "taplus_enh_update_mirror_enabled"
     private const val CHANNEL = "taplus_module_updates"
     private const val NOTICE = 0x544155
     private const val INTERVAL = 6 * 60 * 60 * 1000L
@@ -54,28 +51,9 @@ internal object UpdateMonitor {
 
     fun acceptsTesting(ctx: Context): Boolean = Config.globalString(ctx, TESTING) == "true"
 
-    fun mirrorUrl(ctx: Context) = Config.globalString(ctx, MIRROR_URL).orEmpty()
-
-    fun mirrorEnabled(ctx: Context) = Config.globalString(ctx, MIRROR_ENABLED) == "true"
-
-    private fun activeMirror(ctx: Context) = if (mirrorEnabled(ctx)) mirrorUrl(ctx) else null
-
-    fun downloadUrl(ctx: Context, url: String) = ReleaseUpdates.route(url, activeMirror(ctx))
-
-    fun saveMirror(ctx: Context, value: String, enabled: Boolean) {
-        val address = if (!enabled && value.isBlank()) "" else RuleRepository.mirrorAddress(value)
-        val previous = activeMirror(ctx)
-        if (address != mirrorUrl(ctx)) {
-            check(Config.putGlobalString(ctx, MIRROR_URL, address)) { "无法保存镜像设置" }
-        }
-        if (enabled != mirrorEnabled(ctx)) {
-            check(Config.putGlobalString(ctx, MIRROR_ENABLED, enabled.toString())) { "无法保存镜像设置" }
-        }
-        if (activeMirror(ctx) != previous) check(ctx, force = true)
-    }
-
     fun setAcceptsTesting(ctx: Context, enabled: Boolean): Boolean {
         if (!Config.putGlobalString(ctx, TESTING, enabled.toString())) return false
+        android.util.Log.i("TaplusUpdateChannel", "refresh")
         release = release?.takeIf { enabled || !it.testing }
         ctx.getSystemService(NotificationManager::class.java).cancel(NOTICE)
         check(ctx, force = true)
@@ -115,14 +93,13 @@ internal object UpdateMonitor {
         checking = true
         error = null
         val context = ctx.applicationContext
-        val mirror = activeMirror(ctx)
         worker.execute {
-            val result = runCatching { ReleaseUpdates.fetch(testing, mirror) }
+            val result = runCatching { ReleaseUpdates.fetch(testing) }
             main.post {
                 if (Runtime.retired) return@post
                 inFlight = false
                 checking = false
-                if (acceptsTesting(context) != testing || activeMirror(context) != mirror) {
+                if (acceptsTesting(context) != testing) {
                     check(context, force = true)
                     return@post
                 }

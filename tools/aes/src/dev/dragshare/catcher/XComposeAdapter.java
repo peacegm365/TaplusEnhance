@@ -3,6 +3,7 @@ package dev.dragshare.catcher;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.view.View;
 import java.io.File;
@@ -149,9 +150,14 @@ final class XComposeAdapter {
     }
 
     private Class<?> modifierType(Object semantics) {
+        // LayoutNode also has self-links and integer fields. It is not a modifier.
+        for (Field field : fields(semantics.getClass())) {
+            if (field.getType().getName().equals("androidx.compose.ui.Modifier$Node")) return field.getType();
+        }
         for (Field field : fields(semantics.getClass())) {
             Class<?> type = field.getType();
-            if (type.isPrimitive() || type == semantics.getClass()) continue;
+            if (type.isPrimitive() || type == semantics.getClass()
+                    || type.getName().equals("androidx.compose.ui.node.LayoutNode")) continue;
             int links = 0, ints = 0;
             for (Field member : fields(type)) {
                 if (member.getType() == type) links++;
@@ -173,14 +179,28 @@ final class XComposeAdapter {
             for (Field chainField : fields(layout.getClass())) {
                 Class<?> chainType = chainField.getType();
                 if (chainType.isPrimitive() || chainType.isInterface() || chainType.getClassLoader() != modifier.getClassLoader()) continue;
-                if (!hasField(chainType, modifier) || !hasField(chainType, layout.getClass())) continue;
+                // R8 can merge NodeChain with other classes and erase the owner and head types.
+                boolean erased = chainType.getName().equals("androidx.compose.ui.node.NodeChain")
+                        && !hasField(chainType, modifier);
+                if (!erased && (!hasField(chainType, modifier) || !hasField(chainType, layout.getClass()))) continue;
                 Object chain = read(layout, chainField);
                 if (chain == null) continue;
                 boolean ownsLayout = false;
                 for (Field owner : fields(chain.getClass())) {
-                    if (owner.getType() == layout.getClass() && read(chain, owner) == layout) ownsLayout = true;
+                    if (read(chain, owner) == layout) ownsLayout = true;
                 }
                 if (!ownsLayout) continue;
+                // Only fall back to the semantics modifier for a verified, type-erased NodeChain.
+                if (erased) {
+                    for (Field field : fields(chainType)) {
+                        if (field.getName().equals("head") && modifier.isInstance(read(chain, field))) {
+                            return read(semantics, remember(semantics.getClass(), "modifiers", layoutField, chainField, field));
+                        }
+                    }
+                    for (Field member : fields(semantics.getClass())) {
+                        if (member.getType() == modifier) return read(semantics, member);
+                    }
+                }
                 for (Field head : fields(chain.getClass())) {
                     if (head.getType() != modifier || read(chain, head) == null) continue;
                     if (found != null) return null; // Ambiguous structure must not pick another item.
@@ -234,11 +254,79 @@ final class XComposeAdapter {
         return alpha instanceof Float && (Float) alpha <= 0.01f;
     }
 
-    synchronized Uri imageSource(Object semantics) {
+    static final class PainterHit {
+        boolean painter;
+        Object vector;
+        android.graphics.Bitmap bitmap;
+    }
+
+    synchronized Uri imageSource(Object semantics, View host, PainterHit hit) {
         Class<?> modifier = modifierType(semantics);
         if (modifier == null) return null;
         Object head = modifierHead(semantics, modifier);
         if (head == null) return null;
+        return painterSource(head, modifier, host, false, hit);
+    }
+
+    private Object named(Object owner, String name) {
+        if (owner != null) for (Field field : fields(owner.getClass())) {
+            if (field.getName().equals(name)) return read(owner, field);
+        }
+        return null;
+    }
+
+    // Decorative icons have no semantics node. Stay within this control, stopping at
+    // the next semantics boundary so an adjacent label keeps its own text target.
+    synchronized void childVectors(Object semantics, View host, Rect bounds, String key, List<Bridge.ComposeImage> out) {
+        Field[] path = plan(semantics.getClass(), "modifiers");
+        if (path == null || path.length != 3) return;
+        Object layout = read(semantics, path[0]);
+        if (layout == null || !layout.getClass().getName().equals("androidx.compose.ui.node.LayoutNode")) return;
+        try {
+            Method children = Bridge.findMethod(layout.getClass(), "getChildren$androidx_compose_ui_ui");
+            if (children == null) children = Bridge.findMethod(layout.getClass(), "getChildrenInfo");
+            if (children != null) childVectors(layout, children, path, modifierType(semantics), host, bounds, key, out, 0, new int[]{24});
+        } catch (ReflectiveOperationException ignored) { }
+    }
+
+    private void childVectors(Object layout, Method children, Field[] path, Class<?> modifier, View host,
+                              Rect bounds, String key, List<Bridge.ComposeImage> out, int depth, int[] budget)
+            throws ReflectiveOperationException {
+        if (depth >= 4) return;
+        Object items = children.invoke(layout);
+        if (!(items instanceof List)) return;
+        int index = 0;
+        for (Object child : (List<?>) items) {
+            if (--budget[0] < 0) return;
+            String id = key + "." + index++;
+            if (!layout.getClass().isInstance(child)) continue;
+            Method config = Bridge.findMethod(child.getClass(), "getSemanticsConfiguration");
+            if (config != null && config.invoke(child) != null) continue;
+            Method placed = Bridge.findMethod(child.getClass(), "isPlaced");
+            if (placed != null && Boolean.FALSE.equals(placed.invoke(child))) continue;
+            Object head = read(child, path[1], path[2]);
+            if (!modifier.isInstance(head)) continue;
+            PainterHit hit = new PainterHit();
+            Uri source = painterSource(head, modifier, host, true, hit);
+            if (!hit.painter) {
+                childVectors(child, children, path, modifier, host, bounds, id, out, depth + 1, budget);
+                continue;
+            }
+            Object coords = named(read(child, path[1]), "outerCoordinator");
+            if (coords == null) continue;
+            Method transparent = Bridge.findMethod(coords.getClass(), "isTransparent");
+            if (transparent != null && Boolean.TRUE.equals(transparent.invoke(coords))) continue;
+            Method screen = coords.getClass().getMethod("localToScreen-MK-Hz9U", long.class);
+            long size = (Long) coords.getClass().getMethod("getSize-YbymL2g").invoke(coords);
+            long end = ((long) Float.floatToIntBits((int) (size >> 32)) << 32) | (Float.floatToIntBits((int) size) & 0xffffffffL);
+            long a = (Long) screen.invoke(coords, 0L), b = (Long) screen.invoke(coords, end);
+            Rect rect = new Rect(Math.round(Float.intBitsToFloat((int) (a >> 32))), Math.round(Float.intBitsToFloat((int) a)),
+                    Math.round(Float.intBitsToFloat((int) (b >> 32))), Math.round(Float.intBitsToFloat((int) b)));
+            if (!rect.isEmpty() && rect.intersect(bounds)) out.add(new Bridge.ComposeImage(id, rect, source, hit.bitmap, hit.vector));
+        }
+    }
+
+    private Uri painterSource(Object head, Class<?> modifier, View host, boolean vectorOnly, PainterHit hit) {
         Field[] links = plan(modifier, "links");
         if (links == null) {
             List<Field> found = new ArrayList<>();
@@ -253,12 +341,23 @@ final class XComposeAdapter {
             if (seen.put(current, Boolean.TRUE) != null) continue;
             List<Field> images = painterFields(current.getClass());
             if (!images.isEmpty() && !transparent(current)) {
-                Field[] cached = plan(current.getClass(), "source");
-                Uri source = url(read(current, cached));
+                Uri source = vectorOnly ? null : url(read(current, plan(current.getClass(), "source")));
                 if (source != null) return source;
                 for (Field image : images) {
                     Object boundPainter = read(current, image);
                     if (boundPainter == null) continue;
+                    if (boundPainter.getClass().getName().equals("androidx.compose.ui.graphics.vector.VectorPainter")) {
+                        hit.painter = true;
+                        Uri vector = vectorSource(host, boundPainter, hit);
+                        if (vector != null) return vector;
+                        continue;
+                    }
+                    if (vectorOnly) continue;
+                    if (boundPainter.getClass().getName().equals("androidx.compose.ui.graphics.painter.BitmapPainter")) {
+                        hit.painter = true;
+                        hit.bitmap = imageBitmap(boundPainter);
+                        continue;
+                    }
                     for (Field input : fields(boundPainter.getClass())) {
                         Class<?> inputType = input.getType();
                         if (inputType.getClassLoader() != loader || inputType.isInterface()
@@ -271,9 +370,12 @@ final class XComposeAdapter {
                             if (boundRequest == null) continue;
                             for (Field model : fields(boundRequest.getClass())) {
                                 if (model.getType() != Object.class) continue;
+                                Object data = read(boundRequest, model);
+                                Uri local = cachedImage(host, data);
+                                if (local != null) return local;
                                 List<Field> path = new ArrayList<>();
                                 Collections.addAll(path, image, input, request, model);
-                                if (!modelSource(read(boundRequest, model), path, 0)) continue;
+                                if (!modelSource(data, path, 0)) continue;
                                 Field[] discovered = path.toArray(new Field[0]);
                                 source = url(read(current, discovered));
                                 if (source != null) {
@@ -288,6 +390,96 @@ final class XComposeAdapter {
             for (Field link : links) {
                 Object next = read(current, link);
                 if (next != null && !seen.containsKey(next)) pending.add(next);
+            }
+        }
+        return null;
+    }
+
+    private static Uri cachedImage(View host, Object data) {
+        if (!(data instanceof File || data instanceof Uri || data instanceof String)) return null;
+        String path = data.toString();
+        if (path.startsWith("file:///")) path = Uri.parse(path).getPath();
+        if (path == null || !path.startsWith("/")) return null;
+        try {
+            File file = new File(path).getCanonicalFile();
+            File cache = host.getContext().getCacheDir().getCanonicalFile();
+            if (file.getPath().startsWith(cache.getPath() + "/") && file.isFile()) return Uri.fromFile(file);
+        } catch (java.io.IOException ignored) { }
+        return null;
+    }
+
+    // VectorPainter -> VectorComponent -> drawCacheProvider -> ImageVector. Match by
+    // identity in this ComposeView's cache, not by icon name, dimensions or colour.
+    private Uri vectorSource(View host, Object painter, PainterHit hit) {
+        for (Field component : fields(painter.getClass())) {
+            Class<?> type = component.getType();
+            if (type.getClassLoader() != loader || !hasField(type, String.class) || !hasField(type, long.class)) continue;
+            for (Field provider : fields(type)) {
+                Class<?> providerType = provider.getType();
+                if (providerType.getClassLoader() != loader || fields(providerType).size() != 3) continue;
+                for (Field vector : fields(providerType)) {
+                    Class<?> v = vector.getType();
+                    if (v.getClassLoader() != loader || !hasField(v, String.class) || !hasField(v, float.class)
+                            || !hasField(v, long.class) || !hasField(v, int.class)) continue;
+                    Object image = read(painter, component, provider, vector);
+                    if (image != null) {
+                        Uri source = vectorResource(host, image);
+                        if (source != null) return source;
+                        if (v.getName().equals("androidx.compose.ui.graphics.vector.ImageVector")) hit.vector = image;
+                    }
+                }
+            }
+            // A programmatic vector may only retain its DrawCache, not a resource ID.
+            for (Field cache : fields(type)) {
+                Class<?> c = cache.getType();
+                if (c.getClassLoader() != loader || !hasField(c, long.class) || !hasField(c, boolean.class)) continue;
+                android.graphics.Bitmap bitmap = imageBitmap(read(painter, component, cache));
+                if (bitmap != null) hit.bitmap = bitmap;
+            }
+        }
+        return null;
+    }
+
+    private android.graphics.Bitmap imageBitmap(Object owner) {
+        if (owner == null) return null;
+        for (Field wrapper : fields(owner.getClass())) {
+            if (wrapper.getType().getClassLoader() != loader) continue;
+            for (Field pixels : fields(wrapper.getType())) {
+                if (pixels.getType() != android.graphics.Bitmap.class) continue;
+                Object value = read(owner, wrapper, pixels);
+                if (value instanceof android.graphics.Bitmap && !((android.graphics.Bitmap) value).isRecycled())
+                    return (android.graphics.Bitmap) value;
+            }
+        }
+        return null;
+    }
+
+    private Uri vectorResource(View host, Object image) {
+        for (Field context : fields(host.getClass())) {
+            Class<?> type = context.getType();
+            if (type.getClassLoader() != loader || !hasField(type, android.content.res.Configuration.class)
+                    || !hasField(type, android.os.Handler.class)) continue;
+            for (Field cache : fields(type)) {
+                Class<?> cacheType = cache.getType();
+                if (cacheType.getClassLoader() != loader || fields(cacheType).size() != 1) continue;
+                Field map = fields(cacheType).get(0);
+                if (!Map.class.isAssignableFrom(map.getType())) continue;
+                Object entries = read(host, context, cache, map);
+                if (!(entries instanceof Map)) continue;
+                for (Map.Entry<?, ?> entry : ((Map<?, ?>) entries).entrySet()) {
+                    if (!(entry.getValue() instanceof java.lang.ref.WeakReference)) continue;
+                    Object value = ((java.lang.ref.WeakReference<?>) entry.getValue()).get();
+                    Object key = entry.getKey();
+                    if (value == null || key == null || !hasField(key.getClass(), android.content.res.Resources.Theme.class)) continue;
+                    for (Field item : fields(value.getClass())) {
+                        if (read(value, item) != image) continue;
+                        for (Field field : fields(key.getClass())) if (field.getType() == int.class) {
+                            Object id = read(key, field);
+                            if (id instanceof Integer && (Integer) id != 0)
+                                return Uri.parse("android.resource://" + host.getContext().getPackageName() + "/" + id);
+                        }
+                    }
+                }
             }
         }
         return null;

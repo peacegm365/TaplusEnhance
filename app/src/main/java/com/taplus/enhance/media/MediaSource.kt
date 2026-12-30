@@ -24,6 +24,7 @@ internal object MediaSource {
             }.getOrNull()
             MediaCapture(uri.toString(), mime, name?.takeIf(String::isNotBlank) ?: "原文件",
                 video = mime.startsWith("video/"), animated = mime == "image/gif" || mime == "image/x-targa-gif")
+                .resolveImageFrames(context)
         }.getOrNull()
     }
 

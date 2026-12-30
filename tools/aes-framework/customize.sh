@@ -35,6 +35,10 @@ fail_install() {
         23) ui_print '请停用旧附加模块并重启，再安装本版本。' ;;
         2) ui_print '请从项目 Releases 重新下载完整的附加模块 ZIP 后再安装。' ;;
     esac
+    if [ "${aes_unofficial:-}" = true ]; then
+        [ -z "$report_path" ] || ui_print "本地诊断日志：$report_path"
+        abort '附加模块未安装完成。非官方 AES 不受支持，请勿反馈。'
+    fi
     ui_print '反馈入口：https://github.com/peacegm365/TaplusEnhance/issues/new'
     ui_print '请附上设备型号、完整系统版本、模块版本、当前 Root 管理器名称和版本，以及管理器中本次的完整安装日志。'
     if [ -n "$report_path" ]; then
@@ -86,6 +90,14 @@ ui_print '正在检查系统兼容性并准备增强组件…'
 status=0
 timeout 300 unshare -m /system/bin/sh "$MODPATH/files/prepare.sh" "$MODPATH" >> "$prepare_log" 2>&1 || status=$?
 printf '补丁生成退出码：%s\n' "$status" >> "$prepare_log"
+if grep -qx 'AES 签名：非官方' "$prepare_log"; then
+    aes_unofficial=true
+    ui_print '检测到非官方 AES，仍可正常安装。非官方版本不受支持，出现错误请勿反馈。'
+elif grep -qx 'AES 签名：官方' "$prepare_log"; then
+    ui_print 'AES：官方版本。'
+else
+    ui_print '无法确认 AES 是否为官方版本，不影响安装。'
+fi
 if [ "$status" -ne 0 ]; then
     rm -rf "$MODPATH/system" "$MODPATH/files/patch-work" "$MODPATH/client.jar" "$MODPATH/files/framework.path"
     : > "$MODPATH/skip_mount" 2>/dev/null || :
@@ -110,6 +122,8 @@ esac
 [ -f "$overlay_path" ] || fail_install 24 '组件生成不完整：缺少修补后的框架文件。'
 rm -rf "$MODPATH/files/patch-work"
 [ -f "$MODPATH/client.jar" ] || fail_install 24 '组件生成不完整：缺少根目录 AES 客户端。'
+
+/system/bin/sh "$MODPATH/service.sh" --channel || ui_print '更新渠道将在启动后同步。'
 
 # Register the per-boot effectiveness check outside module service hooks.
 status_dir=/data/adb/service.d

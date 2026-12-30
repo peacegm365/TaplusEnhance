@@ -5,13 +5,16 @@ import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.graphics.Bitmap;
+import android.graphics.PointF;
 import android.graphics.Rect;
+import android.graphics.Region;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inspector.WindowInspector;
 import android.webkit.WebView;
 import android.widget.ImageView;
 import android.widget.TextView;
@@ -25,6 +28,8 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import org.json.JSONArray;
 import dev.dragshare.catcher.Bridge;
+import dev.dragshare.catcher.CaptureRules;
+import dev.dragshare.catcher.DrawnContent;
 
 /**
  * 长按唤醒传送门时把当前窗口的控件树抓下来：
@@ -41,7 +46,7 @@ final class LayoutCapture {
     private static final String PORTAL_PERMISSION = "com.miui.contentextension.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION";
     private static final String PICK_KEY = "taplus_media_pick";
     private static final int MAX_NODES = 4096;
-    private static final int MAX_DEPTH = 48;
+    private static final int MAX_DEPTH = 64;
     private static final java.util.concurrent.ScheduledExecutorService WORKER =
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
     private static final int MAX_CHARS = 160000;
@@ -52,20 +57,32 @@ final class LayoutCapture {
     private static final int FLAG_ANIMATED = 4;
     private static final int FLAG_VIEWPORT = 8;
 
-    private static WeakReference<View> lastRoot;
-    private static WeakReference<View> lastAnchor;
-    private static Uri lastAnchorImage;
-    private static WeakReference<Object> lastInterceptor;
-    private static volatile String lastPick;
+    // A system shortcut can arrive after the native press for the same gesture.
+    // Keep each route's current pick and its node bindings together.
+    private static final LayoutCapture PRESS = new LayoutCapture();
+    private static final LayoutCapture SHORTCUT = new LayoutCapture();
+
+    private WeakReference<View> lastRoot;
+    private WeakReference<View> lastAnchor;
+    private Uri lastAnchorImage;
+    private WeakReference<Object> lastInterceptor;
+    private volatile String lastPick;
     // Only the layout worker reads or replaces this snapshot.
-    private static Intent lastLayout;
-    private static WeakReference<Activity> lastActivity;
-    private static Map<String, Bridge.ComposeImage> lastComposeImages = java.util.Collections.emptyMap();
+    private Intent lastLayout;
+    private WeakReference<Activity> lastActivity;
+    private Map<String, Bridge.ComposeImage> lastComposeImages = java.util.Collections.emptyMap();
+    private Map<String, DrawnContent.Part> lastDrawnImages = java.util.Collections.emptyMap();
     private static android.content.BroadcastReceiver receiver;
     private static boolean attached;
     private static final java.util.WeakHashMap<Activity, WeakReference<Object>> interceptors = new java.util.WeakHashMap<>();
 
     private LayoutCapture() {
+    }
+
+    private static LayoutCapture forPick(String pick) {
+        if (pick == null) return null;
+        if (pick.equals(PRESS.lastPick)) return PRESS;
+        return pick.equals(SHORTCUT.lastPick) ? SHORTCUT : null;
     }
 
     /** 每个宿主进程注册一次：弹窗挑完控件后回传“把这个控件的图导出来”。 */
@@ -81,31 +98,60 @@ final class LayoutCapture {
                     String pick = intent.getStringExtra(PICK_KEY);
                     String path = intent.getStringExtra("path");
                     String request = intent.getStringExtra("request");
-                    if (pick == null || !pick.equals(lastPick) || path == null || request == null
-                            || !request.matches("layout:[0-9a-f-]{36}")) return;
-                    if (lastComposeImages.containsKey(path)) {
-                        Uri source = resolveComposeImage(path);
-                        if (source != null) {
-                            Log.i(TAG, "layout Compose image request path=" + path);
-                            PickedMedia.fromLayoutImage(app, activity(), request, source);
-                        } else Log.i(TAG, "layout Compose image changed path=" + path);
+                    LayoutCapture capture = forPick(pick);
+                    if (path == null || request == null || !request.matches("layout:[0-9a-f-]{36}")) return;
+                    if (capture == null) {
+                        Log.i(TAG, request + " layout expired");
                         return;
                     }
-                    View node = resolve(lastRoot == null ? null : lastRoot.get(), path);
+                    View root = capture.lastRoot.get();
+                    Activity owner = capture.lastActivity.get();
+                    if (!PickedMedia.allowed(owner) || !PickedMedia.isPressRoot(owner.getWindow().peekDecorView(), root)) return;
+                    DrawnContent.Part drawn = capture.lastDrawnImages.get(path);
+                    if (drawn != null) {
+                        View host = resolve(root, path.substring(0, path.lastIndexOf('.')));
+                        if (host == null || CaptureRules.isComposeHost(host) || CaptureRules.flutterProvider(host) != null) return;
+                        Log.i(TAG, request + " layout drawn image");
+                        DrawnContent.Part current = drawn.frameIn(drawnParts(host));
+                        if (current != null) {
+                            PickedMedia.fromDrawnPart(app, request, host, current, current.bitmap(), drawn.sameImage(current));
+                        } else {
+                            CaptureDispatcher.finishCapturing(app, request);
+                        }
+                        return;
+                    }
+                    Bridge.ComposeImage snapshot = capture.lastComposeImages.get(path);
+                    if (snapshot != null) {
+                        if (snapshot.previewOnly()) {
+                            Log.i(TAG, request + " layout Compose selection preview only");
+                            return;
+                        }
+                        View host = resolveComposeImage(root, path, snapshot);
+                        if (host == null) {
+                            Log.i(TAG, request + " layout Compose image changed");
+                        } else if (snapshot.source != null) {
+                            Log.i(TAG, request + " layout Compose source=" + snapshot.source.getScheme());
+                            PickedMedia.fromLayoutImage(app, owner, request, snapshot.source);
+                        } else {
+                            String xml = snapshot.vectorXml();
+                            Bitmap bitmap = snapshot.bitmap();
+                            if (xml == null) PickedMedia.fromDrawnImage(app, request, bitmap);
+                            else PickedMedia.fromComposeVector(app, request, xml, bitmap != null ? bitmap : snapshot.drawPreview(host));
+                        }
+                        return;
+                    }
+                    View node = resolve(root, path);
                     if (node != null && node.isShown()) {
-                        Uri image = lastAnchor != null && lastAnchor.get() == node ? lastAnchorImage : null;
-                        Bundle stock = fetchStock(lastInterceptor == null ? null : lastInterceptor.get(), node, 2);
+                        Uri image = capture.lastAnchor.get() == node ? capture.lastAnchorImage : null;
+                        Bundle stock = fetchStock(capture.lastInterceptor.get(), node, 2);
                         // 只要还能取到原图来源就交给捕获流程，不再要求宿主把它判成图片。
-                        if (image == null && stock != null) image = PickedMedia.parseUri(stock.getString("imgUrl"));
+                        if (image == null && stock != null) image = PickedMedia.imageUri(stock);
                         Bitmap bitmap = stock == null ? null : stock.getParcelable("viewBitmap", Bitmap.class);
-                        Log.i(TAG, "layout node request path=" + path + " view=" + node.getClass().getName()
-                                + " stock=" + (stock == null ? "null" : "type=" + stock.getInt("catchType", 0)
-                                + " imgUrl=" + (stock.getString("imgUrl") == null ? "null" : stock.getString("imgUrl")))
-                                + " bitmap=" + (bitmap == null ? "null" : bitmap.getWidth() + "x" + bitmap.getHeight())
-                                + " resolvedImage=" + image);
+                        Log.i(TAG, request + " layout view=" + node.getClass().getName()
+                                + " bitmap=" + (bitmap != null) + " source=" + (image != null));
                         if (image == null && stock == null
                                 && !(node instanceof ImageView && ((ImageView) node).getDrawable() != null)) return;
-                        PickedMedia.fromLayoutResult(app, activity(), node, request, stock, image, bitmap);
+                        PickedMedia.fromLayoutResult(app, owner, node, request, stock, image, bitmap);
                     }
                 }
             };
@@ -122,10 +168,13 @@ final class LayoutCapture {
                         if (ACTION_BALL.equals(intent.getAction())) captureBall(intent);
                         else if (ACTION_REPLAY.equals(intent.getAction())) {
                             String pick = intent.getStringExtra(PICK_KEY);
-                            if (pick == null || !pick.equals(lastPick) || !enabled(app)) return;
+                            LayoutCapture capture = forPick(pick);
+                            if (capture == null || !enabled(app)) return;
+                            PickedMedia.replayAnimation(app, pick);
                             WORKER.execute(() -> {
-                                if (lastLayout != null && pick.equals(lastPick) && pick.equals(lastLayout.getStringExtra(PICK_KEY))) {
-                                    app.sendBroadcast(lastLayout);
+                                if (capture.lastLayout != null && pick.equals(capture.lastPick)
+                                        && pick.equals(capture.lastLayout.getStringExtra(PICK_KEY))) {
+                                    app.sendBroadcast(capture.lastLayout);
                                 }
                             });
                         } else captureShortcut(app, intent);
@@ -161,11 +210,26 @@ final class LayoutCapture {
                 + intent.getBooleanExtra("taplus_enh_intent_ball", false));
         if (pick == null || target == null || age < 0 || age > 1000 || !enabled(context)) return;
         Activity matched = find(target);
-        if (matched == null) return;
-        if (!matched.hasWindowFocus() && !intent.getBooleanExtra("taplus_enh_intent_ball", false)) return;
-        android.view.Window window = matched.getWindow();
-        if (window == null || (window.getAttributes().flags & android.view.WindowManager.LayoutParams.FLAG_SECURE) != 0) return;
-        publish(context, matched, window.peekDecorView(), pick, null, null, interceptorOf(matched));
+        if (!PickedMedia.allowed(matched)) return;
+        View decor = matched.getWindow().peekDecorView();
+        View root = decor;
+        if (intent.hasExtra("taplus_press_window")) {
+            android.os.IBinder token = intent.getExtras().getBinder("taplus_press_window");
+            if (token == null || decor == null) return;
+            if (decor.getWindowToken() != token) {
+                root = null;
+                for (View candidate : WindowInspector.getGlobalWindowViews()) {
+                    if (candidate.getWindowToken() == token) {
+                        root = candidate;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!PickedMedia.isPressRoot(decor, root)) return;
+        if (!matched.hasWindowFocus() && !root.hasWindowFocus()
+                && !intent.getBooleanExtra("taplus_enh_intent_ball", false)) return;
+        SHORTCUT.collectLayout(context, matched, root, pick, null, null, interceptorOf(matched));
     }
 
     /** 旧版框架会主动创建客户端，沿用进程接收器，落点校验和长按入口与新框架共用。 */
@@ -240,7 +304,11 @@ final class LayoutCapture {
 
     /** 抓树并发给传送门。 */
     static void publish(Context context, Activity activity, View anchor, String pick, Bundle result, Uri image, Object interceptor) {
-        if (context == null || anchor == null || pick == null) return;
+        PRESS.collectLayout(context, activity, anchor, pick, result, image, interceptor);
+    }
+
+    private void collectLayout(Context context, Activity activity, View anchor, String pick, Bundle result, Uri image, Object interceptor) {
+        if (context == null || anchor == null || pick == null || !PickedMedia.allowed(activity)) return;
         if (!enabled(context)) {
             Log.i(TAG, pick + " layout capture disabled by settings");
             return;
@@ -252,19 +320,21 @@ final class LayoutCapture {
             Map<String, Bridge.ComposeImage> composeImages = new HashMap<>();
             String path = pathTo(root, anchor);
             // Preserve the actual long-press hit even when it is beyond the walk budget.
-            if (path != null) {
-                Node selected = captureNode(anchor, path, (int) path.chars().filter(c -> c == '.').count(), result);
+            if (path != null && (result == null || !result.containsKey("taplus_drawn_rect"))) {
+                Node selected = captureNode(anchor, path, (int) path.chars().filter(c -> c == '.').count(), result, visibleScreenRect(anchor));
                 if (selected != null) nodes.add(selected);
             }
             List<CompletableFuture<List<Node>>> pages = new ArrayList<>();
-            collect(root, "0", 0, nodes, new int[] {MAX_NODES}, anchor, composeImages, pages);
+            Map<String, DrawnContent.Part> drawnImages = new HashMap<>();
+            collect(root, "0", 0, nodes, new int[] {MAX_NODES}, new Region(), anchor, composeImages, drawnImages, pages);
+            lastDrawnImages = drawnImages;
             lastRoot = new WeakReference<>(root);
             lastAnchor = new WeakReference<>(anchor);
             lastAnchorImage = image;
             lastInterceptor = new WeakReference<>(interceptor);
-            lastPick = pick;
             lastActivity = new WeakReference<>(activity);
             lastComposeImages = composeImages;
+            lastPick = pick;
             if (!composeImages.isEmpty()) Log.i(TAG, pick + " Compose images=" + composeImages.size());
             // Do not occupy the only worker while the renderer is busy. The shortcut opens at 650 ms.
             CompletableFuture<Void> ready = CompletableFuture.allOf(pages.toArray(new CompletableFuture<?>[0]));
@@ -297,42 +367,52 @@ final class LayoutCapture {
     }
 
     private static void collect(View view, String path, int depth, List<Node> out,
-                                int[] budget, View anchor, Map<String, Bridge.ComposeImage> composeImages,
-                                List<CompletableFuture<List<Node>>> pages) {
+                                int[] budget, Region covered, View anchor, Map<String, Bridge.ComposeImage> composeImages,
+                                Map<String, DrawnContent.Part> drawnImages, List<CompletableFuture<List<Node>>> pages) {
         if (view == null || budget[0] <= 0 || depth > MAX_DEPTH) return;
+        if (view.getVisibility() != View.VISIBLE || view.getAlpha() <= 0f) return;
+        Rect boundsOnScreen = visibleScreenRect(view);
+        // Non-clipping containers can have visible children outside their bounds.
+        boolean clips = !(view instanceof ViewGroup) || ((ViewGroup) view).getClipChildren();
+        boolean visible = boundsOnScreen != null && !covered.quickContains(boundsOnScreen);
+        if (visible && covered.isComplex() && !covered.quickReject(boundsOnScreen)) {
+            Region remaining = new Region(boundsOnScreen);
+            visible = remaining.op(covered, Region.Op.DIFFERENCE);
+        }
+        if (clips && !visible) return;
         budget[0]--;
-        if (view.getVisibility() != View.VISIBLE || view.getWidth() <= 0 || view.getHeight() <= 0
-                || view.getAlpha() <= 0f) return;
-        if (view instanceof WebView) {
-            android.graphics.Region area = visibleArea(view);
+        int start = out.size();
+        if (visible && view instanceof WebView) {
+            Region area = visibleArea(view);
             if (area != null) pages.add(captureHtml((WebView) view, path, depth, area));
-        } else if (view instanceof android.widget.FrameLayout && isGeckoView(view)) {
-            android.graphics.Region area = visibleArea(view);
+        } else if (visible && view instanceof android.widget.FrameLayout && isGeckoView(view)) {
+            Region area = visibleArea(view);
             if (area != null) captureGecko(view, path, depth, area, out);
             return;
         }
-        if (!(view instanceof ViewGroup)) {
-            if (view != anchor) {
-                Node node = captureNode(view, path, depth, null);
-                if (node != null) out.add(node);
-            }
-            return;
+        if (!(view instanceof ViewGroup) && view != anchor) {
+            Node node = captureNode(view, path, depth, null, boundsOnScreen);
+            if (node != null) out.add(node);
         }
-        if (!(view instanceof WebView)) {
-            List<Bridge.ComposeText> flutter = Bridge.flutterTexts(view);
-            List<Bridge.ComposeText> texts = new ArrayList<>();
-            List<Bridge.ComposeImage> images = new ArrayList<>();
-            Bridge.selectedComposeNodes(view, texts, images);
-            if (!flutter.isEmpty() || !texts.isEmpty() || !images.isEmpty()) {
-                android.graphics.Region host = visibleArea(view);
-                for (Bridge.ComposeText text : flutter) {
-                    Rect bounds = clipped(host, text.bounds);
-                    if (bounds != null) out.add(new Node(path + "." + text.key, "FlutterText", depth + 2,
-                            bounds.left, bounds.top, bounds.right, bounds.bottom, FLAG_TEXT, text.text));
+        boolean semantic = false;
+        if (visible && view instanceof ViewGroup && !(view instanceof WebView)) {
+            android.view.accessibility.AccessibilityNodeProvider flutter = CaptureRules.flutterProvider(view);
+            semantic = flutter != null || CaptureRules.isComposeHost(view);
+            if (semantic) {
+                Region host = visibleArea(view);
+                List<Bridge.ComposeText> texts;
+                List<Bridge.ComposeImage> images;
+                if (flutter != null) {
+                    texts = Bridge.Flutter.texts(view, flutter);
+                    images = java.util.Collections.emptyList();
+                } else {
+                    texts = new ArrayList<>();
+                    images = new ArrayList<>();
+                    Bridge.selectedComposeNodes(view, texts, images);
                 }
                 for (Bridge.ComposeText text : texts) {
                     Rect bounds = clipped(host, text.bounds);
-                    if (bounds != null) out.add(new Node(path + "." + text.key, "ComposeText", depth + 2,
+                    if (bounds != null) out.add(new Node(path + "." + text.key, flutter != null ? "FlutterText" : "ComposeText", depth + 2,
                             bounds.left, bounds.top, bounds.right, bounds.bottom, FLAG_TEXT, text.text));
                 }
                 for (Bridge.ComposeImage image : images) {
@@ -345,10 +425,48 @@ final class LayoutCapture {
                 }
             }
         }
-        ViewGroup group = (ViewGroup) view;
-        for (int index = 0; index < group.getChildCount() && budget[0] > 0; index++) {
-            collect(group.getChildAt(index), path + "." + index, depth + 1, out, budget, anchor, composeImages, pages);
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            int count = group.getChildCount();
+            int[] order = drawingOrder(group, count);
+            // Descendants of a translucent or transformed layer cannot hide earlier siblings.
+            Region layer = canCover(view) ? covered : new Region(covered);
+            for (int i = count - 1; i >= 0 && budget[0] > 0; i--) {
+                int index = order == null ? i : order[i];
+                collect(group.getChildAt(index), path + "." + index, depth + 1, out, budget, layer,
+                        anchor, composeImages, drawnImages, pages);
+            }
         }
+        if (!visible) return;
+        if (canCover(view) && view.isOpaque()) covered.op(boundsOnScreen, Region.Op.UNION);
+        if (budget[0] <= 0 || semantic || (out.size() != start && !CaptureRules.isDanmaku(view))) return;
+        List<DrawnContent.Part> parts = drawnParts(view);
+        for (int i = 0; i < parts.size() && budget[0] > 0; i++) {
+            DrawnContent.Part part = parts.get(i);
+            String key = path + ".d" + i;
+            Rect r = part.bounds;
+            boolean image = part.text == null;
+            if (image) drawnImages.put(key, part);
+            out.add(new Node(key, image ? "DrawnImage" : "DrawnText", depth + 1,
+                    r.left, r.top, r.right, r.bottom, image ? FLAG_IMAGE : FLAG_TEXT, image ? "" : part.text));
+            budget[0]--;
+        }
+    }
+
+    static List<DrawnContent.Part> drawnParts(View view) {
+        if (!CaptureRules.mayDraw(view) || !DrawnContent.supports(view)) return java.util.Collections.emptyList();
+        Region area = visibleArea(view);
+        return area == null ? java.util.Collections.emptyList() : DrawnContent.read(view, area);
+    }
+
+    static DrawnContent.Part drawnHit(View view, PointF point, Region area) {
+        if (!CaptureRules.mayDraw(view) || !DrawnContent.supports(view)) return null;
+        List<DrawnContent.Part> parts = DrawnContent.read(view, area);
+        for (int i = parts.size() - 1; i >= 0; i--) {
+            DrawnContent.Part part = parts.get(i);
+            if (part.bounds.contains((int) point.x, (int) point.y)) return part;
+        }
+        return null;
     }
 
     private static boolean isGeckoView(View view) {
@@ -358,7 +476,7 @@ final class LayoutCapture {
         return false;
     }
 
-    private static void captureGecko(View view, String path, int depth, android.graphics.Region area, List<Node> out) {
+    private static void captureGecko(View view, String path, int depth, Region area, List<Node> out) {
         int start = out.size();
         if (Build.VERSION.SDK_INT >= 34) {
             try {
@@ -387,7 +505,7 @@ final class LayoutCapture {
     }
 
     // Do not fall back to pixels for a page with protected fields.
-    private static boolean collectGecko(AccessibilityNodeInfo parent, String path, int depth, android.graphics.Region area,
+    private static boolean collectGecko(AccessibilityNodeInfo parent, String path, int depth, Region area,
                                      List<Node> out, int[] budget, long deadline) {
         if (depth >= MAX_DEPTH) return false;
         boolean restricted = false;
@@ -441,7 +559,7 @@ final class LayoutCapture {
             + "const text=value.slice(0,60000-chars);chars+=text.length;"
             + "out.push([l-x,t-y,a-x,b-y,text]);}return out;})()";
 
-    private static CompletableFuture<List<Node>> captureHtml(WebView web, String path, int depth, android.graphics.Region area) {
+    private static CompletableFuture<List<Node>> captureHtml(WebView web, String path, int depth, Region area) {
         CompletableFuture<List<Node>> page = new CompletableFuture<>();
         Rect frame = screenBoundsOf(web);
         try {
@@ -497,50 +615,89 @@ final class LayoutCapture {
         return rect;
     }
 
+    // Some pagers only initialize their custom order during drawing. Never mix a
+    // partial order with child indices if the callback fails during capture.
+    static int[] drawingOrder(ViewGroup parent, int count) {
+        if (count < 2) return null;
+        int[] order = new int[count];
+        int filled = 0;
+        try {
+            boolean[] seen = new boolean[count];
+            for (; filled < count; filled++) {
+                int index = Build.VERSION.SDK_INT >= 29 ? parent.getChildDrawingOrder(filled) : filled;
+                if (index < 0 || index >= count || seen[index]) break;
+                seen[index] = true;
+                order[filled] = index;
+            }
+        } catch (RuntimeException unavailable) {
+            // Use the complete natural order below.
+        }
+        if (filled != count) for (int i = 0; i < count; i++) order[i] = i;
+        // Android stably sorts the drawing order by elevation; paths still use child indices.
+        for (int i = 1; i < count; i++) {
+            int index = order[i], j = i;
+            float z = parent.getChildAt(index).getZ();
+            while (j > 0 && parent.getChildAt(order[j - 1]).getZ() > z) {
+                order[j] = order[j - 1];
+                j--;
+            }
+            order[j] = index;
+        }
+        return order;
+    }
+
+    private static boolean canCover(View view) {
+        return view.getAlpha() >= 1f && !view.getClipToOutline() && view.getRotation() == 0f
+                && view.getRotationX() == 0f && view.getRotationY() == 0f && view.getClipBounds() == null;
+    }
+
     // Only opaque siblings drawn above this branch can safely remove pixels.
-    private static android.graphics.Region visibleArea(View view) {
+    static Region visibleArea(View view) {
         if (!isDrawn(view)) return null;
         Rect rect = visibleScreenRect(view);
         if (rect == null) return null;
-        android.graphics.Region area = new android.graphics.Region(rect);
+        Region area = new Region(rect);
         for (View child = view; child != null;) {
             if (child.getAlpha() <= 0f) return null;
             if (child != view && child.getClipBounds() != null) {
                 Rect clip = visibleScreenRect(child);
-                if (clip == null || !area.op(clip, android.graphics.Region.Op.INTERSECT)) return null;
+                if (clip == null || !area.op(clip, Region.Op.INTERSECT)) return null;
             }
             if (!(child.getParent() instanceof ViewGroup)) break;
             ViewGroup parent = (ViewGroup) child.getParent();
+            int count = parent.getChildCount();
+            int[] order = drawingOrder(parent, count);
             boolean later = false;
-            for (int i = 0; i < parent.getChildCount(); i++) {
-                View sibling = parent.getChildAt(i);
+            for (int i = 0; i < count; i++) {
+                View sibling = parent.getChildAt(order == null ? i : order[i]);
+                if (sibling == null) continue;
                 if (sibling == child) { later = true; continue; }
-                if (sibling.getZ() < child.getZ() || (!later && sibling.getZ() == child.getZ())) continue;
-                if (sibling.getVisibility() != View.VISIBLE || sibling.getAlpha() < 1f
-                        || !sibling.isOpaque() || sibling.getClipToOutline() || sibling.getRotation() != 0f) continue;
+                if (!later || sibling.getVisibility() != View.VISIBLE || !canCover(sibling) || !sibling.isOpaque()) continue;
                 Rect cover = visibleScreenRect(sibling);
-                if (cover != null && !area.op(cover, android.graphics.Region.Op.DIFFERENCE)) return null;
+                if (cover != null && !area.op(cover, Region.Op.DIFFERENCE)) return null;
             }
             child = parent;
         }
         return area;
     }
 
-    private static Rect clipped(android.graphics.Region host, Rect bounds) {
+    private static Rect clipped(Region host, Rect bounds) {
         if (host == null) return null;
         if (host.quickContains(bounds)) return bounds;
-        android.graphics.Region part = new android.graphics.Region(host);
-        return part.op(bounds, android.graphics.Region.Op.INTERSECT) ? part.getBounds() : null;
+        Region part = new Region(host);
+        return part.op(bounds, Region.Op.INTERSECT) ? part.getBounds() : null;
     }
 
-    private static Node captureNode(View view, String path, int depth, Bundle stock) {
-        // Containers never contribute text. Only the picked one can carry a stock image.
+    private static Node captureNode(View view, String path, int depth, Bundle stock, Rect screenBounds) {
+        // Only the selected container may contribute an explicit AES result.
         int stockType = stock == null ? 0 : stock.getInt("catchType", 0);
-        if (view instanceof ViewGroup && stockType != 2) return null;
-        if (view instanceof TextView && stockType != 2 && ((TextView) view).length() == 0) return null;
-        android.graphics.Region area = visibleArea(view);
-        if (area == null) return null;
-        Rect screenBounds = area.getBounds();
+        boolean hasSource = PickedMedia.imageUri(stock) != null
+                || (stock != null && stock.getParcelable("viewBitmap", Bitmap.class) != null);
+        if (stockType != 2 && !hasSource) {
+            if (view instanceof ViewGroup && stockText(stock).isEmpty()) return null;
+            if (view instanceof TextView && ((TextView) view).length() == 0) return null;
+        }
+        if (screenBounds == null || !isDrawn(view)) return null;
         View root = view.getRootView();
         boolean windowSized = screenBounds.width() >= root.getWidth() * 0.95f
                 && screenBounds.height() >= root.getHeight() * 0.95f;
@@ -554,14 +711,16 @@ final class LayoutCapture {
         android.graphics.drawable.Drawable drawable = view instanceof ImageView ? ((ImageView) view).getDrawable() : null;
         boolean hasDrawable = drawable != null && drawable.getAlpha() > 0
                 && !(drawable instanceof android.graphics.drawable.ColorDrawable);
-        boolean image = hasDrawable || (stockType == 2 && (PickedMedia.parseUri(stock.getString("imgUrl")) != null
-                || PickedMedia.videoUri(view) != null));
-        if (windowSized && !image && !(view instanceof TextView)) return null;
+        boolean image = hasDrawable || hasSource
+                || (stockType == 2 && PickedMedia.videoUri(view) != null);
+        // A window-sized container's AES text belongs to its children, not the whole window.
+        if (windowSized && !image && !(view instanceof TextView)
+                && (view instanceof ViewGroup || stockText(stock).isEmpty())) return null;
         String text = "";
         if (!image) {
             text = textOf(view);
             if (text == null) return null;
-            if (text.isEmpty() && !(view instanceof TextView) && !(view instanceof ViewGroup)) {
+            if (text.isEmpty() && !(view instanceof TextView)) {
                 text = stockText(stock);
             }
         }
@@ -585,7 +744,7 @@ final class LayoutCapture {
         return text == null || text.toString().trim().isEmpty() ? "" : text.toString();
     }
 
-    private static void sendLayout(Context context, String pick, List<Node> nodes) {
+    private void sendLayout(Context context, String pick, List<Node> nodes) {
         StringBuilder out = new StringBuilder(4096);
         for (Node node : nodes) {
             out.append(node.path).append(FIELD).append(node.depth).append(FIELD)
@@ -609,11 +768,6 @@ final class LayoutCapture {
         lastLayout = intent;
         context.sendBroadcast(intent);
         Log.i(TAG, pick + " layout nodes=" + nodes.size() + " chars=" + out.length());
-    }
-
-    /** 抓帧需要窗口：记录最近一次被选中的应用 Activity。 */
-    static Activity activity() {
-        return lastActivity == null ? null : lastActivity.get();
     }
 
     private static Bundle fetchStock(Object interceptor, View view, int catchType) {
@@ -662,16 +816,11 @@ final class LayoutCapture {
         return "";
     }
 
-    private static Uri resolveComposeImage(String path) {
-        Bridge.ComposeImage snapshot = lastComposeImages.get(path);
-        if (snapshot == null) return null;
-        View host = resolve(lastRoot == null ? null : lastRoot.get(), path.substring(0, path.lastIndexOf(".c.")));
+    private static View resolveComposeImage(View root, String path, Bridge.ComposeImage snapshot) {
+        View host = resolve(root, path.substring(0, path.length() - snapshot.key.length() - 1));
         if (host == null || !host.isShown()) return null;
-        // A lazy item can be recycled while the portal is open. Require the same
-        // node, bounds and bound URL before exporting its source.
         for (Bridge.ComposeImage current : Bridge.selectedComposeImages(host)) {
-            if (current.key.equals(snapshot.key) && current.bounds.equals(snapshot.bounds)
-                    && current.source.equals(snapshot.source)) return snapshot.source;
+            if (snapshot.sameImage(current)) return host;
         }
         return null;
     }

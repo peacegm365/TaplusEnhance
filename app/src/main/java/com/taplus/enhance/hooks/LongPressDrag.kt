@@ -19,10 +19,13 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.widget.Toast
 import com.taplus.enhance.accessibility.CaptureRequest
+import com.taplus.enhance.config.Config
 import com.taplus.enhance.storage.ShareCache
 import com.taplus.enhance.util.L
 import com.taplus.enhance.runtime.HostWorkers
 import com.taplus.enhance.runtime.Runtime
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 
 /** The host owns the content. Only coordinates travel on the per-gesture system channel. */
 internal object LongPressDrag {
@@ -32,21 +35,23 @@ internal object LongPressDrag {
     private var current: Session? = null
 
     fun begin(ctx: Context, cl: ClassLoader, source: ComponentName, point: PointF, pointer: ResultReceiver,
-              layoutPick: String?, valid: () -> Boolean, open: (String?, Bitmap?, Rect, Bitmap) -> Unit) {
+              native: CompletableFuture<Bundle?>?, fallbackLayout: () -> String?, valid: () -> Boolean,
+              open: (String?, Bitmap?, Rect, Bitmap, String?) -> Unit) {
         current?.close()
-        val session = Session(ctx, cl, source, point, valid, open)
+        val session = Session(ctx, cl, source, point, native, valid, open)
         current = session
         main.postDelayed(session.expire, 30000L)
-        session.start(layoutPick)
+        session.start(fallbackLayout)
         pointer.send(0, Bundle().apply { putParcelable(DragPointer.EXTRA, DragPointer.endpoint(session.events)) })
     }
 
-    private data class Content(val text: String?, val image: Bitmap?, val bounds: Rect, val screen: Bitmap?) {
+    private data class Content(val text: String?, val image: Bitmap?, val bounds: Rect, val screen: Bitmap, val pick: String?) {
         val mime get() = if (image == null) "text/plain" else "image/png"
     }
 
     private class Session(val ctx: Context, val cl: ClassLoader, val source: ComponentName, val point: PointF,
-                          val valid: () -> Boolean, val open: (String?, Bitmap?, Rect, Bitmap) -> Unit) {
+                          val native: CompletableFuture<Bundle?>?, val valid: () -> Boolean,
+                          val open: (String?, Bitmap?, Rect, Bitmap, String?) -> Unit) {
         private var overlay: HaloDock? = null
         private var content: Content? = null
         private var active = false
@@ -66,9 +71,8 @@ internal object LongPressDrag {
                 when (resultCode) {
                     MotionEvent.ACTION_MOVE -> {
                         if (!pulled) {
-                            val dx = x - point.x
-                            val dy = y - point.y
-                            pulled = DragGesture.isPull(dx, dy, ctx.resources.displayMetrics.density)
+                            val dm = ctx.resources.displayMetrics
+                            pulled = DragGesture.isPull(point.x, x, y - point.y, dm.widthPixels, dm.density)
                         }
                         if (!active) {
                             active = true
@@ -95,9 +99,9 @@ internal object LongPressDrag {
             }
         }
 
-        fun start(layoutPick: String?) {
+        fun start(fallbackLayout: () -> String?) {
             captureWorker.execute {
-                val hit = runCatching { capture(layoutPick) }.onFailure { L.w("Drag", "capture: $it") }.getOrNull()
+                val hit = runCatching { capture(fallbackLayout) }.onFailure { L.w("Drag", "capture: $it") }.getOrNull()
                 if (hit == null || closed) { main.post { close() }; return@execute }
                 main.post {
                     if (closed) return@post
@@ -107,42 +111,77 @@ internal object LongPressDrag {
             }
         }
 
-        private fun webContent(pick: String, screen: Bitmap?): Content? {
-            val (pkg, raw) = MediaCaptureHook.layoutFor(pick) ?: return null
-            if (pkg != source.packageName) return null
-            val hit = PopupHook.layoutNodes(raw).filter {
-                (it.type == "HtmlText" || it.type == "HtmlImage") && point.x >= it.left && point.x < it.right &&
-                    point.y >= it.top && point.y < it.bottom
-            }.minByOrNull { (it.right - it.left).toLong() * (it.bottom - it.top) } ?: return null
-            val r = Rect(hit.left, hit.top, hit.right, hit.bottom)
-            if (hit.hasText) return Content(hit.text, null, r, screen)
-            if (screen == null || !r.intersect(0, 0, screen.width, screen.height)) return null
-            return Content(null, Bitmap.createBitmap(screen, r.left, r.top, r.width(), r.height()), r, screen)
-        }
-
-        private fun capture(layoutPick: String?): Content? {
+        private fun capture(fallbackLayout: () -> String?): Content? {
             if (!usable()) return null
-            // Freeze the source before waiting for accessibility or showing either drag window.
+            // The portal needs the original background even when the native hit needs no OCR.
             val screen = runCatching {
                 val capture = cl.cls("com.miui.contentextension.utils.DisplayCaptureUtils")
                     ?.method("getFullScreenshot", Context::class.java) ?: return@runCatching null
                 val original = capture.invoke(null, ctx.applicationContext) as? Bitmap ?: return@runCatching null
                 try { original.copy(Bitmap.Config.ARGB_8888, false) } finally { original.recycle() }
-            }.onFailure { L.w("Drag", "press screenshot: $it") }.getOrNull()
-            if (closed) return null
-            val node = runCatching { CaptureRequest.query(ctx, source, listOf(point),
-                SystemClock.uptimeMillis() + CaptureRequest.TIMEOUT_MS) }.getOrNull()
-            if (closed) return null
-            if (layoutPick != null) webContent(layoutPick, screen)?.let { return it }
-            if (node != null && node.text != "图片") return Content(node.text, null, Rect(node.bounds), screen)
-            if (screen == null || !usable() || point.x >= screen.width || point.y >= screen.height) return null
+            }.onFailure { L.w("Drag", "press screenshot: $it") }.getOrNull() ?: return null
+            if (closed || point.x >= screen.width || point.y >= screen.height) return null
+            val hit = try {
+                native?.get(1500L, TimeUnit.MILLISECONDS)
+            } catch (_: java.util.concurrent.TimeoutException) {
+                native?.complete(null)
+                native?.getNow(null)
+            }
+            if (!usable()) return null
+            val text = hit?.getString("viewContent")?.takeUnless { OcrFallbackHook.isDouyinPlaybackLabel(source.packageName, it) }
+            val image = hit != null && !hit.containsKey("viewContent")
+            val layoutEnabled = Config.layoutCaptureEnabled(ctx)
+            val pick = hit?.getString(MediaCaptureHook.PICK_ID)
+                ?: if (layoutEnabled) runCatching(fallbackLayout).getOrNull() else null
+            val bounds = (hit?.getParcelable(MediaCaptureHook.PICK_BOUNDS, Rect::class.java)
+                ?: hit?.getParcelable("view_rect", Rect::class.java))?.takeUnless { it.isEmpty }
+            val bitmap = if (image) hit?.getParcelable("viewBitmap", Bitmap::class.java)?.takeUnless { it.isRecycled } else null
+            val points = listOf(point)
+            fun content(value: String?, rect: Rect): Content? {
+                val r = Rect(rect)
+                if (!r.intersect(0, 0, screen.width, screen.height)) return null
+                if (!value.isNullOrBlank()) return Content(value, null, r, screen, pick)
+                val crop = bitmap ?: Bitmap.createBitmap(screen, r.left, r.top, r.width(), r.height())
+                return Content(null, crop, r, screen, pick)
+            }
+            if (pick != null && layoutEnabled) {
+                val layout = MediaCaptureHook.layoutFor(pick) ?: MediaCaptureHook.awaitDragLayout(pick, source.packageName)
+                if (!usable()) return null
+                if (layout?.first == source.packageName) {
+                    val nodes = PopupHook.layoutNodes(layout.second)
+                    val index = PopupHook.capturedNodeIndex(nodes, points, bounds, image)
+                    val selected = nodes.getOrNull(index) ?: nodes.asSequence().filter {
+                        point.x >= it.left && point.x < it.right && point.y >= it.top && point.y < it.bottom &&
+                            when {
+                                image -> it.hasImage
+                                text != null -> it.hasText && it.text.trim() == text.replace('\n', ' ')
+                                else -> !OcrFallbackHook.isDouyinPlaybackLabel(source.packageName, it.text)
+                            }
+                    }.minByOrNull { (it.right - it.left).toLong() * (it.bottom - it.top) }
+                    if (selected != null) {
+                        val value = when {
+                            selected.hasImage -> null
+                            selected.type == "HtmlText" || text == null -> selected.text
+                            selected.text.length > text.length && selected.text.contains(text) -> selected.text
+                            else -> text
+                        }
+                        return content(value, Rect(selected.left, selected.top, selected.right, selected.bottom))
+                    }
+                }
+            }
+            if (text != null || image) {
+                val rect = bounds ?: OcrFallbackHook.nativePressFrame(ctx, screen, points, bitmap != null) ?: return null
+                return content(text, rect)
+            }
+            val node = runCatching {
+                CaptureRequest.query(ctx, source, points, SystemClock.uptimeMillis() + CaptureRequest.TIMEOUT_MS)
+            }.getOrNull()
+            if (!usable()) return null
+            if (node != null && node.text != "图片" && !OcrFallbackHook.isDouyinPlaybackLabel(source.packageName, node.text))
+                content(node.text, node.bounds)?.let { return it }
             val match = OcrFallbackHook.scanPress(screen, point, ctx, cl)
-            if (layoutPick != null) webContent(layoutPick, screen)?.let { return it }
-            val r = Rect(match.bounds)
-            if (!r.intersect(0, 0, screen.width, screen.height)) return null
-            if (!match.text.isNullOrBlank()) return Content(match.text, null, r, screen)
-            if (r.width() == screen.width && r.height() == screen.height) return null
-            return Content(null, Bitmap.createBitmap(screen, r.left, r.top, r.width(), r.height()), r, screen)
+            if (match.text.isNullOrBlank() && match.bounds.width() == screen.width && match.bounds.height() == screen.height) return null
+            return content(match.text, match.bounds)
         }
 
         private fun background(block: () -> Unit) {
@@ -151,7 +190,7 @@ internal object LongPressDrag {
 
         private fun routes(hit: Content) = HaloRoutes(ctx, source.packageName, hit.text, hit.image,
             // The host's onStartPick requests a privacy update, which rejects the main looper.
-            portal = { background { open(hit.text, hit.image, hit.bounds, checkNotNull(hit.screen) { "Missing press screenshot" }) } },
+            portal = { background { open(hit.text, hit.image, hit.bounds, hit.screen, hit.pick) } },
             share = { component -> share(hit, component) },
             background = ::background)
 
@@ -179,6 +218,7 @@ internal object LongPressDrag {
 
         fun close(dropped: Boolean = false) {
             closed = true
+            native?.complete(null)
             main.removeCallbacks(expire)
             overlay?.dismiss(dropped)
             overlay = null
@@ -191,16 +231,12 @@ internal object LongPressDrag {
             Toast.makeText(ctx, "无法打开目标", Toast.LENGTH_SHORT).show()
         }
 
-        private fun share(hit: Content, app: ComponentName?) {
+        private fun share(hit: Content, app: ComponentName) {
             val send = Intent(Intent.ACTION_SEND).setType(hit.mime).setComponent(app)
-            fun launch() {
-                val target = if (app == null) Intent.createChooser(send, "分享") else send
-                HaloRoutes.launch(ctx, target, app != null)
-            }
             val image = hit.image
             if (image == null) {
                 send.putExtra(Intent.EXTRA_TEXT, hit.text)
-                launch()
+                HaloRoutes.launch(ctx, send, small = true)
                 return
             }
             worker.execute {
@@ -211,7 +247,7 @@ internal object LongPressDrag {
                         send.putExtra(Intent.EXTRA_STREAM, uri)
                         send.clipData = ClipData.newRawUri(null, uri)
                         send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        launch()
+                        HaloRoutes.launch(ctx, send, small = true)
                     } catch (e: Exception) {
                         ShareCache.discard(ctx, local)
                         throw e

@@ -6,7 +6,6 @@ import android.net.Uri
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -52,7 +51,6 @@ import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
-import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /** Both routes use the existing host AboutActivity and its lifecycle/back stack. */
@@ -71,7 +69,6 @@ internal fun UpdateContent(
     val backdrop = if (isRuntimeShaderSupported()) rememberLayerBackdrop() else null
     val snackbar = remember { SnackbarHostState() }
     var testing by remember { mutableStateOf(UpdateMonitor.acceptsTesting(activity)) }
-    var mirrorEdit by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     val release = UpdateMonitor.release
     val checking = UpdateMonitor.checking
@@ -121,7 +118,7 @@ internal fun UpdateContent(
                         }),
                         backdrop = backdrop,
                         onClick = {
-                            if (newer && release != null) open(release.apkUrl?.let { UpdateMonitor.downloadUrl(activity, it) } ?: release.pageUrl)
+                            if (newer && release != null) open(release.apkUrl ?: release.pageUrl)
                             else UpdateMonitor.check(activity, force = true)
                         },
                         enabled = !checking,
@@ -129,7 +126,7 @@ internal fun UpdateContent(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     if (newer && release?.addonUrl != null) TextButton(
-                        text = stringResource(R.string.update_download_addon), onClick = { open(UpdateMonitor.downloadUrl(activity, release.addonUrl)) },
+                        text = stringResource(R.string.update_download_addon), onClick = { open(release.addonUrl) },
                     )
                 }
             },
@@ -155,7 +152,6 @@ internal fun UpdateContent(
                                         if (UpdateMonitor.setAcceptsTesting(activity, next)) testing = next else message = saveFailed
                                     })
                                 })
-                            ArrowPreference(title = "镜像下载", onClick = { mirrorEdit = true })
                         }
                     }
                 } else {
@@ -194,11 +190,6 @@ internal fun UpdateContent(
                     }
                 }
             }
-            if (mirrorEdit) CopyMirrorDialog(
-                initialUrl = UpdateMonitor.mirrorUrl(activity), initialEnabled = UpdateMonitor.mirrorEnabled(activity),
-                onDismiss = { mirrorEdit = false },
-                onSave = { url, enabled -> UpdateMonitor.saveMirror(activity, url, enabled) },
-            )
         }
     }
 }

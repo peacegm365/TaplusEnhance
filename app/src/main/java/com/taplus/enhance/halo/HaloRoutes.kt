@@ -30,7 +30,7 @@ internal class HaloRoutes(
     private val text: String?,
     private val image: Bitmap?,
     private val portal: () -> Unit,
-    private val share: (ComponentName?) -> Unit,
+    private val share: (ComponentName) -> Unit,
     private val background: (() -> Unit) -> Unit,
 ) {
     private val pm = ctx.packageManager
@@ -44,11 +44,9 @@ internal class HaloRoutes(
 
     fun pins(): List<HaloDock.Item> {
         val dark = ctx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
-        fun icon(id: String) = HaloIcons.loadPinnedUtilityIcon(id, px(44), dark)
         return listOf(
             HaloDock.Item("传送门", HaloIcons.round(pm.getApplicationIcon(Config.HOST), px(44)), drop = portal),
-            HaloDock.Item("复制", icon("copy")) { copy(text) },
-            HaloDock.Item("分享", icon("share")) { share(null) }
+            HaloDock.Item("复制", HaloIcons.copyIcon(px(44), dark)) { copy(text) }
         )
     }
 
@@ -70,6 +68,7 @@ internal class HaloRoutes(
         val result = mutableListOf<Pair<String, HaloDock.Item>>()
         val seen = mutableSetOf<String>()
         if (image != null && "com.xiaomi.scanner" in packages) {
+            seen.add("com.xiaomi.scanner")
             result += "com.xiaomi.scanner" to HaloDock.Item("识别二维码", HaloIcons.round(pm.getApplicationIcon("com.xiaomi.scanner"), size)) {
                 ImageScanAction.launch(ctx, ImageScanAction.QR) { image }
             }
@@ -78,13 +77,14 @@ internal class HaloRoutes(
             if (closed()) return emptyList()
             val rule = match.rule
             if (rule.id in setOf("taplus_portal", "copy") || !rule.enabled) continue
-            val pkg = rule.packageName
-            val directShare = rule.schemeTemplate == "action://share"
+            val pkg = if (rule.id == "browser") HaloIcons.defaultBrowser(ctx) else rule.packageName
             val sendTo = shares[pkg]?.activityInfo
+            val directShare = rule.schemeTemplate == "action://share" ||
+                (image != null && sendTo != null && rule.schemeTemplate != "action://save_gallery")
             val secondary = if (SecondaryActions.isWeChatRule(rule)) qrActions
                 else SecondaryActions.resolve(match, payload, null, packages)
             if (directShare && sendTo == null && secondary.isEmpty()) continue
-            if (directShare) seen.add(pkg)
+            if (pkg.isNotBlank() && !seen.add(pkg)) continue
             val icon = HaloIcons.loadRoundedIcon(ctx, rule, size)
             result += pkg to HaloDock.Item(rule.name, icon, secondary) {
                 when {

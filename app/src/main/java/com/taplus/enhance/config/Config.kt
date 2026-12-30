@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.util.Log
+import android.view.MotionEvent
 import java.util.concurrent.ConcurrentHashMap
 
 /** 设置页一行：key + 标题 + 副标题 + 默认值。 */
@@ -56,6 +57,9 @@ object Config {
     const val PP_OCR = PREFIX + "pp_ocr"
     /** 当前外部文字 OCR 引擎 id（OcrEngine.id）；空/unset 表示用内置 PP-OCRv5。 */
     const val OCR_ENGINE = PREFIX + "ocr_engine"
+    const val CAPTURE_MOUSE_BUTTON = PREFIX + "capture_mouse_button"
+    const val DRAG_MOUSE_BUTTON = PREFIX + "drag_mouse_button"
+    val MOUSE_BUTTONS = listOf(MotionEvent.BUTTON_PRIMARY, MotionEvent.BUTTON_TERTIARY, MotionEvent.BUTTON_SECONDARY)
     /** 双指长按的第二指落下间隔(ms)，由重打包 AES 的 Bridge 读取。 */
     const val DRAG_HOLD_DELAY = PREFIX + "drag_hold_delay"
     const val NATIVE_HOLD_DELAY = PREFIX + "native_hold_delay"
@@ -131,25 +135,25 @@ object Config {
             PC_MODE,
             "平板桌面模式下也允许呼出",
             "桌面模式下允许触发传送门",
-            false,
+            true,
         ),
         SwitchMeta(
             FLIP_TINY,
             "旁路翻盖小屏判定",
             "允许在翻盖设备的小屏上触发传送门",
-            false,
+            true,
         ),
         SwitchMeta(
             CTA_BYPASS,
             "跳过 CTA / 隐私弹窗",
             "已同意过的设备不需要它；打开后不再弹 CTA 与隐私页",
-            false,
+            true,
         ),
         SwitchMeta(
             ANALYTICS_OFF,
             "关闭埋点上报",
             "吞掉 Analy 的 track* 上报",
-            false,
+            true,
         ),
     )
 
@@ -177,6 +181,10 @@ object Config {
         bindObservers(ctx)
         return value
     }
+
+    fun mouseButton(ctx: Context, key: String): Int = globalString(ctx, key)?.toIntOrNull()
+        ?.takeIf { it in MOUSE_BUTTONS }
+        ?: if (key == DRAG_MOUSE_BUTTON) MotionEvent.BUTTON_SECONDARY else MotionEvent.BUTTON_PRIMARY
 
     fun nativeHoldDelay(ctx: Context): Int = globalString(ctx, NATIVE_HOLD_DELAY)?.toIntOrNull()
         ?.takeIf { it in NATIVE_HOLD_CHOICES } ?: NATIVE_HOLD_DEFAULT

@@ -13,6 +13,7 @@ import android.database.ContentObserver
 import android.graphics.PointF
 import android.os.UserManager
 import android.os.Binder
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -24,6 +25,7 @@ import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.ViewConfiguration
+import android.view.WindowManager.LayoutParams
 import com.taplus.enhance.accessibility.CaptureRequest
 import com.taplus.enhance.config.Config
 import com.taplus.enhance.util.L
@@ -34,6 +36,9 @@ import org.json.JSONObject
 
 /** Default-display observer; can cancel an app's qualified long-press stream. */
 internal object ScreenHoldHook {
+    const val WINDOW = "taplus_press_window"
+    const val SUBWINDOW = "taplus_press_subwindow"
+    const val MOUSE = "taplus_press_mouse"
     const val ACTION = "com.taplus.enhance.SCREEN_HOLD"
     const val SERVICE = "com.miui.contentextension.services.TextContentExtensionService"
     const val K_ENABLED = "content_catcher_network_enabled_content_extension"
@@ -72,6 +77,8 @@ internal object ScreenHoldHook {
         val getDisplay = wms.method("getDefaultDisplayContentLocked") ?: return
         val hit = display.method("getTouchableWinAtPointLocked", Float::class.javaPrimitiveType!!, Float::class.javaPrimitiveType!!) ?: return
         val secure = window.method("isSecureLocked") ?: return
+        val client = window.field("mClient") ?: return
+        val attrs = window.field("mAttrs") ?: return
         val record = window.field("mActivityRecord") ?: return
         val component = activity.field("mActivityComponent") ?: return
         val uid = window.field("mOwnerUid") ?: return
@@ -123,13 +130,19 @@ internal object ScreenHoldHook {
                     }
                 }, send = { hold, drag ->
                     if (canCapture(hold.target.app)) {
+                        // View.getWindowToken() is the client IWindow, not the input channel.
+                        val token = (client.get(hold.target.window) as android.os.IInterface).asBinder()
+                        val type = (attrs.get(hold.target.window) as LayoutParams).type
                         val intent = Intent(ACTION).setClassName(Config.HOST, SERVICE)
+                            .putExtras(Bundle().apply { putBinder(WINDOW, token) })
+                            .putExtra(SUBWINDOW, type != LayoutParams.TYPE_BASE_APPLICATION)
                             .putExtra("target", hold.target.app).putExtra("at", SystemClock.uptimeMillis())
                             .putExtra("x", hold.x).putExtra("y", hold.y)
+                        if (hold.mouse) intent.putExtra(MOUSE, true)
                         if (drag != null) intent.putExtra(DragPointer.EXTRA, drag.connection)
                         else intent.putExtra("downTime", hold.down)
                         hold.second?.let { intent.putExtra("x2", it.x).putExtra("y2", it.y) }
-                        val launch = if (drag != null) startDrag else start
+                        val launch = if (drag != null || hold.mouse) startDrag else start
                         launch.invoke(ctx, intent, userOf.invoke(null, hold.target.user)) == ComponentName(Config.HOST, SERVICE)
                     } else false
                 })
@@ -149,7 +162,11 @@ internal object ScreenHoldHook {
                 val gate = if (android.os.Build.VERSION.SDK_INT >= 34) CaptureRequest.gate { app, points ->
                     val first = targetAt(points.first().x, points.first().y)
                     first?.app == app && (points.size == 1 || targetAt(points[1].x, points[1].y) == first) &&
-                        Settings.System.getInt(resolver, K_ENABLED, 0) == 1 &&
+                        // The accessibility fallback reads only the active window, not a non-focusable popup.
+                        synchronized(globalLock) {
+                            val dc = getDisplay.invoke(self)
+                            dc != null && dc.fieldDeep("mCurrentFocus")?.get(dc) === first.window
+                        } && Settings.System.getInt(resolver, K_ENABLED, 0) == 1 &&
                         observer.allowed(app.packageName) && canCapture(app)
                 } else null
                 fun refreshMonitor() {
@@ -280,7 +297,9 @@ internal object ScreenHoldHook {
     }
 
     private data class Target(val window: Any, val app: ComponentName, val user: Int, val inputToken: IBinder)
-    private data class Hold(val target: Target, val down: Long, val x: Float, val y: Float, val second: PointF? = null)
+    private data class Hold(val target: Target, val down: Long, val x: Float, val y: Float, val mouseButton: Int, val second: PointF? = null) {
+        val mouse get() = mouseButton != 0
+    }
 
     private class Observer(
         private val ctx: Context,
@@ -303,7 +322,7 @@ internal object ScreenHoldHook {
         private var secondId = -1
         private var fired = false
         private var captured = false
-        private fun stillHolding(pending: Hold): Boolean = enabled() &&
+        private fun stillHolding(pending: Hold): Boolean = enabled(pending.mouse) &&
             Settings.System.getInt(settings, "support_long_press_mode", 1) == mode &&
             target(pending.x, pending.y) == pending.target &&
             (pending.second?.let { target(it.x, it.y) == pending.target } != false) &&
@@ -349,7 +368,7 @@ internal object ScreenHoldHook {
                 if (suppressEnabled() && pending.second != null) captured = suppress(pending)
             }.onFailure { L.w("ScreenHold", "gesture suppression failed: ${it.javaClass.simpleName}") }
             runCatching {
-                if (forceEnabled()) send(pending, null)
+                if (pending.mouse || forceEnabled()) send(pending, null)
             }.onFailure { L.w("ScreenHold", "request failed: ${it.javaClass.simpleName}") }
         }
 
@@ -359,26 +378,41 @@ internal object ScreenHoldHook {
 
         private fun handle(e: MotionEvent) {
             check(Looper.myLooper() === handler.looper)
-            if (!e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) || !usable() ||
+            val mouse = e.isFromSource(InputDevice.SOURCE_MOUSE)
+            var action = e.actionMasked
+            if (mouse && action != MotionEvent.ACTION_DOWN) {
+                val pending = hold?.takeIf { it.mouse } ?: return
+                // Android may send BUTTON_RELEASE with an empty buttonState before UP.
+                if (action == MotionEvent.ACTION_BUTTON_RELEASE && e.actionButton == pending.mouseButton && e.buttonState == 0) {
+                    action = MotionEvent.ACTION_UP
+                } else if (action == MotionEvent.ACTION_SCROLL || action == MotionEvent.ACTION_BUTTON_RELEASE ||
+                    (action != MotionEvent.ACTION_UP && e.buttonState != pending.mouseButton)) {
+                    return reset()
+                }
+            }
+            if ((!mouse && !e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)) || !usable() ||
+                (!mouse && hold?.mouse == true && action != MotionEvent.ACTION_DOWN) ||
                 e.flags and MotionEvent.FLAG_WINDOW_IS_OBSCURED != 0) {
                 reset()
                 return
             }
-            if (dragCandidate && e.actionMasked == MotionEvent.ACTION_MOVE && e.eventTime >= dragAt && drag != null) {
+            if (dragCandidate && action == MotionEvent.ACTION_MOVE && e.eventTime >= dragAt && drag != null) {
                 handler.removeCallbacks(armDrag)
                 armDrag.run()
             }
             if (!dragCandidate) drag?.let { stream ->
-                when (e.actionMasked) {
+                when (action) {
                     MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
                         val pending = hold ?: return reset()
                         // A stationary long press belongs to the app until the user actually pulls.
-                        if (!captured && e.actionMasked == MotionEvent.ACTION_MOVE && canSuppress() &&
-                            DragGesture.isPull(e.x - pending.x, e.y - pending.y, ctx.resources.displayMetrics.density)) {
-                            captured = suppress(pending)
+                        if (!captured && action == MotionEvent.ACTION_MOVE && canSuppress()) {
+                            val dm = ctx.resources.displayMetrics
+                            if (DragGesture.isPull(pending.x, e.x, e.y - pending.y, dm.widthPixels, dm.density)) {
+                                captured = suppress(pending)
+                            }
                         }
-                        stream.update(e.actionMasked, e.x, e.y)
-                        if (e.actionMasked == MotionEvent.ACTION_UP) {
+                        stream.update(action, e.x, e.y)
+                        if (action == MotionEvent.ACTION_UP) {
                             drag = null
                             reset()
                         }
@@ -387,23 +421,28 @@ internal object ScreenHoldHook {
                 }
                 return
             }
-            when (e.actionMasked) {
+            when (action) {
                 MotionEvent.ACTION_DOWN -> {
                     reset()
-                    if (!enabled()) return
+                    if (!enabled(mouse)) return
                     mode = Settings.System.getInt(settings, "support_long_press_mode", 1)
-                    dragCandidate = mode != 1 && Config.dragEnabled(ctx)
-                    if (mode !in 1..2 && !dragCandidate) return
+                    val button = if (mouse) e.buttonState else 0
+                    dragCandidate = mode != 1 && Config.dragEnabled(ctx) &&
+                        (!mouse || button == Config.mouseButton(ctx, Config.DRAG_MOUSE_BUTTON))
+                    if (!dragCandidate) {
+                        if (mode !in 1..2) return
+                        if (mouse && button != Config.mouseButton(ctx, Config.CAPTURE_MOUSE_BUTTON)) return
+                    }
                     val app = target(e.x, e.y) ?: return
                     if (!allowed(app.app.packageName)) return
-                    hold = Hold(app, e.downTime, e.x, e.y)
+                    hold = Hold(app, e.downTime, e.x, e.y, button)
                     firstId = e.getPointerId(0)
                     if (dragCandidate) {
                         // Snapshot the drag delay once for both the timer and queued moves.
                         dragAt = e.downTime + Config.dragHoldDelay(ctx)
                         handler.postAtTime(prepareDrag, minOf(dragAt, e.downTime + 200L))
                         handler.postAtTime(armDrag, dragAt)
-                    } else if (mode == 1) schedule(e.eventTime)
+                    } else if (mouse || mode == 1) schedule(e.eventTime)
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     val pending = hold ?: return
@@ -464,7 +503,9 @@ internal object ScreenHoldHook {
         private fun schedule(eventTime: Long, allowGestureSuppression: Boolean = false) {
             val nativeDelay = Settings.System.getInt(settings, "support_long_press_time_out", Config.nativeHoldDelay(ctx))
                 .takeIf { it > 0 } ?: Config.nativeHoldDelay(ctx)
-            if (forceEnabled() || (allowGestureSuppression && suppressEnabled())) {
+            if (hold?.mouse == true) {
+                handler.postAtTime(fire, eventTime + nativeDelay)
+            } else if (forceEnabled() || (allowGestureSuppression && suppressEnabled())) {
                 handler.postAtTime(fire, eventTime + nativeDelay + Config.forceHoldExtra(ctx))
             }
         }
@@ -492,8 +533,8 @@ internal object ScreenHoldHook {
 
         private fun suppressEnabled() = canSuppress() && Config.globalString(ctx, Config.SUPPRESS_APP_HOLD) == "true"
 
-        private fun enabled() = usable() && Settings.System.getInt(settings, K_ENABLED, 0) == 1 &&
-            (forceEnabled() || suppressEnabled() || Config.dragEnabled(ctx))
+        private fun enabled(mouse: Boolean = false) = usable() && Settings.System.getInt(settings, K_ENABLED, 0) == 1 &&
+            (mouse || forceEnabled() || suppressEnabled() || Config.dragEnabled(ctx))
 
         fun allowed(pkg: String): Boolean {
             if (pkg == "com.miui.personalassistant" || pkg == "com.android.systemui" || pkg == "com.miui.home") return false

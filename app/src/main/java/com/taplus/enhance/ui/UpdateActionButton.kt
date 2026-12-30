@@ -12,11 +12,8 @@ import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.blur.Backdrop
 import top.yukonga.miuix.kmp.glass.glassPanel
-import top.yukonga.miuix.kmp.material.GlassColorBlendMode
-import top.yukonga.miuix.kmp.material.GlassColorLayer
+import top.yukonga.miuix.kmp.glass.GlassTopAppBarDefaults
 import top.yukonga.miuix.kmp.material.GlassDefaults
-import top.yukonga.miuix.kmp.material.GlassEdgeStrokes
-import top.yukonga.miuix.kmp.material.GlassMaterial
 import top.yukonga.miuix.kmp.material.GlassShape
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -32,7 +29,7 @@ internal fun UpdateActionButton(
 ) {
     val colors = MiuixTheme.colorScheme
     val dark = colors.background.luminance() < 0.5f
-    val shape = remember { GlassShape(ButtonDefaults.CornerRadius) }
+    val shape = remember { GlassShape(50.dp) }
     Button(
         onClick = onClick,
         enabled = enabled,
@@ -40,13 +37,12 @@ internal fun UpdateActionButton(
             backdrop = backdrop,
             shape = shape,
             style = GlassDefaults.style(dark),
-            material = GlassMaterial(blurRadius = 12.dp,
-                first = GlassColorLayer(colors.surface.copy(alpha = 0.12f), GlassColorBlendMode.SrcOver)),
-            stroke = if (dark) GlassEdgeStrokes.MiddleDark else GlassEdgeStrokes.MiddleLight,
+            material = GlassTopAppBarDefaults.buttonMaterial(),
+            stroke = GlassTopAppBarDefaults.buttonStroke(),
             shadow = null,
             // The flat glass material keeps blur/highlights without the AGSL refraction array.
             shading = false,
-            fallback = Modifier.background(colors.surfaceContainer, shape),
+            fallback = Modifier.background(colors.surfaceContainerHigh, shape),
         ),
         colors = ButtonDefaults.buttonColors(
             color = Color.Transparent,

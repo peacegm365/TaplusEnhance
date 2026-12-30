@@ -1440,18 +1440,6 @@ public final class Bridge {
     }
 
     /**
-     * Classify a view once per class. The old implementation ran
-     * Class.getDeclaredMethods()/getMethods() for every node of the window on
-     * every long press, which is why simple pages could still stutter.
-     */
-    private static boolean isObfuscatedAndroidComposeView(View view) {
-        return (view instanceof ViewGroup)
-                && (view instanceof android.view.ViewTreeObserver.OnGlobalLayoutListener)
-                && (view instanceof android.view.ViewTreeObserver.OnScrollChangedListener)
-                && (view instanceof android.view.ViewTreeObserver.OnTouchModeChangeListener);
-    }
-
-    /**
      * Compose's AndroidViewsHandler is an interop container for AndroidView nodes.
      * It lives in androidx.compose.ui.platform, but it has no semantics owner. It is
      * also full-screen and transparent when no AndroidView is present, so a naive
@@ -1498,9 +1486,7 @@ public final class Bridge {
                 // Compose interop container: traverse its native children instead of
                 // treating it as a semantics owner (it has none).
                 kind = VIEW_KIND_NORMAL;
-            } else if (name.contains("AndroidComposeView") || name.contains("compose.ui.platform")
-                    || isObfuscatedAndroidComposeView(view)
-                    || findMethod(clazz, "getSemanticsOwner") != null) {
+            } else if (name.contains("compose.ui.platform") || CaptureRules.isComposeHost(view)) {
                 kind = VIEW_KIND_COMPOSE;
             } else if (isWebViewLikeRaw(view)) {
                 kind = VIEW_KIND_WEBVIEW;
@@ -1615,31 +1601,6 @@ public final class Bridge {
             }
             if (child instanceof ViewGroup) {
                 View found = findWebViewInDescendants((ViewGroup) child, rawX, rawY, depth + 1);
-                if (found != null) {
-                    return found;
-                }
-            }
-        }
-        return null;
-    }
-
-    private static View findComposeViewAt(View root, float rawX, float rawY) {
-        if (root == null || root.getVisibility() != View.VISIBLE) {
-            return null;
-        }
-        int[] location = new int[2];
-        root.getLocationOnScreen(location);
-        if (rawX < location[0] || rawX > location[0] + root.getWidth()
-                || rawY < location[1] || rawY > location[1] + root.getHeight()) {
-            return null;
-        }
-        if (isComposeView(root)) {
-            return root;
-        }
-        if (root instanceof ViewGroup) {
-            ViewGroup group = (ViewGroup) root;
-            for (int i = group.getChildCount() - 1; i >= 0; i--) {
-                View found = findComposeViewAt(group.getChildAt(i), rawX, rawY);
                 if (found != null) {
                     return found;
                 }
@@ -2390,7 +2351,8 @@ public final class Bridge {
      * an already exposed Flutter accessibility provider. This runs in the source
      * app process and does not enable an AccessibilityService.
      */
-    public static Bundle extractSemanticContentAtPoint(Activity activity, View view, float rawX, float rawY) {
+    public static Bundle extractSemanticContentAtPoint(Activity activity, View view, float rawX, float rawY, PointF other,
+                                                       AccessibilityNodeProvider flutter) {
         try {
             if (activity == null || view == null || Float.isNaN(rawX) || Float.isNaN(rawY)
                     || Float.isInfinite(rawX) || Float.isInfinite(rawY)
@@ -2402,51 +2364,94 @@ public final class Bridge {
             if (window == null || (window.getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) != 0) {
                 return null;
             }
-            View decor = window.peekDecorView();
-            if (decor == null) return null;
-
-            View compose = findComposeAncestorAt(view, rawX, rawY);
-            if (compose == null) compose = findComposeViewAt(view, rawX, rawY);
-            if (compose == null) compose = findComposeViewAt(decor, rawX, rawY);
-            if (compose != null) {
-                Bundle hit = composeContentAtPoint(compose, rawX, rawY);
-                if (hit != null) return hit;
-                Bundle text = extractHybridComposeContent(compose, rawX, rawY, true, false);
-                if (!hasSemanticText(text)) text = extractCompose(compose, rawX, rawY, true, false);
-                if (hasSemanticText(text)) {
-                    if (text.containsKey("taplus_compose_rect")) {
-                        text.putString("coordinate", ((int) rawX) + "-" + ((int) rawY));
-                        return text;
-                    }
-                    return semanticTextResult(text.getString("viewContent"), rawX, rawY);
-                }
+            if (flutter != null) return Flutter.hit(view, flutter, rawX, rawY);
+            Bundle hit = composeContentAtPoint(view, rawX, rawY);
+            // Both fingers can land in one AndroidComposeView. Prefer a real node to row padding.
+            if (hit == null && other != null) {
+                hit = composeContentAtPoint(view, other.x, other.y);
             }
-
-            View flutter = findFlutterAncestor(view);
-            if (flutter == null) flutter = findFlutterViewAt(view, rawX, rawY);
-            if (flutter == null) flutter = findFlutterViewAt(decor, rawX, rawY);
-            if (flutter != null) {
-                ComposeText hit = null;
-                for (ComposeText node : flutterTexts(flutter)) {
-                    if (!node.bounds.contains((int) rawX, (int) rawY)) continue;
-                    if (hit == null || (long) node.bounds.width() * node.bounds.height()
-                            < (long) hit.bounds.width() * hit.bounds.height()) hit = node;
+            if (hit != null) return hit;
+            Bundle text = extractHybridComposeContent(view, rawX, rawY, true, false);
+            if (!hasSemanticText(text)) text = extractCompose(view, rawX, rawY, true, false);
+            if (hasSemanticText(text)) {
+                if (text.containsKey("taplus_compose_rect")) {
+                    text.putString("coordinate", ((int) rawX) + "-" + ((int) rawY));
+                    return text;
                 }
-                if (hit != null) {
-                    Bundle result = semanticTextResult(hit.text, rawX, rawY);
-                    if (result != null) {
-                        result.putString("taplus_flutter_node", hit.key);
-                        result.putParcelable("taplus_flutter_rect", hit.bounds);
-                        return result;
-                    }
-                }
-                String text = accessibilityText(flutter, new PointF(rawX, rawY));
-                if (isMeaningfulUserText(text)) return semanticTextResult(text, rawX, rawY);
+                return semanticTextResult(text.getString("viewContent"), rawX, rawY);
             }
         } catch (Throwable ignored) {
             // Keep the stock AES fetch path alive if a host runtime changes its semantics API.
         }
         return null;
+    }
+
+    public static final class Flutter {
+        // Local AccessibilityNodeInfo.getChild() needs a remote connection. Use the engine's
+        // live node IDs, not sequential guesses: IDs survive scrolling and can be sparse.
+        public static List<ComposeText> texts(View view, AccessibilityNodeProvider provider) {
+            if (provider == null || !view.isShown()) return java.util.Collections.emptyList();
+            List<ComposeText> out = new ArrayList<>();
+            Rect visible = new Rect();
+            if (!view.getLocalVisibleRect(visible)) return out;
+            int[] origin = new int[2];
+            view.getLocationOnScreen(origin);
+            visible.offset(origin[0], origin[1]);
+            try {
+                for (Field field : provider.getClass().getDeclaredFields()) {
+                    if (!Map.class.isAssignableFrom(field.getType()) || java.lang.reflect.Modifier.isStatic(field.getModifiers())) continue;
+                    field.setAccessible(true);
+                    Map<?, ?> nodes = (Map<?, ?>) field.get(provider);
+                    // The separate custom-actions map has no geometry on its values.
+                    Object root = nodes == null ? null : nodes.get(0);
+                    if (root == null) continue;
+                    boolean geometry = false;
+                    for (Field member : root.getClass().getDeclaredFields())
+                        if (member.getType() == Rect.class) { geometry = true; break; }
+                    if (!geometry) continue;
+                    int budget = 512;
+                    for (Object key : nodes.keySet()) {
+                        if (--budget < 0) break;
+                        if (!(key instanceof Integer) || (Integer) key < 0) continue;
+                        AccessibilityNodeInfo info = provider.createAccessibilityNodeInfo((Integer) key);
+                        if (info == null) continue;
+                        try {
+                            if (!info.isVisibleToUser() || isSensitiveAccessibilityNode(info)) continue;
+                            Rect bounds = new Rect();
+                            info.getBoundsInScreen(bounds);
+                            if (!bounds.intersect(visible)) continue;
+                            CharSequence text = info.getText();
+                            if (!isMeaningfulUserText(text)) text = info.getContentDescription();
+                            if (isMeaningfulUserText(text)) out.add(new ComposeText("f." + key, bounds, text.toString()));
+                        } finally { info.recycle(); }
+                    }
+                    break;
+                }
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+                // An incompatible engine must not interrupt the native capture.
+            }
+            return out;
+        }
+
+        static Bundle hit(View view, AccessibilityNodeProvider provider, float rawX, float rawY) {
+            ComposeText hit = null;
+            for (ComposeText node : texts(view, provider)) {
+                if (!node.bounds.contains((int) rawX, (int) rawY)) continue;
+                if (hit == null || (long) node.bounds.width() * node.bounds.height()
+                        < (long) hit.bounds.width() * hit.bounds.height()) hit = node;
+            }
+            if (hit != null) {
+                Bundle result = semanticTextResult(hit.text, rawX, rawY);
+                if (result != null) {
+                    result.putString("taplus_flutter_node", hit.key);
+                    result.putParcelable("taplus_flutter_rect", hit.bounds);
+                    return result;
+                }
+            }
+            String text = accessibilityText(view, new PointF(rawX, rawY));
+            if (isMeaningfulUserText(text)) return semanticTextResult(text, rawX, rawY);
+            return null;
+        }
     }
 
     private static Bundle composeContentAtPoint(View host, float rawX, float rawY) {
@@ -2472,7 +2477,40 @@ public final class Bridge {
                 <= (long) selectedText.bounds.width() * selectedText.bounds.height())) {
             Bundle image = new Bundle();
             image.putInt("catchType", 2);
-            image.putString("imgUrl", selected.source.toString());
+            if (selected.source == null) {
+                Bitmap pixels = selected.bitmap();
+                if (pixels == null) {
+                    pixels = selected.drawPreview(host);
+                    if (pixels == null) return null;
+                    image.putBoolean("taplus_compose_preview", true);
+                }
+                image.putParcelable("viewBitmap", pixels);
+                String xml = selected.vectorXml();
+                if (xml != null) image.putString("taplus_compose_vector", xml);
+            } else if ("file".equals(selected.source.getScheme()) || "android.resource".equals(selected.source.getScheme())) {
+                // The stock image task also needs pixels when there is no public URL.
+                Bitmap preview;
+                if ("android.resource".equals(selected.source.getScheme())) {
+                    int id = Integer.parseInt(selected.source.getLastPathSegment());
+                    preview = drawableToBitmap(host.getContext().getDrawable(id), selected.bounds.width(), selected.bounds.height());
+                } else {
+                    android.graphics.BitmapFactory.Options options = new android.graphics.BitmapFactory.Options();
+                    options.inJustDecodeBounds = true;
+                    String path = selected.source.getPath();
+                    android.graphics.BitmapFactory.decodeFile(path, options);
+                    int side = Math.max(options.outWidth, options.outHeight);
+                    if (side <= 0) return null;
+                    options.inJustDecodeBounds = false;
+                    options.inSampleSize = 1;
+                    while (side / options.inSampleSize > 384) options.inSampleSize *= 2;
+                    preview = android.graphics.BitmapFactory.decodeFile(path, options);
+                }
+                if (preview == null) return null;
+                image.putParcelable("viewBitmap", preview);
+                image.putParcelable("taplus_compose_source", selected.source);
+            } else {
+                image.putString("imgUrl", selected.source.toString());
+            }
             image.putParcelable("taplus_compose_rect", selected.bounds);
             image.putString("coordinate", ((int) rawX) + "-" + ((int) rawY));
             return image;
@@ -2494,107 +2532,6 @@ public final class Bridge {
         result.putInt("catchType", 1);
         result.putString("coordinate", ((int) rawX) + "-" + ((int) rawY));
         return result;
-    }
-
-    private static View findComposeAncestorAt(View view, float rawX, float rawY) {
-        for (View current = view; current != null;) {
-            if (isComposeView(current) && rectContainsPoint(current, rawX, rawY, 0)) return current;
-            ViewParent parent = current.getParent();
-            current = parent instanceof View ? (View) parent : null;
-        }
-        return null;
-    }
-
-    // FlutterView may be renamed by R8. Its virtual node provider still belongs to the engine.
-    private static AccessibilityNodeProvider flutterProvider(View view) {
-        if (!(view instanceof android.widget.FrameLayout)) return null;
-        try {
-            AccessibilityNodeProvider provider = view.getAccessibilityNodeProvider();
-            if (provider != null && provider.getClass().getName().startsWith("io.flutter.view.")) return provider;
-        } catch (RuntimeException | LinkageError ignored) { }
-        return null;
-    }
-
-    public static boolean isFlutterHost(View view) {
-        return flutterProvider(view) != null;
-    }
-
-    // Local AccessibilityNodeInfo.getChild() needs a remote connection. Use the engine's
-    // live node IDs, not sequential guesses: IDs survive scrolling and can be sparse.
-    public static List<ComposeText> flutterTexts(View view) {
-        AccessibilityNodeProvider provider = flutterProvider(view);
-        if (provider == null || !view.isShown()) return java.util.Collections.emptyList();
-        List<ComposeText> out = new ArrayList<>();
-        Rect visible = new Rect();
-        if (!view.getLocalVisibleRect(visible)) return out;
-        int[] origin = new int[2];
-        view.getLocationOnScreen(origin);
-        visible.offset(origin[0], origin[1]);
-        try {
-            for (Field field : provider.getClass().getDeclaredFields()) {
-                if (!Map.class.isAssignableFrom(field.getType()) || java.lang.reflect.Modifier.isStatic(field.getModifiers())) continue;
-                field.setAccessible(true);
-                Map<?, ?> nodes = (Map<?, ?>) field.get(provider);
-                // The separate custom-actions map has no geometry on its values.
-                Object root = nodes == null ? null : nodes.get(0);
-                if (root == null) continue;
-                boolean geometry = false;
-                for (Field member : root.getClass().getDeclaredFields())
-                    if (member.getType() == Rect.class) { geometry = true; break; }
-                if (!geometry) continue;
-                int budget = 512;
-                for (Object key : nodes.keySet()) {
-                    if (--budget < 0) break;
-                    if (!(key instanceof Integer) || (Integer) key < 0) continue;
-                    AccessibilityNodeInfo info = provider.createAccessibilityNodeInfo((Integer) key);
-                    if (info == null) continue;
-                    try {
-                        if (!info.isVisibleToUser() || isSensitiveAccessibilityNode(info)) continue;
-                        Rect bounds = new Rect();
-                        info.getBoundsInScreen(bounds);
-                        if (!bounds.intersect(visible)) continue;
-                        CharSequence text = info.getText();
-                        if (!isMeaningfulUserText(text)) text = info.getContentDescription();
-                        if (isMeaningfulUserText(text)) out.add(new ComposeText("f." + key, bounds, text.toString()));
-                    } finally { info.recycle(); }
-                }
-                break;
-            }
-        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
-            // An incompatible engine must not interrupt the native capture.
-        }
-        return out;
-    }
-
-    private static boolean isFlutterView(View view) {
-        if (view == null) return false;
-        String name = view.getClass().getName();
-        return isFlutterHost(view) || name.equals("io.flutter.embedding.android.FlutterView")
-                || (name.startsWith("io.flutter.embedding.android.") && name.endsWith("FlutterView"));
-    }
-
-    private static View findFlutterAncestor(View view) {
-        for (View current = view; current != null;) {
-            if (isFlutterView(current)) return current;
-            ViewParent parent = current.getParent();
-            current = parent instanceof View ? (View) parent : null;
-        }
-        return null;
-    }
-
-    private static View findFlutterViewAt(View root, float rawX, float rawY) {
-        if (root == null || root.getVisibility() != View.VISIBLE || !rectContainsPoint(root, rawX, rawY, 0)) {
-            return null;
-        }
-        if (isFlutterView(root)) return root;
-        if (root instanceof ViewGroup) {
-            ViewGroup group = (ViewGroup) root;
-            for (int i = group.getChildCount() - 1; i >= 0; i--) {
-                View found = findFlutterViewAt(group.getChildAt(i), rawX, rawY);
-                if (found != null) return found;
-            }
-        }
-        return null;
     }
 
     /** Called before the original AES fetcher, so WebView/Compose never crash it. */
@@ -6757,28 +6694,11 @@ public final class Bridge {
         return viewKind(view) == VIEW_KIND_COMPOSE;
     }
 
-    // Only the semantics owner is a virtual leaf. ComposeView wrappers and interop
-    // containers must still be walked, including when R8 renames the owner class.
-    public static boolean isComposeHost(View view) {
-        return view instanceof ViewGroup && (view.getClass().getName().contains("AndroidComposeView")
-                || isObfuscatedAndroidComposeView(view)
-                || findMethod(view.getClass(), "getSemanticsOwner") != null);
-    }
-
-    public static boolean walkComposeChildren(ViewGroup host, PointF point) {
-        if (host.getChildCount() == 0) return false;
-        if (point == null) return true;
-        View nativeHit = findDeepTouchView(host, point.x, point.y, true);
-        if (nativeHit == null || nativeHit == host) return false;
-        // Preserve native AndroidView results unless a virtual label covers the touch.
-        return composeContentAtPoint(host, point.x, point.y) == null;
-    }
-
     private static View resolveAndroidComposeView(View view) {
         if (view == null) {
             return null;
         }
-        if (isComposeHost(view)) return view;
+        if (CaptureRules.isComposeHost(view)) return view;
         if (view instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) view;
             for (int i = 0; i < vg.getChildCount(); i++) {
@@ -7048,11 +6968,57 @@ public final class Bridge {
         public final String key;
         public final Rect bounds;
         public final Uri source;
+        private final WeakReference<Bitmap> pixels;
+        private final WeakReference<Object> vector;
+        private final int generation;
 
-        ComposeImage(String key, Rect bounds, Uri source) {
+        ComposeImage(String key, Rect bounds, Uri source, Bitmap bitmap, Object image) {
+            vector = image == null ? null : new WeakReference<>(image);
             this.key = key;
             this.bounds = bounds;
             this.source = source;
+            pixels = bitmap == null ? null : new WeakReference<>(bitmap);
+            generation = bitmap == null ? 0 : bitmap.getGenerationId();
+        }
+
+        public String vectorXml() { return vector == null ? null : ComposeVector.xml(vector.get()); }
+
+        public boolean previewOnly() { return source == null && pixels == null && vector == null; }
+
+        public boolean sameImage(ComposeImage other) {
+            if (!key.equals(other.key) || !bounds.equals(other.bounds)) return false;
+            if (source != null) return source.equals(other.source);
+            if (vector != null) {
+                Object image = vector.get();
+                return image != null && other.vector != null && image == other.vector.get();
+            }
+            return pixels != null && other.pixels != null && pixels.get() != null
+                    && pixels.get() == other.pixels.get() && generation == other.generation;
+        }
+
+        public Bitmap drawPreview(View host) {
+            if ((long) bounds.width() * bounds.height() > 8388608L) return null;
+            try {
+                int[] origin = new int[2];
+                host.getLocationOnScreen(origin);
+                Bitmap preview = Bitmap.createBitmap(bounds.width(), bounds.height(), Bitmap.Config.ARGB_8888);
+                Canvas canvas = new Canvas(preview);
+                canvas.translate(origin[0] - bounds.left, origin[1] - bounds.top);
+                host.draw(canvas);
+                return preview;
+            } catch (RuntimeException unavailable) { return null; }
+        }
+
+        public Bitmap bitmap() {
+            Bitmap b = pixels == null ? null : pixels.get();
+            if (b == null || b.isRecycled() || generation != b.getGenerationId()
+                    || (long) b.getWidth() * b.getHeight() > 8388608L) return null;
+            try {
+                if (b.getConfig() != Bitmap.Config.ALPHA_8) return b.copy(Bitmap.Config.ARGB_8888, false);
+                Bitmap mask = Bitmap.createBitmap(b.getWidth(), b.getHeight(), Bitmap.Config.ARGB_8888);
+                new Canvas(mask).drawBitmap(b, 0, 0, new Paint());
+                return mask;
+            } catch (RuntimeException unavailable) { return null; }
         }
     }
 
@@ -7069,7 +7035,7 @@ public final class Bridge {
         if (!view.getGlobalVisibleRect(bounds) || !bounds.intersect(visible)) return;
         Uri source = adapter.playerSource(view);
         if (source != null) {
-            out.add(new ComposeImage("c.v" + path, bounds, source));
+            out.add(new ComposeImage("c.v" + path, bounds, source, null, null));
             return;
         }
         if (view instanceof ViewGroup) {
@@ -7099,7 +7065,7 @@ public final class Bridge {
 
     private static void selectedComposeNodes(View host, List<ComposeText> texts, List<ComposeImage> images,
                                              PointF point) {
-        if ((texts == null && images == null) || !isComposeHost(host)) return;
+        if ((texts == null && images == null) || !CaptureRules.isComposeHost(host)) return;
         boolean xMedia = "com.twitter.android".equals(host.getContext().getPackageName());
 
         Object root = getComposeUnmergedRoot(getComposeSemanticsOwner(host));
@@ -7111,71 +7077,87 @@ public final class Bridge {
         XComposeAdapter adapter = XComposeAdapter.get(host.getContext());
         if (xMedia && images != null) collectXPlayerImages(host, "", visible, 0, new int[] {1200}, images, adapter);
         AccessibilityNodeProvider provider = null;
-        if (point == null) {
-            try { provider = host.getAccessibilityNodeProvider(); } catch (RuntimeException ignored) { }
-        }
-        collectComposeNodes(root, origin, visible, point, 0, new int[] {1200}, adapter, texts, images, provider);
+        try { provider = host.getAccessibilityNodeProvider(); } catch (RuntimeException ignored) { }
+        collectComposeNodes(host, root, origin, visible, point, 0, new int[] {1200}, adapter, texts, images,
+                provider, false);
     }
 
-    // Compose resolves ancestor graphicsLayer alpha even when internal method names are stripped.
-    private static boolean hiddenComposeLayer(AccessibilityNodeProvider provider, Integer id, Rect bounds) {
-        if (provider == null || id == null) return false;
-        AccessibilityNodeInfo info = null;
-        try {
-            info = provider.createAccessibilityNodeInfo(id);
-            if (info == null || info.isVisibleToUser()) return false;
-            Rect reported = new Rect();
-            info.getBoundsInScreen(reported);
-            return Rect.intersects(bounds, reported);
-        } catch (RuntimeException | LinkageError ignored) {
-            return false;
-        } finally {
-            if (info != null) info.recycle();
-        }
-    }
-
-    private static void collectComposeNodes(Object node, int[] origin, Rect visible, PointF point, int depth,
+    private static void collectComposeNodes(View host, Object node, int[] origin, Rect visible, PointF point, int depth,
                                              int[] budget, XComposeAdapter adapter,
-                                             List<ComposeText> texts, List<ComposeImage> images, AccessibilityNodeProvider provider) {
-        if (node == null || depth > 40 || budget[0]-- <= 0) return;
+                                             List<ComposeText> texts, List<ComposeImage> images,
+                                             AccessibilityNodeProvider provider, boolean hasVirtualTree) {
+        // Instrumented Compose trees can have many nested tag-only containers above the text.
+        if (node == null || depth > 96 || budget[0]-- <= 0) return;
         Object config = adapter.config(node);
         if (config == null) config = getComposeConfig(node);
         if (isComposePasswordSemantics(config)) return;
-        if (point == null) {
-            ComposeNodePlan plan = getComposeNodePlan(node.getClass());
-            try {
-                if (plan.placed != null && Boolean.FALSE.equals(plan.placed.invoke(node))) return;
-                if (plan.transparent != null && Boolean.TRUE.equals(plan.transparent.invoke(node))) return;
-            } catch (ReflectiveOperationException ignored) { }
-        }
-        Rect bounds = getComposeNodeBounds(node, point == null);
-        if (bounds != null && !bounds.isEmpty()) {
+        ComposeNodePlan plan = getComposeNodePlan(node.getClass());
+        try {
+            if (plan.placed != null && Boolean.FALSE.equals(plan.placed.invoke(node))) return;
+            if (plan.transparent != null && Boolean.TRUE.equals(plan.transparent.invoke(node))) return;
+        } catch (ReflectiveOperationException ignored) { }
+        Rect bounds = getComposeNodeBounds(node, true);
+        boolean hasBounds = bounds != null && !bounds.isEmpty();
+        if (hasBounds) {
             bounds.offset(origin[0], origin[1]);
             if (!bounds.intersect(visible) || (point != null && !bounds.contains((int) point.x, (int) point.y))) return;
-            Integer id = adapter.nodeId(node);
-            boolean hidden = hiddenComposeLayer(provider, id, bounds);
-            if (id == null) id = budget[0];
-            boolean boundImage = false;
-            if (!hidden && images != null) {
-                Uri source = null;
-                try { source = adapter.imageSource(node); } catch (RuntimeException | LinkageError ignored) { }
-                if (source != null) {
-                    images.add(new ComposeImage("c." + id, bounds, source));
-                    boundImage = true; // Image descriptions are not a second text control.
-                }
-            }
-            if (!hidden && !boundImage && texts != null) {
-                String[] text = new String[1];
-                extractFromSemanticsConfig(config, text, new boolean[1]);
-                if (!isMeaningfulUserText(text[0]))
-                    text[0] = extractTextFromLayoutNodeAttached(node, config);
-                if (isMeaningfulUserText(text[0]))
-                    texts.add(new ComposeText("t." + id, bounds, text[0]));
-            }
         }
         List<Object> children = getComposeChildren(node);
+        if (hasBounds) {
+            Integer id = adapter.nodeId(node);
+            boolean hidden = false;
+            CharSequence visibleText = null;
+            boolean imageClass = false;
+            if (provider != null && (depth == 0 || id != null)) {
+                AccessibilityNodeInfo info = null;
+                try {
+                    info = provider.createAccessibilityNodeInfo(depth == 0 ? AccessibilityNodeProvider.HOST_VIEW_ID : id);
+                    if (depth == 0) hasVirtualTree = info != null && info.getChildCount() > 0;
+                    // Compose omits fully covered nodes, but some hosts expose no virtual tree at all.
+                    if (info == null) {
+                        hidden = hasVirtualTree;
+                    } else {
+                        Rect reported = new Rect();
+                        info.getBoundsInScreen(reported);
+                        if (isSensitiveAccessibilityNode(info)) return;
+                        hidden = !info.isVisibleToUser() || !bounds.intersect(reported);
+                        imageClass = TextUtils.equals("android.widget.ImageView", info.getClassName());
+                        if (!hidden && !info.isEditable() && !info.isShowingHintText()) visibleText = info.getText();
+                    }
+                } catch (RuntimeException | LinkageError ignored) {
+                } finally {
+                    if (info != null) info.recycle();
+                }
+            }
+            if (id == null) id = budget[0];
+            if (!hidden) {
+                String[] text = new String[1];
+                Uri source = null;
+                XComposeAdapter.PainterHit hit = new XComposeAdapter.PainterHit();
+                if (images != null) try {
+                    source = adapter.imageSource(node, host, hit);
+                    if (source == null && !hit.painter && Math.min(bounds.width(), bounds.height())
+                            <= 128 * host.getResources().getDisplayMetrics().density) {
+                        adapter.childVectors(node, host, bounds, "c." + id, images);
+                    }
+                } catch (RuntimeException | LinkageError ignored) { }
+                boolean[] imageRole = {imageClass || hit.painter};
+                if (source == null) extractFromSemanticsConfig(config, text, imageRole);
+                boolean icon = hit.vector != null || (imageRole[0] && TextUtils.isEmpty(visibleText) && TextUtils.isEmpty(text[0]));
+                if (images != null && (source != null || icon)) {
+                    images.add(new ComposeImage("c." + id, bounds, source, hit.bitmap, hit.vector));
+                } else if (texts != null) {
+                    if (!isMeaningfulUserText(text[0]))
+                        text[0] = isMeaningfulUserText(visibleText) ? visibleText.toString().trim()
+                                : extractTextFromLayoutNodeAttached(node, config);
+                    if (isMeaningfulUserText(text[0]))
+                        texts.add(new ComposeText("t." + id, bounds, text[0]));
+                }
+            }
+        }
         if (children != null) for (Object child : children)
-            collectComposeNodes(child, origin, visible, point, depth + 1, budget, adapter, texts, images, provider);
+            collectComposeNodes(host, child, origin, visible, point, depth + 1, budget, adapter, texts, images,
+                    provider, hasVirtualTree);
     }
 
     private static Bitmap extractBitmapFromComposeSemantics(Object node) {
@@ -7914,14 +7896,18 @@ public final class Bridge {
         }
     }
 
-    private static final WeakHashMap<Class<?>, ComposeOwnerPlan> sComposeOwnerPlanCache = new WeakHashMap<>();
-    private static final WeakHashMap<Class<?>, ComposeRootPlan> sComposeRootPlanCache = new WeakHashMap<>();
-    private static final WeakHashMap<Class<?>, ComposeNodePlan> sComposeNodePlanCache = new WeakHashMap<>();
-    private static final WeakHashMap<Class<?>, ComposeBoxPlan> sComposeBoxPlanCache = new WeakHashMap<>();
+    private static final class ComposePlans {
+        private static final WeakHashMap<Class<?>, ComposeOwnerPlan> sComposeOwnerPlanCache = new WeakHashMap<>();
+        private static final WeakHashMap<Class<?>, ComposeRootPlan> sComposeRootPlanCache = new WeakHashMap<>();
+        private static final WeakHashMap<Class<?>, ComposeNodePlan> sComposeNodePlanCache = new WeakHashMap<>();
+        private static final WeakHashMap<Class<?>, ComposeBoxPlan> sComposeBoxPlanCache = new WeakHashMap<>();
+
+        private static final Map<Class<?>, Method> SEMANTICS_KEY_NAME_METHODS = new java.util.HashMap<>();
+    }
 
     private static ComposeOwnerPlan getComposeOwnerPlan(Class<?> targetClass) {
-        synchronized (sComposeOwnerPlanCache) {
-            ComposeOwnerPlan cached = sComposeOwnerPlanCache.get(targetClass);
+        synchronized (ComposePlans.sComposeOwnerPlanCache) {
+            ComposeOwnerPlan cached = ComposePlans.sComposeOwnerPlanCache.get(targetClass);
             if (cached != null) return cached;
         }
         List<Method> getters = new ArrayList<>();
@@ -7971,15 +7957,15 @@ public final class Bridge {
         }
         ComposeOwnerPlan plan = new ComposeOwnerPlan(
                 getters.toArray(new Method[0]), fields.toArray(new Field[0]));
-        synchronized (sComposeOwnerPlanCache) {
-            sComposeOwnerPlanCache.put(targetClass, plan);
+        synchronized (ComposePlans.sComposeOwnerPlanCache) {
+            ComposePlans.sComposeOwnerPlanCache.put(targetClass, plan);
         }
         return plan;
     }
 
     private static ComposeRootPlan getComposeRootPlan(Class<?> ownerClass) {
-        synchronized (sComposeRootPlanCache) {
-            ComposeRootPlan cached = sComposeRootPlanCache.get(ownerClass);
+        synchronized (ComposePlans.sComposeRootPlanCache) {
+            ComposeRootPlan cached = ComposePlans.sComposeRootPlanCache.get(ownerClass);
             if (cached != null) return cached;
         }
         Method direct = findMethod(ownerClass, "getUnmergedRootSemanticsNode");
@@ -8004,15 +7990,15 @@ public final class Bridge {
         } catch (Throwable ignored) {
         }
         ComposeRootPlan plan = new ComposeRootPlan(direct, candidates.toArray(new Method[0]));
-        synchronized (sComposeRootPlanCache) {
-            sComposeRootPlanCache.put(ownerClass, plan);
+        synchronized (ComposePlans.sComposeRootPlanCache) {
+            ComposePlans.sComposeRootPlanCache.put(ownerClass, plan);
         }
         return plan;
     }
 
     private static ComposeNodePlan getComposeNodePlan(Class<?> nodeClass) {
-        synchronized (sComposeNodePlanCache) {
-            ComposeNodePlan cached = sComposeNodePlanCache.get(nodeClass);
+        synchronized (ComposePlans.sComposeNodePlanCache) {
+            ComposeNodePlan cached = ComposePlans.sComposeNodePlanCache.get(nodeClass);
             if (cached != null) return cached;
         }
         Field unmergedBool = null;
@@ -8129,17 +8115,17 @@ public final class Bridge {
                 zeroList.toArray(new Method[0]),
                 oneBoolList.toArray(new Method[0]),
                 lFields.toArray(new Field[0]));
-        synchronized (sComposeNodePlanCache) {
+        synchronized (ComposePlans.sComposeNodePlanCache) {
             plan.transparent = transparent;
             plan.placed = placed;
-            sComposeNodePlanCache.put(nodeClass, plan);
+            ComposePlans.sComposeNodePlanCache.put(nodeClass, plan);
         }
         return plan;
     }
 
     private static ComposeBoxPlan getComposeBoxPlan(Class<?> boxClass) {
-        synchronized (sComposeBoxPlanCache) {
-            ComposeBoxPlan cached = sComposeBoxPlanCache.get(boxClass);
+        synchronized (ComposePlans.sComposeBoxPlanCache) {
+            ComposeBoxPlan cached = ComposePlans.sComposeBoxPlanCache.get(boxClass);
             if (cached != null) return cached;
         }
         Field leftF = findFieldIgnoreCase(boxClass, "left", "a");
@@ -8160,8 +8146,8 @@ public final class Bridge {
         } catch (Throwable ignored) {
         }
         ComposeBoxPlan plan = new ComposeBoxPlan(leftF, topF, rightF, bottomF, floatCount >= 4);
-        synchronized (sComposeBoxPlanCache) {
-            sComposeBoxPlanCache.put(boxClass, plan);
+        synchronized (ComposePlans.sComposeBoxPlanCache) {
+            ComposePlans.sComposeBoxPlanCache.put(boxClass, plan);
         }
         return plan;
     }
@@ -8559,6 +8545,7 @@ public final class Bridge {
     private static void extractFromSemanticsConfig(Object config, String[] textOut, boolean[] imageOut) {
         if (config == null) return;
         String foundText = textOut[0];
+        String description = null;
         boolean isImage = imageOut[0];
 
         if (config instanceof Iterable) {
@@ -8576,9 +8563,7 @@ public final class Bridge {
                                 }
                             } else if (keyName.contains("ContentDescription")) {
                                 String parsed = parseComposeTextValue(value);
-                                if (!TextUtils.isEmpty(parsed) && foundText == null) {
-                                    foundText = parsed;
-                                }
+                                if (!TextUtils.isEmpty(parsed) && description == null) description = parsed;
                             } else if (keyName.contains("Role")) {
                                 if (value != null && value.toString().contains("Image")) {
                                     isImage = true;
@@ -8630,9 +8615,7 @@ public final class Bridge {
                                             }
                                         } else if (keyName.contains("ContentDescription")) {
                                             String parsed = parseComposeTextValue(v);
-                                            if (!TextUtils.isEmpty(parsed) && foundText == null) {
-                                                foundText = parsed;
-                                            }
+                                            if (!TextUtils.isEmpty(parsed) && description == null) description = parsed;
                                         } else if (keyName.contains("Role")) {
                                             if (v.toString().contains("Image")) {
                                                 isImage = true;
@@ -8648,7 +8631,7 @@ public final class Bridge {
             }
         }
 
-        if (TextUtils.isEmpty(foundText) && !isImage) {
+        if (TextUtils.isEmpty(foundText)) {
             Map<?, ?> propsMap = findPropsMap(config);
             if (propsMap != null) {
                 for (Map.Entry<?, ?> entry : propsMap.entrySet()) {
@@ -8662,9 +8645,7 @@ public final class Bridge {
                             }
                         } else if (keyName.contains("ContentDescription")) {
                             String parsed = parseComposeTextValue(value);
-                            if (!TextUtils.isEmpty(parsed) && foundText == null) {
-                                foundText = parsed;
-                            }
+                            if (!TextUtils.isEmpty(parsed) && description == null) description = parsed;
                         } else if (keyName.contains("Role")) {
                             if (value != null && value.toString().contains("Image")) {
                                 isImage = true;
@@ -8675,8 +8656,21 @@ public final class Bridge {
             }
         }
 
-        textOut[0] = foundText;
+        // An icon's accessibility label is not text rendered inside the image.
+        textOut[0] = isImage || foundText != null ? foundText : description;
         imageOut[0] = isImage;
+    }
+
+    // Text modifiers measure their content; tag-only modifiers also store strings but never measure.
+    private static boolean measuresComposeContent(Class<?> type) {
+        for (Method method : type.getDeclaredMethods()) {
+            if (java.lang.reflect.Modifier.isStatic(method.getModifiers()) || method.getParameterCount() != 3
+                    || method.getReturnType().isPrimitive()) continue;
+            Class<?>[] args = method.getParameterTypes();
+            // measure(MeasureScope, Measurable, Constraints): MeasureResult (Constraints is a packed long).
+            if (!args[0].isPrimitive() && !args[1].isPrimitive() && args[2] == long.class) return true;
+        }
+        return false;
     }
 
     private static String extractTextFromModifierNode(Object modNode, int depth, Set<Object> visited) {
@@ -8688,6 +8682,7 @@ public final class Bridge {
                 if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
                 Class<?> ft = f.getType();
                 if (CharSequence.class.isAssignableFrom(ft)) {
+                    if (!measuresComposeContent(mc)) break;
                     f.setAccessible(true);
                     Object val = f.get(modNode);
                     if (val instanceof CharSequence) {
@@ -8914,18 +8909,16 @@ public final class Bridge {
         }
     }
 
-    private static final Map<Class<?>, Method> SEMANTICS_KEY_NAME_METHODS = new java.util.HashMap<>();
-
     private static Method semanticsKeyNameMethod(Class<?> type) {
-        synchronized (SEMANTICS_KEY_NAME_METHODS) {
-            if (SEMANTICS_KEY_NAME_METHODS.containsKey(type)) return SEMANTICS_KEY_NAME_METHODS.get(type);
+        synchronized (ComposePlans.SEMANTICS_KEY_NAME_METHODS) {
+            if (ComposePlans.SEMANTICS_KEY_NAME_METHODS.containsKey(type)) return ComposePlans.SEMANTICS_KEY_NAME_METHODS.get(type);
             Method method = null;
             try {
                 method = type.getMethod("getName");
                 method.setAccessible(true);
             } catch (Throwable ignored) {
             }
-            SEMANTICS_KEY_NAME_METHODS.put(type, method);
+            ComposePlans.SEMANTICS_KEY_NAME_METHODS.put(type, method);
             return method;
         }
     }
@@ -13625,7 +13618,7 @@ public final class Bridge {
         throw new NoSuchFieldException(name + " in " + type.getName());
     }
 
-    private static Method findMethod(Class<?> type, String name) {
+    static Method findMethod(Class<?> type, String name) {
         if (type == null || name == null) return null;
         synchronized (sNoArgMethodCache) {
             Map<String, Method> cached = sNoArgMethodCache.get(type);

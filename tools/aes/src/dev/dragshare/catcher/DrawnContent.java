@@ -1,0 +1,325 @@
+package dev.dragshare.catcher;
+
+import android.graphics.Bitmap;
+import android.graphics.BitmapShader;
+import android.graphics.Canvas;
+import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.Region;
+import android.os.Build;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.view.accessibility.AccessibilityNodeInfo;
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Objects;
+
+/** Record the host's own commands without replaying native children. */
+public final class DrawnContent extends Canvas {
+    public static final class Part {
+        public final Rect bounds;
+        public final String text;
+        private final WeakReference<Object> source;
+        private final int generation;
+        private final RectF imageRect;
+        private WeakReference<View> host;
+        private int index, rowKey;
+
+        public int index() { return index; }
+
+        // A frame can replace the bitmap, but not the host, row or drawing slot.
+        public Part frameIn(List<Part> parts) {
+            if (host == null || index >= parts.size()) return null;
+            Part current = parts.get(index);
+            return current.host != null && host.get() != null && host.get() == current.host.get()
+                    && rowKey == current.rowKey && bounds.equals(current.bounds)
+                    && Objects.equals(imageRect, current.imageRect) ? current : null;
+        }
+
+        private Part(Rect bounds, String text, Object image, RectF imageRect) {
+            this.bounds = bounds;
+            this.text = text;
+            this.source = image == null ? null : new WeakReference<>(image);
+            this.generation = image instanceof Bitmap ? ((Bitmap) image).getGenerationId() : 0;
+            this.imageRect = imageRect;
+        }
+
+        public boolean sameImage(Part other) {
+            return source != null && other.source != null && bounds.equals(other.bounds)
+                    && Objects.equals(imageRect, other.imageRect) && generation == other.generation
+                    && source.get() != null && source.get() == other.source.get();
+        }
+
+        public Bitmap bitmap() {
+            Object image = source == null ? null : source.get();
+            if (image == null) return null;
+            try {
+                if (image instanceof Bitmap) {
+                    Bitmap b = (Bitmap) image;
+                    if (b.isRecycled() || b.getGenerationId() != generation) return null;
+                    if ((long) b.getWidth() * b.getHeight() > 8388608L) return null;
+                    if (imageRect == null) return b.copy(Bitmap.Config.ARGB_8888, false);
+                    return Bitmap.createBitmap(b, (int) imageRect.left, (int) imageRect.top,
+                            (int) imageRect.width(), (int) imageRect.height());
+                }
+                // Rounded avatars often use a BitmapShader instead of drawBitmap.
+                Bitmap b = Bitmap.createBitmap(bounds.width(), bounds.height(), Bitmap.Config.ARGB_8888);
+                Canvas canvas = new Canvas(b);
+                canvas.scale(b.getWidth() / imageRect.width(), b.getHeight() / imageRect.height());
+                canvas.translate(-imageRect.left, -imageRect.top);
+                Paint paint = new Paint();
+                paint.setShader((BitmapShader) image);
+                canvas.drawRect(imageRect, paint);
+                return b;
+            } catch (RuntimeException unavailable) { return null; }
+        }
+    }
+
+    // Only the clip and transform are used; no full-size screenshot is needed.
+    private static final int SCALE = 8;
+    private static final int MAX_PARTS = 64;
+    private final List<Part> parts = new ArrayList<>();
+    private final int[] origin = new int[2];
+    private final Region visible;
+
+    private DrawnContent(View view, Bitmap target, Region visible) {
+        super(target);
+        this.visible = visible;
+        view.getLocationOnScreen(origin);
+        scale(1f / SCALE, 1f / SCALE);
+        clipRect(0, 0, view.getWidth(), view.getHeight());
+        translate(-view.getScrollX(), -view.getScrollY());
+    }
+
+    private static final Map<Class<?>, Method> methods = new HashMap<>();
+    private static final Map<Class<?>, Method> dispatchers = new HashMap<>();
+
+    private static Method drawingMethod(Class<?> owner, String name, Map<Class<?>, Method> cache) {
+        if (cache.containsKey(owner)) return cache.get(owner);
+        Method draw = null;
+        try {
+            for (Class<?> type = owner; type != null && type.getClassLoader() != View.class.getClassLoader();
+                    type = type.getSuperclass()) {
+                try { draw = type.getDeclaredMethod(name, Canvas.class); }
+                catch (NoSuchMethodException inherited) { continue; }
+                draw.setAccessible(true);
+                break;
+            }
+        } catch (RuntimeException | LinkageError ignored) { draw = null; }
+        cache.put(owner, draw);
+        return draw;
+    }
+
+    // A virtual row can draw all of its content in dispatchDraw, even when onDraw is empty.
+    private static boolean virtualRow(View view) {
+        return view instanceof ViewGroup && ((ViewGroup) view).getChildCount() == 0;
+    }
+
+    public static boolean supports(View view) {
+        if (view == null || android.os.Looper.myLooper() != android.os.Looper.getMainLooper()
+                || view.getWidth() <= 0 || view.getHeight() <= 0
+                || (long) view.getWidth() * view.getHeight() > 4194304L) return false;
+        ViewGroup.LayoutParams params = view.getRootView().getLayoutParams();
+        if (params instanceof WindowManager.LayoutParams && (((WindowManager.LayoutParams) params).flags
+                & WindowManager.LayoutParams.FLAG_SECURE) != 0) return false;
+        Class<?> owner = view.getClass();
+        return CaptureRules.isDanmaku(view)
+                || (!view.willNotDraw() && drawingMethod(owner, "onDraw", methods) != null)
+                || (virtualRow(view) && drawingMethod(owner, "dispatchDraw", dispatchers) != null);
+    }
+
+    // Async and Skity renderers do not replay their text on a software Canvas.
+    // Read only the current draw list, with the highlighted item painted last.
+    private static List<Part> danmaku(View view, Region visible) throws ReflectiveOperationException {
+        Class<?> type = view.getClass();
+        Object callback = type.getField(type.getName().endsWith(".DanmakuView") ? "a" : "b").get(view);
+        if (callback == null) return Collections.emptyList();
+        Object engine = callback.getClass().getField("LIZ").get(callback);
+        Object player = engine.getClass().getField("LJIIJ").get(engine);
+        Object renderer = player.getClass().getField("LIZLLL").get(player);
+        List<?> items = (List<?>) renderer.getClass().getField("LJII").get(renderer);
+        Object selected = renderer.getClass().getField("LJIIIIZZ").get(renderer);
+        int[] origin = new int[2];
+        view.getLocationOnScreen(origin);
+        List<Part> result = new ArrayList<>();
+        int count = Math.min(items.size(), MAX_PARTS);
+        for (int i = 0; i <= count; i++) {
+            Object item = i == count ? selected : items.get(i);
+            if (item == null || (item == selected && i != count)) continue;
+            Class<?> model = item.getClass();
+            Object adapter = model.getField("LJJI").get(item);
+            if (adapter == null) continue;
+            Object value = adapter.getClass().getField("LIZIZ").get(adapter);
+            if (!(value instanceof CharSequence)) continue;
+            String text = value.toString();
+            if (text.trim().isEmpty()) continue;
+            RectF local = new RectF();
+            model.getMethod("LIZJ", RectF.class, int.class).invoke(item, local, 2);
+            if (local.isEmpty() || !local.intersect(0, 0, view.getWidth(), view.getHeight())) continue;
+            Rect bounds = new Rect();
+            local.roundOut(bounds);
+            bounds.offset(origin[0], origin[1]);
+            Region clip = new Region(visible);
+            if (clip.op(bounds, Region.Op.INTERSECT)) result.add(new Part(clip.getBounds(), text, null, null));
+        }
+        return result;
+    }
+
+    public static List<Part> read(View view, Region visible) {
+        Bitmap target = null;
+        try {
+            if (view.onCheckIsTextEditor())
+                return Collections.emptyList();
+            AccessibilityNodeInfo info = view.createAccessibilityNodeInfo();
+            if (info != null) {
+                try {
+                    if (info.isPassword() || info.isEditable() || (Build.VERSION.SDK_INT >= 34 && info.isAccessibilityDataSensitive()))
+                        return Collections.emptyList();
+                } finally { info.recycle(); }
+            }
+            if (CaptureRules.isDanmaku(view)) {
+                try {
+                    return danmaku(view, visible);
+                } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+                    if (view.willNotDraw() || drawingMethod(view.getClass(), "onDraw", methods) == null)
+                        return Collections.emptyList();
+                }
+            }
+            // A real clip is required for Layout.draw() to visit visible lines.
+            target = Bitmap.createBitmap((view.getWidth() + SCALE - 1) / SCALE,
+                    (view.getHeight() + SCALE - 1) / SCALE, Bitmap.Config.ALPHA_8);
+            DrawnContent canvas = new DrawnContent(view, target, visible);
+            try {
+                Method draw = methods.get(view.getClass());
+                if (draw != null && !view.willNotDraw()) draw.invoke(view, canvas);
+                if (canvas.parts.isEmpty() && virtualRow(view)) {
+                    Method dispatch = drawingMethod(view.getClass(), "dispatchDraw", dispatchers);
+                    if (dispatch != null) dispatch.invoke(view, canvas);
+                }
+            } finally { canvas.setBitmap(null); }
+            int rowKey = 1;
+            for (Part part : canvas.parts) {
+                rowKey = 31 * rowKey + part.bounds.hashCode();
+                rowKey = 31 * rowKey + Objects.hashCode(part.text);
+            }
+            WeakReference<View> host = new WeakReference<>(view);
+            for (int i = 0; i < canvas.parts.size(); i++) {
+                Part part = canvas.parts.get(i);
+                if (part.source == null) continue;
+                part.host = host;
+                part.index = i;
+                part.rowKey = rowKey;
+            }
+            return canvas.parts;
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+            // A hardware-only renderer must not suppress the native capture path.
+        } finally { if (target != null) target.recycle(); }
+        return Collections.emptyList();
+    }
+
+    private Rect screen(RectF local) {
+        RectF mapped = new RectF(local);
+        if (!mapped.intersect(new RectF(getClipBounds()))) return null;
+        Matrix matrix = getMatrix();
+        matrix.postScale(SCALE, SCALE);
+        matrix.mapRect(mapped);
+        Rect r = new Rect();
+        mapped.roundOut(r);
+        r.offset(origin[0], origin[1]);
+        if (visible.quickContains(r)) return r;
+        Region region = new Region(visible);
+        return region.op(r, Region.Op.INTERSECT) ? region.getBounds() : null;
+    }
+
+    private void text(String value, float x, float y, Paint paint) {
+        if (parts.size() >= MAX_PARTS || paint.getAlpha() == 0 || value.trim().isEmpty()) return;
+        float width = paint.measureText(value);
+        if (paint.getTextAlign() == Paint.Align.CENTER) x -= width / 2;
+        else if (paint.getTextAlign() == Paint.Align.RIGHT) x -= width;
+        Rect r = screen(new RectF(x, y + paint.ascent(), x + width, y + paint.descent()));
+        if (r == null) return;
+        if (!parts.isEmpty()) {
+            Part last = parts.get(parts.size() - 1);
+            if (last.text != null && last.bounds.equals(r) && last.text.equals(value)) return;
+            // Spans in one line arrive as separate drawTextRun calls.
+            if (last.text != null && Math.abs(last.bounds.centerY() - r.centerY()) <= 2
+                    && Math.abs(last.bounds.right - r.left) <= 2) {
+                last.bounds.union(r);
+                parts.set(parts.size() - 1, new Part(last.bounds, last.text + value, null, null));
+                return;
+            }
+        }
+        parts.add(new Part(r, value, null, null));
+    }
+
+    @Override public void drawText(String s, float x, float y, Paint p) { text(s, x, y, p); }
+    @Override public void drawText(String s, int start, int end, float x, float y, Paint p) {
+        text(s.substring(start, end), x, y, p);
+    }
+    @Override public void drawText(CharSequence s, int start, int end, float x, float y, Paint p) {
+        text(s.subSequence(start, end).toString(), x, y, p);
+    }
+    @Override public void drawText(char[] s, int start, int count, float x, float y, Paint p) {
+        text(new String(s, start, count), x, y, p);
+    }
+    @Override public void drawTextRun(CharSequence s, int start, int end, int from, int to, float x, float y, boolean rtl, Paint p) {
+        drawText(s, start, end, x, y, p);
+    }
+    @Override public void drawTextRun(char[] s, int start, int count, int from, int length, float x, float y, boolean rtl, Paint p) {
+        drawText(s, start, count, x, y, p);
+    }
+
+    private void image(Bitmap bitmap, Rect src, RectF area, Paint paint) {
+        if (parts.size() >= MAX_PARTS || (paint != null && paint.getAlpha() == 0)) return;
+        Object source = bitmap != null ? bitmap : paint.getShader();
+        if (bitmap == null && !(source instanceof BitmapShader)) return;
+        Rect r = screen(area);
+        if (r == null || r.width() < 24 || r.height() < 24) return;
+        RectF crop = bitmap == null ? new RectF(area) : src == null ? null : new RectF(src);
+        if (bitmap != null && src != null && src.left == 0 && src.top == 0
+                && src.right == bitmap.getWidth() && src.bottom == bitmap.getHeight()) crop = null;
+        parts.add(new Part(r, null, source, crop));
+    }
+
+    @Override public void drawBitmap(Bitmap b, float x, float y, Paint p) {
+        image(b, null, new RectF(x, y, x + b.getWidth(), y + b.getHeight()), p);
+    }
+    @Override public void drawBitmap(Bitmap b, Rect src, Rect dst, Paint p) { image(b, src, new RectF(dst), p); }
+    @Override public void drawBitmap(Bitmap b, Rect src, RectF dst, Paint p) { image(b, src, dst, p); }
+    @Override public void drawBitmap(Bitmap b, Matrix matrix, Paint p) {
+        RectF r = new RectF(0, 0, b.getWidth(), b.getHeight());
+        matrix.mapRect(r);
+        image(b, null, r, p);
+    }
+    @Override public void drawRect(RectF r, Paint p) { image(null, null, r, p); }
+    @Override public void drawRect(Rect r, Paint p) { image(null, null, new RectF(r), p); }
+    @Override public void drawRect(float l, float t, float r, float b, Paint p) {
+        image(null, null, new RectF(l, t, r, b), p);
+    }
+    @Override public void drawRoundRect(RectF r, float rx, float ry, Paint p) { image(null, null, r, p); }
+    @Override public void drawRoundRect(float l, float t, float r, float b, float rx, float ry, Paint p) {
+        image(null, null, new RectF(l, t, r, b), p);
+    }
+    @Override public void drawOval(RectF r, Paint p) { image(null, null, r, p); }
+    @Override public void drawOval(float l, float t, float r, float b, Paint p) {
+        image(null, null, new RectF(l, t, r, b), p);
+    }
+    @Override public void drawCircle(float x, float y, float radius, Paint p) {
+        image(null, null, new RectF(x - radius, y - radius, x + radius, y + radius), p);
+    }
+    @Override public void drawPath(Path path, Paint p) {
+        if (!(p.getShader() instanceof BitmapShader)) return;
+        RectF r = new RectF();
+        path.computeBounds(r, true);
+        image(null, null, r, p);
+    }
+}

@@ -83,6 +83,8 @@ if [ -z "$aes" ]; then
     esac
     [ -z "$aes" ] || verify_manifest=1
 fi
+# Keep the installed APK even if patching requires a different base.
+installed_aes=$aes
 if [ -z "$aes" ]; then
     : > "$WORK/aes-candidates"
     for partition in /system /system_ext /product /vendor; do
@@ -103,6 +105,34 @@ if [ -z "$aes" ]; then
     esac
     aes=$candidates
     verify_manifest=1
+fi
+if [ "$#" -eq 1 ] && [ -z "$installed_aes" ]; then
+    # Package queries failed. Only trust the ROM path if no update can shadow it.
+    if [ -r /data/app ] && [ -x /data/app ]; then
+        installed_aes=$aes
+        for update in /data/app/*/com.miui.contentcatcher-*/base.apk /data/app/com.miui.contentcatcher-*/base.apk; do
+            if [ -f "$update" ]; then
+                installed_aes=
+                break
+            fi
+        done
+    fi
+fi
+if [ "$#" -eq 1 ] && [ -n "$installed_aes" ]; then
+    if cp "$installed_aes" "$ROOT/work/installed.apk" &&
+       timeout 10 chroot "$ROOT" /bin/env -i HOME=/tmp TMPDIR=/tmp /java/bin/java \
+           -jar /apksigner.jar verify --print-certs /work/installed.apk > "$WORK/signature.log" 2>&1; then
+        signer=$(sed -n 's/^.* certificate SHA-256 digest: //p' "$WORK/signature.log")
+        case "$signer" in
+            c9009d01ebf9f5d0302bc71b2fe9aa9a47a432bba17308a3111b75d7b2149025) echo 'AES 签名：官方' ;;
+            '') echo 'AES 签名：无法验证' ;;
+            *) echo 'AES 签名：非官方' ;;
+        esac
+    elif grep -qx 'DOES NOT VERIFY' "$WORK/signature.log" 2>/dev/null; then
+        echo 'AES 签名：非官方'
+    else
+        echo 'AES 签名：无法验证'
+    fi
 fi
 printf 'AES 底包路径：%s\n' "$aes"
 sdk=$(getprop ro.build.version.sdk)
@@ -148,7 +178,7 @@ if [ -f "$installed_framework" ]; then
         framework_mode=reuse
     fi
     if [ "$framework_mode" = reuse ]; then
-        framework_output="$installed_framework"
+        cp "$installed_framework" "$framework_output"
     fi
 fi
 if [ "$framework_mode" != reuse ]; then

@@ -93,6 +93,7 @@ object PopupHook {
 
     /** 当前 sheet 对应哪个宿主 MainFloatView 实例（识别回调用它过滤旧会话） */
     private var sheetFor: Any? = null
+    private var copiedText: String? = null
 
     /** 识别加载兜底：防止宿主不回调时一直显示「正在识别…」 */
     private var loadingToken = 0
@@ -572,6 +573,19 @@ object PopupHook {
         val service = cl.cls(SVC)
         val pickField = service?.field("mCatcherResult")
         val imageWindowField = service?.field("mMainFloatView")
+        // A clipboard echo would open a second float whose outside tap cancels the whole pick.
+        service?.method("onStartCommand", Intent::class.java, INT, INT)?.let { method ->
+            api.hook(method).intercept { chain ->
+                val copied = copiedText
+                if (copied != null && popup?.isVisible() == true && !SheetBus.model.closing &&
+                    imageWindowField?.get(chain.getThisObject()) === sheetFor &&
+                    (chain.getArg(0) as? Intent)?.getStringExtra("clipboard_data") == copied) {
+                    copiedText = null
+                    return@intercept android.app.Service.START_NOT_STICKY
+                }
+                chain.proceed()
+            }
+        }
         service?.methodAny("startPickImageTask")?.let { method ->
             api.hook(method).intercept { chain ->
                 val bundle = runCatching {
@@ -580,7 +594,10 @@ object PopupHook {
                         .invoke(pick, "image_pick") as? Map<*, *>
                     params?.get("image_pick_mode") as? android.os.Bundle
                 }.getOrNull()
-                val uri = bundle?.getString("imgUrl")?.let(AnimatedImageExport::source)
+                // AES resolves a bound Compose URL in the source app, including its private cache.
+                val aesSource = bundle?.containsKey("taplus_compose_rect") == true &&
+                    bundle.getString(MediaCaptureHook.PICK_ID) != null
+                val uri = if (aesSource) null else bundle?.getString("imgUrl")?.let(AnimatedImageExport::source)
                 val captured = (bundle?.getParcelable("viewBitmap") as? Bitmap)
                     ?: uri?.let { hostBitmap(cl) }
                 val result = chain.proceed()
@@ -1100,6 +1117,24 @@ object PopupHook {
         return hit((a.x + b.x) / 2, (a.y + b.y) / 2) ?: hit(a.x, a.y) ?: hit(b.x, b.y) ?: -1
     }
 
+    internal fun capturedNodeIndex(nodes: List<LayoutNode>, points: List<android.graphics.PointF>,
+                                   screen: Rect?, image: Boolean): Int {
+        val web = webHit(nodes, points)
+        if (web >= 0 || screen == null) return web
+        // Prefer the complete control over a smaller child inside it, even if the child comes first.
+        val point = points.singleOrNull()
+        var clipped = -1
+        for ((index, n) in nodes.withIndex()) {
+            val matchesType = if (image) n.hasImage else n.hasText
+            if (!matchesType) continue
+            if (n.left == screen.left && n.top == screen.top && n.right == screen.right && n.bottom == screen.bottom)
+                return index
+            if (clipped < 0 && point != null && screen.contains(n.left, n.top, n.right, n.bottom) &&
+                point.x >= n.left && point.x < n.right && point.y >= n.top && point.y < n.bottom) clipped = index
+        }
+        return clipped
+    }
+
     // The AES hit and the layout may arrive in either order. Keep the ordinary tab active.
     private fun selectCapturedNode(cl: ClassLoader, window: Any) {
         val model = SheetBus.model
@@ -1113,15 +1148,7 @@ object PopupHook {
             val result = cl.cls(SVC)?.field("mCatcherResult")?.get(null) ?: return
             OcrFallbackHook.touchPoints(result, bundle)
         }
-        val web = webHit(model.layoutNodes, points)
-        // The host reports full bounds, but the layout clips partially visible controls.
-        val point = points.singleOrNull()
-        val index = if (web >= 0) web else model.layoutNodes.indexOfFirst { n ->
-            screen != null && (if (model.imageMode) n.hasImage else n.hasText) &&
-                (n.left == screen.left && n.top == screen.top && n.right == screen.right && n.bottom == screen.bottom ||
-                    point != null && screen.contains(n.left, n.top, n.right, n.bottom) &&
-                    point.x >= n.left && point.x < n.right && point.y >= n.top && point.y < n.bottom)
-        }
+        val index = capturedNodeIndex(model.layoutNodes, points, screen, model.imageMode)
         if (index >= 0) {
             val n = model.layoutNodes[index]
             val view = window.fieldDeep("mScreenshotView")?.get(window) as? View ?: return
@@ -1134,25 +1161,32 @@ object PopupHook {
         if (model.imageMode || !usesNativeText(window)) return
         val flutter = bundle.getString("taplus_flutter_node")
         if (flutter == null && model.layoutNodes.none { it.type == "ComposeText" }) return
-        val text = bundle.getCharSequence("viewContent")?.toString()?.trim()?.replace('\n', ' ')
-        if (text.isNullOrBlank()) return
+        val source = bundle.getCharSequence("viewContent")?.toString()?.trim()
+        if (source.isNullOrBlank()) return
+        val text = source.replace('\n', ' ')
+        val hit = bundle.getParcelable(if (flutter == null) "taplus_compose_rect" else "taplus_flutter_rect", Rect::class.java)
+        // A Compose row fallback joins its children with newlines but has no control bounds.
+        val lines = if (flutter == null && hit == null && '\n' in source) source.lines() else emptyList()
         val matches = model.layoutNodes.withIndex().filter { (_, node) ->
-            node.hasText && node.text.trim() == text &&
+            node.hasText && (node.text.trim() == text || node.text.trim() in lines) &&
                 (if (flutter == null) node.type == "ComposeText" else node.path.endsWith(".$flutter"))
         }
-        val first = points.firstOrNull()
-        val hit = bundle.getParcelable(if (flutter == null) "taplus_compose_rect" else "taplus_flutter_rect", Rect::class.java)
         val selected = matches.firstOrNull { (_, n) ->
             hit != null && n.left == hit.left && n.top == hit.top && n.right == hit.right && n.bottom == hit.bottom
-        } ?: matches.filter { (_, n) ->
-            first != null && first.x >= n.left && first.x < n.right && first.y >= n.top && first.y < n.bottom
-        }.minByOrNull { (_, n) -> (n.right - n.left).toLong() * (n.bottom - n.top) }
-            ?: matches.singleOrNull() ?: return
+        } ?: points.firstNotNullOfOrNull { point ->
+            matches.filter { (_, n) ->
+                point.x >= n.left && point.x < n.right && point.y >= n.top && point.y < n.bottom
+            }.minByOrNull { (_, n) -> (n.right - n.left).toLong() * (n.bottom - n.top) }
+        } ?: matches.singleOrNull { it.value.text.trim() == text } ?: return
         val view = window.fieldDeep("mScreenshotView")?.get(window) as? View ?: return
         val n = selected.value
         val bounds = screenshotBounds(view, Rect(n.left, n.top, n.right, n.bottom)) ?: return
         if (!updateInitialFrame(cl, window, bounds)) return
         nativeTextFrame = initialFrame
+        if (n.text.trim() != text) {
+            imageOcrText = window to n.text
+            model.setOriginal(n.text, Config.get(Runtime.ctx(), Config.SINGLE_HAN))
+        }
         model.layoutSelected = selected.index
     }
 
@@ -1169,18 +1203,24 @@ object PopupHook {
         model.layoutImage = null
         model.layoutCapturePending = false
         model.layoutImageRequest = null
-        if (!node.hasImage) return
-        val pick = model.layoutPick ?: return
-        val target = model.layoutPackage ?: return
-        val ctx = Runtime.ctx() ?: return
-        val request = "layout:${java.util.UUID.randomUUID()}"
+        val pick = model.layoutPick
+        val target = model.layoutPackage
+        val ctx = Runtime.ctx()
+        val request = if (node.hasImage && pick != null && target != null && ctx != null)
+            "layout:${java.util.UUID.randomUUID()}" else null
+        android.util.Log.i("TaplusMediaRoute", "$pick layout selected path=${node.path} type=${node.type}" +
+            " image=${node.hasImage} request=$request")
+        if (request == null || ctx == null) return
         model.layoutImageRequest = request
         runCatching {
             ctx.sendBroadcast(Intent("com.taplus.enhance.LAYOUT_NODE").setPackage(target)
                 .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
                 .putExtra(MediaCaptureHook.PICK_ID, pick).putExtra("path", node.path)
                 .putExtra("request", request))
-        }.onFailure { model.layoutImageRequest = null }
+        }.onFailure {
+            model.layoutImageRequest = null
+            android.util.Log.w("TaplusMediaRoute", "$request layout send failed: ${it.javaClass.simpleName}")
+        }
     }
 
     private fun layoutCaptureEnabled(ctx: android.content.Context): Boolean =
@@ -1442,7 +1482,7 @@ object PopupHook {
         model.layoutFocus = if (model.layoutMode || (nodes.isNotEmpty() && isBackTapPick(cl))) 1 else 0
         model.canRetry = false
         val source = imageSource?.takeIf { it.window === self }
-        val originalUri = source?.uri
+        val originalUri = source?.uri?.takeIf { model.media == null }
         val guide = source?.sampleId?.let(ViewGifCapture::guide)
         model.guideAnimation = guide
         if (guide == null && source != null && (originalUri != null || source.sampleId != null)) {
@@ -1600,6 +1640,7 @@ object PopupHook {
         popup = null
         lastMainFloat = null
         sheetFor = null
+        copiedText = null
         recognizedBitmap = null
         imageOcrText = null
         framePinch = null
@@ -1643,11 +1684,13 @@ object PopupHook {
                 }
             }
 
-            action == "copy" || action == "copyLayoutText" -> invoke(
-                cl.cls(UTILS), "copyToClipboard",
-                arrayOf(android.content.Context::class.java, String::class.java),
-                ctx, actionText(),
-            )
+            action == "copy" || action == "copyLayoutText" -> {
+                val text = actionText()
+                if (text.isEmpty()) return
+                copiedText = text
+                invoke(cl.cls(UTILS), "copyToClipboard",
+                    arrayOf(android.content.Context::class.java, String::class.java), ctx, text)
+            }
 
             action == "search" -> searchInBrowser(ctx, model.selectedText().ifEmpty { model.text.orEmpty() })
 

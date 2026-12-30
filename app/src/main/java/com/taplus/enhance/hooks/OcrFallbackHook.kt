@@ -680,9 +680,12 @@ object OcrFallbackHook {
         }
         val points = touchPoints(pick, bundle).filter { it.x >= 0 && it.x < shot.width && it.y >= 0 && it.y < shot.height }
         if (points.isEmpty()) return null
-        // The native result may contain only a bitmap and a coordinate in the property map.
-        return findImageFrame(shot, points, irregular = bundle.containsKey("viewBitmap")) ?: touchFrame(ctx, shot, points, compact = true)
+        return nativePressFrame(ctx, shot, points, bundle.containsKey("viewBitmap"))
     }
+
+    // Native picks can carry only content and a coordinate, without a control rectangle.
+    internal fun nativePressFrame(ctx: Context, shot: Bitmap, points: List<PointF>, bitmap: Boolean): Rect? =
+        findImageFrame(shot, points, irregular = bitmap) ?: touchFrame(ctx, shot, points, compact = true)
 
     internal fun ballFrame(shot: Bitmap, point: PointF): Rect? = findImageFrame(shot, listOf(point), forced = true)
 
@@ -737,7 +740,7 @@ object OcrFallbackHook {
         return true
     }
 
-    private fun isDouyinPlaybackLabel(pkg: String?, label: CharSequence?): Boolean {
+    internal fun isDouyinPlaybackLabel(pkg: String?, label: CharSequence?): Boolean {
         if (pkg != "com.ss.android.ugc.aweme" && pkg != "com.ss.android.ugc.aweme.yyds") return false
         return when (label?.toString()?.filterNot { it.isWhitespace() }?.replace('，', ',')) {
             "暂停视频,按钮", "播放视频,按钮", "暂停播放,按钮", "继续播放,按钮" -> true

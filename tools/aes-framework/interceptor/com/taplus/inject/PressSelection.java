@@ -1,53 +1,21 @@
 package com.taplus.inject;
 
+import android.app.Activity;
 import android.content.Context;
 import android.graphics.PointF;
-import android.graphics.Rect;
-import android.graphics.drawable.ColorDrawable;
-import android.os.SystemClock;
+import android.graphics.Region;
+import android.os.Bundle;
 import android.util.Log;
-import android.view.MotionEvent;
+import android.util.Pair;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.ImageView;
-import android.widget.VideoView;
+import android.widget.EditText;
+import dev.dragshare.catcher.CaptureRules;
 
-/** Gesture state only. Never retain a host View or the recycled MotionEvent. */
-final class PressSelection {
+/** Supplemental recognition for missing hits and video gesture overlays. */
+public final class PressSelection {
     private PressSelection() {}
     private static final String TAG = "TaplusPickedMedia";
-    private static long downTime = -1;
-    private static long lastEvent;
-    private static float rawX, rawY;
-    private static boolean active;
-    private static volatile Hit hit;
-
-    private static final class Hit {
-        final float x, y;
-        final long at;
-        Hit(PointF point, long time) { x = point.x; y = point.y; at = time; }
-    }
-
-    static void touch(MotionEvent event) {
-        if (event == null) return;
-        int action = event.getActionMasked();
-        if (action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_UP) {
-            active = false;
-            if (action == MotionEvent.ACTION_CANCEL) hit = null;
-            return;
-        }
-        if (event.getPointerCount() == 0) return;
-        // A lazily created interceptor may see POINTER_DOWN without the preceding DOWN.
-        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
-            hit = null;
-            downTime = event.getDownTime();
-            active = true;
-        }
-        if (!active || event.getDownTime() != downTime) return;
-        rawX = event.getRawX();
-        rawY = event.getRawY();
-        lastEvent = event.getEventTime();
-    }
 
     private static int mode(Context context) {
         return context == null ? 1 : android.provider.Settings.System.getInt(
@@ -66,54 +34,68 @@ final class PressSelection {
         return p != null && Float.isFinite(p.x) && Float.isFinite(p.y) && (p.x != 0f || p.y != 0f);
     }
 
-    static PointF select(PointF first, PointF second, View root) {
-        hit = null;
-        PointF selected = valid(first) ? first : valid(second) ? second : null;
-        if (selected == first && first != null && valid(second) && root != null) {
-            try {
-                if (mode(root.getContext()) == 2 && touchContentScore(root, second, new int[] {256}, 0)
-                        > touchContentScore(root, first, new int[] {256}, 0)) selected = second;
-            } catch (RuntimeException | LinkageError failure) {
-                Log.w(TAG, "view scoring failed; keeping native point", failure);
+    public static Pair<View, Bundle> fallback(Activity activity, View root, PointF point, PointF other) {
+        try {
+            if (!PickedMedia.allowed(activity) || root == null || !valid(point)) return null;
+            Pair<View, Bundle> hit = find(activity, root, point,
+                    valid(other) && mode(activity) == 2 ? other : null, new int[] {256}, 0, false);
+            if (hit != null) {
+                hit.second.putParcelable("view_rect", LayoutCapture.screenBoundsOf(hit.first));
+                hit.second.putParcelableArray("touch_points", new PointF[] {point, other});
             }
+            return hit;
+        } catch (RuntimeException | LinkageError failure) {
+            Log.w(TAG, "supplemental selection failed", failure);
+            return null;
         }
-        long now = SystemClock.uptimeMillis();
-        if (selected == null && active && now >= lastEvent && now - lastEvent <= 10000) {
-            PointF raw = new PointF(rawX, rawY);
-            if (valid(raw)) selected = raw;
-        }
-        // Some clients signal longPress before selection, others after. Commit one snapshot
-        // at the actual selection, without relying on the ordering of those callbacks.
-        if (selected != null) hit = new Hit(selected, now);
-        return selected;
     }
 
-    static PointF current() {
-        Hit selected = hit;
-        if (selected == null) return null;
-        long age = SystemClock.uptimeMillis() - selected.at;
-        return age >= 0 && age <= 1500 ? new PointF(selected.x, selected.y) : null;
+    static void selectDanmaku(Activity activity, View view, Bundle result, Bundle screenshot) {
+        if (!view.getClass().getName().equals("com.ss.android.ugc.aweme.feed.ui.LongPressLayout")) return;
+        CharSequence value = result.getCharSequence("viewContent");
+        String label = value == null ? "" : value.toString().trim();
+        if (!label.isEmpty() && !label.matches("(?:暂停视频|播放视频|暂停播放|继续播放)(?:[，,]\\s*按钮)?")) return;
+        android.os.Parcelable[] points = result.getParcelableArray("touch_points");
+        if (points == null && screenshot != null) points = screenshot.getParcelableArray("touch_points");
+        if (points == null || points.length == 0 || !(points[0] instanceof PointF)) return;
+        PointF point = (PointF) points[0];
+        if (!valid(point)) return;
+        Pair<View, Bundle> hit;
+        try {
+            hit = find(activity, view.getRootView(), point, null, new int[] {4096}, 0, true);
+        } catch (RuntimeException | LinkageError unavailable) {
+            return; // Keep the OEM result when the renderer is unavailable.
+        }
+        if (hit == null) return;
+        result.remove("viewBitmap");
+        result.putAll(hit.second);
+        if (screenshot != null) {
+            screenshot.remove("viewBitmap");
+            screenshot.putAll(hit.second);
+        }
     }
 
-    private static int touchContentScore(View view, PointF point, int[] budget, int depth) {
-        if (view == null || budget[0]-- <= 0 || depth > 64 || view.getVisibility() != View.VISIBLE
-                || view.getAlpha() == 0f) return 0;
-        Rect bounds = new Rect();
-        if (!view.getGlobalVisibleRect(bounds) || !bounds.contains((int) point.x, (int) point.y)) return 0;
-        int score = 0;
-        if (view instanceof ImageView && ((ImageView) view).getDrawable() != null
-                && !(((ImageView) view).getDrawable() instanceof ColorDrawable)
-                && !"com.tencent.mm.ui.chatting.ChattingImageBGView".equals(view.getClass().getName())) score = 3;
-        else if (view instanceof VideoView || view instanceof android.view.TextureView) score = 3;
-        else if (view instanceof android.widget.TextView
-                && !android.text.TextUtils.isEmpty(((android.widget.TextView) view).getText())) score = 2;
+    private static Pair<View, Bundle> find(Activity activity, View view, PointF point, PointF other,
+                                            int[] budget, int depth, boolean danmakuOnly) {
+        if (view == null || budget[0]-- <= 0 || depth > 64 || view instanceof EditText
+                || view.getVisibility() != View.VISIBLE || view.getAlpha() <= 0f
+                || !LayoutCapture.screenBoundsOf(view).contains((int) point.x, (int) point.y)) return null;
         if (view instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) view;
-            for (int index = group.getChildCount() - 1; index >= 0 && budget[0] > 0; index--) {
-                score = Math.max(score, touchContentScore(group.getChildAt(index), point, budget, depth + 1));
-                if (score == 3) break;
+            int count = group.getChildCount();
+            int[] order = LayoutCapture.drawingOrder(group, count);
+            for (int i = count - 1; i >= 0 && budget[0] > 0; i--) {
+                View child = group.getChildAt(order == null ? i : order[i]);
+                Pair<View, Bundle> hit = find(activity, child, point, other, budget, depth + 1, danmakuOnly);
+                if (hit != null) return hit;
             }
         }
-        return score;
+        if (danmakuOnly && !CaptureRules.isDanmaku(view)) return null;
+        Region area = LayoutCapture.visibleArea(view);
+        if (area == null || !area.contains((int) point.x, (int) point.y)) return null;
+        if (other != null && !area.contains((int) other.x, (int) other.y)) other = null;
+        Bundle result = PickedMedia.attachmentResult(activity, view, point, other, area);
+        if (result == null || result.isEmpty() || (danmakuOnly && !result.containsKey("viewContent"))) return null;
+        return Pair.create(view, result);
     }
 }

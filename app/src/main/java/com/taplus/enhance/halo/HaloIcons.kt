@@ -30,7 +30,7 @@ internal object HaloIcons {
     @Volatile private var browser: String? = null
     @Volatile private var browserAt = 0L
 
-    private fun defaultBrowser(ctx: Context): String {
+    fun defaultBrowser(ctx: Context): String {
         val now = SystemClock.uptimeMillis()
         val old = browser
         if (old != null && now - browserAt < 30_000L) return old
@@ -68,41 +68,22 @@ internal object HaloIcons {
         }
     }
 
-    /** Tinted monochrome utility glyph for a pinned action (no BigBang/stash). */
-    fun loadPinnedUtilityIcon(ruleId: String, sizePx: Int, isDark: Boolean): Bitmap =
-        drawPinnedGlyph(ruleId, sizePx.coerceAtLeast(1), if (isDark) 0xFFFFFFFF.toInt() else 0xFF141820.toInt())
-
-    private fun drawPinnedGlyph(id: String, size: Int, tint: Int): Bitmap {
+    fun copyIcon(size: Int, isDark: Boolean): Bitmap {
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         val s = size.toFloat()
-        when (id) {
-            "copy" -> {
-                val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = tint; style = Paint.Style.STROKE; strokeWidth = (s * 0.062f).coerceAtLeast(1.6f)
-                }
-                val corner = s * 0.075f
-                val back = RectF(s * 0.28f, s * 0.18f, s * 0.68f, s * 0.63f)
-                val front = RectF(s * 0.38f, s * 0.30f, s * 0.78f, s * 0.75f)
-                val clip = Path().apply { addRoundRect(front, corner, corner, Path.Direction.CW) }
-                canvas.save(); canvas.clipOutPath(clip)
-                canvas.drawRoundRect(back, corner, corner, stroke); canvas.restore()
-                canvas.drawRoundRect(front, corner, corner, stroke)
-            }
-            "share" -> {
-                val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = tint; style = Paint.Style.STROKE; strokeWidth = (s * 0.06f).coerceAtLeast(1.6f); strokeCap = Paint.Cap.ROUND
-                }
-                val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = tint; style = Paint.Style.FILL }
-                val a = RectF(s * 0.16f, s * 0.42f, s * 0.31f, s * 0.57f)
-                val b = RectF(s * 0.66f, s * 0.20f, s * 0.81f, s * 0.35f)
-                val c = RectF(s * 0.66f, s * 0.64f, s * 0.81f, s * 0.79f)
-                canvas.drawLine(s * 0.28f, s * 0.45f, s * 0.68f, s * 0.28f, stroke)
-                canvas.drawLine(s * 0.28f, s * 0.54f, s * 0.68f, s * 0.70f, stroke)
-                canvas.drawOval(a, fill); canvas.drawOval(b, fill); canvas.drawOval(c, fill)
-            }
-            else -> error("Unknown pinned action: $id")
+        val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = if (isDark) Color.WHITE else 0xFF141820.toInt()
+            style = Paint.Style.STROKE
+            strokeWidth = (s * 0.062f).coerceAtLeast(1.6f)
         }
+        val corner = s * 0.075f
+        val back = RectF(s * 0.28f, s * 0.18f, s * 0.68f, s * 0.63f)
+        val front = RectF(s * 0.38f, s * 0.30f, s * 0.78f, s * 0.75f)
+        val clip = Path().apply { addRoundRect(front, corner, corner, Path.Direction.CW) }
+        canvas.save(); canvas.clipOutPath(clip)
+        canvas.drawRoundRect(back, corner, corner, stroke); canvas.restore()
+        canvas.drawRoundRect(front, corner, corner, stroke)
         return bitmap
     }
 

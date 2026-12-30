@@ -4,13 +4,12 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import top.yukonga.miuix.kmp.anim.folmeSpring
-import androidx.core.graphics.drawable.toBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.provider.Settings
+import android.view.MotionEvent
 import android.widget.Toast
 import android.view.View
 import android.view.ViewGroup
@@ -83,6 +82,7 @@ import top.yukonga.miuix.kmp.glass.GlassTopAppBarDefaults
 import top.yukonga.miuix.kmp.glass.glassPanel
 import top.yukonga.miuix.kmp.glass.glassShadow
 import top.yukonga.miuix.kmp.glass.glassPopupAnchor
+import top.yukonga.miuix.kmp.glass.glassPopupAnchorContent
 import top.yukonga.miuix.kmp.glass.rememberGlassPopupAnchor
 import top.yukonga.miuix.kmp.icon.symbol.Add
 import top.yukonga.miuix.kmp.icon.symbol.Download
@@ -121,8 +121,7 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
     private var health by mutableStateOf<AesHealth.Status?>(null)
     private var systemAddon by mutableStateOf(false)
     private var lspVersion by mutableStateOf<String?>(null)
-    private var proxy: Any? = null
-    private var unsubscribe: (() -> Unit)? = null
+    private var resumed by mutableStateOf(false)
     private var revision by mutableIntStateOf(0)
     private var catalog by mutableStateOf<CopyDirectCatalog.Snapshot?>(null)
     private val rulePage = lazy { CustomRulesPage(activity) }
@@ -140,7 +139,6 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
         owners.create()
         owners.moveTo(Lifecycle.State.CREATED)
         decor.setViewTreeLifecycleOwner(owners)
-        proxy = AesHealth.connect(activity)
         val window = activity.window
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS or WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION)
@@ -162,10 +160,7 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
                         bars.isAppearanceLightStatusBars = !dark
                         bars.isAppearanceLightNavigationBars = !dark
                     }
-                    LaunchedEffect(Unit) {
-                        catalog = withContext(Dispatchers.IO) { CopyDirectCatalog.read(activity.applicationContext) }
-                    }
-                    AboutNavigation(activity) { Shell() }
+                    PortalContent()
                 }
             }
         }
@@ -178,9 +173,28 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
     fun moveTo(state: Lifecycle.State) {
         owners.moveTo(state)
         playing = state.isAtLeast(Lifecycle.State.STARTED)
-        unsubscribe?.invoke()
-        unsubscribe = null
-        if (state != Lifecycle.State.RESUMED) return
+        resumed = state == Lifecycle.State.RESUMED
+    }
+
+    @Composable private fun PortalContent() {
+        DisposableEffect(activity) {
+            val callback = if (Build.VERSION.SDK_INT >= 33) {
+                android.window.OnBackInvokedCallback { this@PortalSettingsPage.back() }.also {
+                    activity.onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                        android.window.OnBackInvokedDispatcher.PRIORITY_OVERLAY, it)
+                }
+            } else null
+            onDispose {
+                if (Build.VERSION.SDK_INT >= 33 && callback != null)
+                    activity.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback)
+            }
+        }
+        AboutNavigation(activity) {
+            Shell()
+        }
+    }
+
+    private fun observeStatus(): () -> Unit {
         revision++
         systemAddon = Config.addonAvailable()
         lspVersion = runCatching {
@@ -188,7 +202,7 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
                 "${it.frameworkVersion}(${it.frameworkVersionCode})"
             }
         }.getOrNull()
-        unsubscribe = AesHealth.observe(activity) { health = it }
+        return AesHealth.observe(activity) { health = it }
     }
 
     fun onFileResult(request: Int, result: Int, data: Intent?): Boolean {
@@ -198,10 +212,7 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
     }
 
     fun dispose() {
-        unsubscribe?.invoke()
         if (rulePage.isInitialized()) rulePage.value.dispose()
-        proxy?.let { runCatching { it.javaClass.getMethod("notifyActivityDestroy").invoke(it) } }
-        proxy = null
         compose?.let { it.disposeComposition(); decor.removeView(it) }
         if (decor.getTag(ownerTag) === owners) decor.setTag(ownerTag, previousOwner)
         children.forEach { (child, visibility) -> child.visibility = visibility }
@@ -223,12 +234,7 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
 
     @Composable private fun Shell() {
         val backStack = rememberNavBackStack<Route>(Route.Main)
-        LaunchedEffect(Unit) {
-            if (activity.intent.getBooleanExtra(com.taplus.enhance.update.UpdateMonitor.EXTRA_PAGE, false)) {
-                activity.intent.removeExtra(com.taplus.enhance.update.UpdateMonitor.EXTRA_PAGE)
-                backStack.add(Route.Detail("检查更新"))
-            }
-        }
+        var replay by rememberSaveable { mutableStateOf(false) }
         val pager = rememberPagerState(pageCount = { 2 })
         val scope = rememberCoroutineScope()
         val back: () -> Unit = {
@@ -238,33 +244,55 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
                 else -> activity.finish()
             }
         }
-        DisposableEffect(backStack, pager) {
-            navigateBack = back
-            val callback = if (Build.VERSION.SDK_INT >= 33) {
-                android.window.OnBackInvokedCallback { this@PortalSettingsPage.back() }.also {
-                    activity.onBackInvokedDispatcher.registerOnBackInvokedCallback(
-                        android.window.OnBackInvokedDispatcher.PRIORITY_OVERLAY, it)
+        PortalOnboarding(
+            activity = activity,
+            resumed = resumed,
+            replay = replay,
+            onExit = { if (replay) replay = false else activity.finish() },
+            onStarted = {
+                while (backStack.size > 1) backStack.removeLastOrNull()
+                pager.requestScrollToPage(0)
+                replay = false
+            },
+            setBack = { navigateBack = it },
+        ) {
+            LaunchedEffect(Unit) {
+                if (activity.intent.getBooleanExtra(com.taplus.enhance.update.UpdateMonitor.EXTRA_PAGE, false)) {
+                    activity.intent.removeExtra(com.taplus.enhance.update.UpdateMonitor.EXTRA_PAGE)
+                    backStack.add(Route.Detail("检查更新"))
                 }
-            } else null
-            onDispose {
-                navigateBack = null
-                if (Build.VERSION.SDK_INT >= 33 && callback != null)
-                    activity.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback)
             }
-        }
-        val open: (String) -> Unit = { name ->
-            val route = Route.Detail(name)
-            if (route !in backStack) backStack.add(route)
-        }
-        // NavDisplay includes the depth boundary. Drop the covered page only once the slide finishes.
-        val transition = remember {
-            object : NavTransition by NavTransitions.MiuixDefault {
-                override val opaqueDepth = 1f.nextDown()
+            DisposableEffect(activity) {
+                val proxy = AesHealth.connect(activity)
+                onDispose {
+                    proxy?.let { runCatching { it.javaClass.getMethod("notifyActivityDestroy").invoke(it) } }
+                }
             }
-        }
-        NavDisplay(backStack = backStack, transition = transition, onBack = back) {
-            entry<Route.Main> { MainTabs(open, pager) }
-            entry<Route.Detail> { Detail(it.name, back, open) }
+            LaunchedEffect(Unit) {
+                catalog = withContext(Dispatchers.IO) { CopyDirectCatalog.read(activity.applicationContext) }
+            }
+            if (resumed) DisposableEffect(Unit) {
+                val unsubscribe = observeStatus()
+                onDispose { unsubscribe() }
+            }
+            DisposableEffect(backStack, pager) {
+                navigateBack = back
+                onDispose { navigateBack = null }
+            }
+            val open: (String) -> Unit = { name ->
+                val route = Route.Detail(name)
+                if (route !in backStack) backStack.add(route)
+            }
+            // NavDisplay includes the depth boundary. Drop the covered page only once the slide finishes.
+            val transition = remember {
+                object : NavTransition by NavTransitions.MiuixDefault {
+                    override val opaqueDepth = 1f.nextDown()
+                }
+            }
+            NavDisplay(backStack = backStack, transition = transition, onBack = back) {
+                entry<Route.Main> { MainTabs(open, pager) }
+                entry<Route.Detail> { Detail(it.name, back, open) { replay = true } }
+            }
         }
     }
 
@@ -409,13 +437,13 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
             item { AppCard(Modifier.fillMaxWidth()) {
                 ArrowPreference(title = "传送门功能", summary = "长按抓取、拖拽与识别", onClick = { open("传送门功能") })
                 ArrowPreference(title = "应用黑名单",
-                    enabled = remember(revision) { Settings.System.getInt(contentResolver, Pref.ENABLE, 0) == 1 },
+                    enabled = remember(revision) { Pref.enabled(activity, Pref.ENABLE) },
                     onClick = {
                         activity.startActivity(Intent().setClassName(activity,
                             "com.miui.contentextension.setting.whitelist.BlacklistSettingActivity"))
                     })
                 SystemToggle("复制文本触发", Pref.CLIP)
-                val clipEnabled = remember(revision) { Settings.System.getInt(contentResolver, Pref.CLIP, 0) == 1 }
+                val clipEnabled = remember(revision) { Pref.enabled(activity, Pref.CLIP) }
                 AnimatedVisibility(
                     visible = clipEnabled,
                     enter = expandVertically(folmeSpring(0.9f, 0.38f), expandFrom = Alignment.Top),
@@ -432,15 +460,16 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
         }
     }
 
-    @Composable private fun Toggle(meta: SwitchMeta) {
+    @Composable private fun Toggle(meta: SwitchMeta): Boolean {
         val checked = remember(revision, meta.key) { Config.globalString(this, meta.key)?.toBooleanStrictOrNull() ?: meta.default }
         val enabled = meta !in Pref.addon || systemAddon || health?.clientLoaded == true
         val title = if (meta == Config.APP_HOLD) "屏蔽手势（提前拦截）" else meta.title
         SwitchPreference(title = title, summary = meta.summary, enabled = enabled, checked = checked, onCheckedChange = { save(meta.key, it) })
+        return checked
     }
 
     @Composable private fun SystemToggle(title: String, key: String) {
-        val checked = remember(revision, key) { Settings.System.getInt(contentResolver, key, 0) == 1 }
+        val checked = remember(revision, key) { Pref.enabled(activity, key) }
         SwitchPreference(title = title, checked = checked, onCheckedChange = { save(key, it) })
     }
 
@@ -450,10 +479,21 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
             onSelectedIndexChange = { save(key, options[it]) })
     }
 
+    @Composable private fun MouseButtonChoice(key: String) {
+        val button = remember(revision, key) { Config.mouseButton(this@PortalSettingsPage, key) }
+        Choice("鼠标按键", key, Config.MOUSE_BUTTONS, button) {
+            when (it) {
+                MotionEvent.BUTTON_PRIMARY -> "左键长按"
+                MotionEvent.BUTTON_TERTIARY -> "中键长按"
+                else -> "右键长按"
+            }
+        }
+    }
+
     @Composable private fun GestureSettings(back: () -> Unit) {
         var selected by rememberSaveable { mutableIntStateOf(0) }
-        val savedMode = remember(revision) { Settings.System.getInt(contentResolver, Pref.MODE, 1) }
-        val mode = savedMode
+        val mode = remember(revision) { Settings.System.getInt(contentResolver, Pref.MODE, 1) }
+        val twoFinger = mode == 2
         Page("传送门功能", back) {
             item(key = "demo") {
                 FeatureDemo("传送门功能", mode)
@@ -476,21 +516,31 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
                     if (selected == 0) {
                         SystemToggle("传送门", Pref.ENABLE)
                         Choice("操作方式", Pref.MODE, listOf(1, 2, 0), mode) { when (it) { 1 -> "单指"; 2 -> "双指"; else -> "无" } }
-                        Config.SWITCHES.filter { it.key in gestureKeys }.forEach { Toggle(it) }
+                        if (twoFinger) {
+                            Config.SWITCHES.filter { it.key in gestureKeys }.forEach { Toggle(it) }
+                            val interval = remember(revision) { Config.doublePressInterval(this@PortalSettingsPage) }
+                            Choice("双指按下间隔", Config.DOUBLE_PRESS_INTERVAL, Config.DOUBLE_PRESS_CHOICES, interval)
+                        }
+                        MouseButtonChoice(Config.CAPTURE_MOUSE_BUTTON)
                         val delay = remember(revision) { Config.nativeHoldDelay(this@PortalSettingsPage) }
-                        val extra = remember(revision) { Config.forceHoldExtra(this@PortalSettingsPage) }
-                        val interval = remember(revision) { Config.doublePressInterval(this@PortalSettingsPage) }
                         Choice("普通抓取长按时间", Config.NATIVE_HOLD_DELAY, Config.NATIVE_HOLD_CHOICES, delay)
-                        Choice("强制抓取额外等待", Config.FORCE_HOLD_EXTRA, Config.FORCE_HOLD_EXTRA_CHOICES, extra)
-                        Choice("双指按下间隔", Config.DOUBLE_PRESS_INTERVAL, Config.DOUBLE_PRESS_CHOICES, interval)
-                        Config.SWITCHES.filter { it.key in captureKeys }.forEach { Toggle(it) }
+                        Config.SWITCHES.filter { it.key in captureKeys }.forEach { meta ->
+                            val checked = Toggle(meta)
+                            if (meta.key == Config.SCREEN_HOLD && checked) {
+                                val extra = remember(revision) { Config.forceHoldExtra(this@PortalSettingsPage) }
+                                Choice("强制抓取额外等待", Config.FORCE_HOLD_EXTRA, Config.FORCE_HOLD_EXTRA_CHOICES, extra) { "+$it ms" }
+                            }
+                        }
                         ArrowPreference(title = "无障碍文字抓取", onClick = { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
                     } else if (selected == 1) {
-                        Toggle(SwitchMeta(Config.LONG_PRESS_DRAG, "长按拖拽", "单指长按拖拽，与单指抓取互斥", false))
+                        Toggle(SwitchMeta(Config.LONG_PRESS_DRAG, "长按拖拽", "与单指抓取互斥；鼠标按键相同时优先拖拽", false))
+                        MouseButtonChoice(Config.DRAG_MOUSE_BUTTON)
                         val delay = remember(revision) { Config.dragHoldDelay(this@PortalSettingsPage) }
                         Choice("长按拖拽抓取时间", Config.DRAG_HOLD_DELAY, Config.NATIVE_HOLD_CHOICES, delay)
                     } else {
-                        Pref.addon.forEach { Toggle(it) }
+                        Pref.addon.forEach {
+                            if (twoFinger || it != Config.APP_HOLD) Toggle(it)
+                        }
                     }
                 }
             }
@@ -510,6 +560,7 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
         val repositoryRoute = route == "规则仓库"
         val customRulesRoute = route == "自定义规则"
         var menuOpen by remember { mutableStateOf(false) }
+        var menuGrouped by remember { mutableStateOf(false) }
         var editorTarget by remember { mutableStateOf<Pair<RuleFormat.Entry?, Boolean>?>(null) }
         var deleteTarget by remember { mutableStateOf<RuleFormat.Entry?>(null) }
         var exportFile by remember { mutableStateOf<Boolean?>(null) }
@@ -536,10 +587,11 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
             Page(title, back, backdrop = layer, actions = { alpha ->
                 if (customRulesRoute || repositoryRoute) {
                     val size = GlassTopAppBarDefaults.ButtonSize
-                    val group = if (anchor == null) Modifier else
-                        Modifier.glassPopupAnchor(anchor, size / 2, floating = alpha > 0f)
+                    val grouped = alpha > 0f
+                    val group = if (grouped && anchor != null) Modifier.glassPopupAnchor(anchor, size / 2, floating = true)
+                        else Modifier
                     Box(group) {
-                        if (alpha > 0f) {
+                        if (grouped) {
                             val shape = GlassShape(size / 2)
                             // Only the glass mask belongs inside the bounded layer, not the outer shadow.
                             Box(Modifier.matchParentSize().glassShadow(shape, alpha = alpha).graphicsLayer {
@@ -565,9 +617,15 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
                                     Icon(MiuixIcons.Symbol.Download.toImageVector(), "规则仓库", Modifier.size(24.dp),
                                         tint = MiuixTheme.colorScheme.onSurface)
                                 }
-                                IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(size)) {
+                                val button = Modifier.size(size)
+                                val icon = Modifier.size(24.dp)
+                                IconButton(
+                                    onClick = { menuGrouped = grouped; menuOpen = true },
+                                    modifier = if (grouped) button else button.glassPopupAnchor(anchor, size / 2, floating = false),
+                                ) {
                                     Icon(MiuixIcons.Symbol.Add.toImageVector(), "规则操作",
-                                        Modifier.size(24.dp), tint = MiuixTheme.colorScheme.onSurface)
+                                        if (grouped) icon else icon.glassPopupAnchorContent(anchor),
+                                        tint = MiuixTheme.colorScheme.onSurface)
                                 }
                             }
                         }
@@ -661,9 +719,11 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
                     anchor = anchor, backdrop = layer,
                     anchorContent = {
                         Row {
-                            val inset = (GlassTopAppBarDefaults.ButtonSize - 24.dp) / 2
-                            Icon(MiuixIcons.Symbol.Download.toImageVector(), null, Modifier.padding(inset).size(24.dp),
-                                tint = MiuixTheme.colorScheme.onSurface)
+                            val inset = if (menuGrouped) (GlassTopAppBarDefaults.ButtonSize - 24.dp) / 2 else 0.dp
+                            if (menuGrouped) {
+                                Icon(MiuixIcons.Symbol.Download.toImageVector(), null, Modifier.padding(inset).size(24.dp),
+                                    tint = MiuixTheme.colorScheme.onSurface)
+                            }
                             Icon(MiuixIcons.Symbol.Add.toImageVector(), null, Modifier.padding(inset).size(24.dp),
                                 tint = MiuixTheme.colorScheme.onSurface)
                         }
@@ -769,20 +829,25 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
         }
     }
 
-    @Composable private fun Detail(route: String, back: () -> Unit, open: (String) -> Unit) {
+    @Composable private fun Detail(route: String, back: () -> Unit, open: (String) -> Unit, replay: () -> Unit) {
         if (route == "关于" || route == "检查更新" || route == "更新设置") {
-            val icon = remember { requireNotNull(resources.getDrawable(R.drawable.ic_module, null)).toBitmap().asImageBitmap() }
             if (route != "关于") {
-                UpdateContent(activity, icon, settings = route == "更新设置", onBack = back, onSettings = { open("更新设置") })
+                UpdateContent(activity, rememberModuleIcon(), settings = route == "更新设置", onBack = back, onSettings = { open("更新设置") })
                 return
             }
             fun browse(url: String) {
                 runCatching { startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)) }
                     .onFailure { Toast.makeText(this, "无法打开链接", Toast.LENGTH_SHORT).show() }
             }
-            AboutContent(icon, getString(R.string.app_name), com.taplus.enhance.BuildConfig.VERSION_NAME,
+            AboutContent(getString(R.string.app_name), com.taplus.enhance.BuildConfig.VERSION_NAME,
                 playing = playing, onBack = back, onOpenUrl = ::browse,
-                onUpdates = { open("检查更新") })
+                onUpdates = { open("检查更新") }) {
+                BasicComponent(title = "查看隐私政策", onClick = {
+                    activity.startActivity(Intent().setClassName(activity,
+                        "com.miui.contentextension.setting.activity.PrivacyPolicyActivity"))
+                })
+                BasicComponent(title = "重新观看欢迎动画", onClick = replay)
+            }
             return
         }
         if (route == "传送门功能") {

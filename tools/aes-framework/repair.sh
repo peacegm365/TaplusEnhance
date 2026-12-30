@@ -57,14 +57,45 @@ PY
     apktool '重组 AES' b --api "$1" aes -o base-client.jar
 fi
 "$P" - <<'PY'
-from zipfile import ZipFile
 from pathlib import Path
+from struct import pack, unpack
+from zipfile import ZipFile, ZipInfo, ZIP_STORED
+
+def write_dex(archive, entry, data):
+    entry.compress_type = ZIP_STORED
+    # ART maps DEX directly only at a 4-byte aligned local data offset.
+    offset = archive.fp.tell() + 30 + len(entry.filename) + len(entry.extra)
+    if offset % 4:
+        padding = -(offset + 6) % 4
+        entry.extra += pack('<HHH', 0xd935, 2 + padding, 4) + bytes(padding)
+    archive.writestr(entry, data)
+
+def needs_alignment(archive, entry):
+    archive.fp.seek(entry.header_offset + 26)
+    name, extra = unpack('<HH', archive.fp.read(4))
+    return entry.compress_type != ZIP_STORED or (entry.header_offset + 30 + name + extra) % 4
+
+# Older cached overlays must be fixed without rebuilding or changing their DEX.
+framework = Path('patched-framework.jar')
+with ZipFile(framework) as source:
+    dexes = {name for name in source.namelist() if name.startswith('classes') and name.endswith('.dex')}
+    if any(needs_alignment(source, source.getinfo(name)) for name in dexes):
+        with ZipFile('aligned.jar', 'w') as result:
+            result.comment = source.comment
+            for entry in source.infolist():
+                data = source.read(entry)
+                if entry.filename in dexes:
+                    write_dex(result, entry, data)
+                else:
+                    result.writestr(entry, data)
+        Path('aligned.jar').replace(framework)
+
 with ZipFile('base-client.jar') as client, ZipFile('client.jar', 'w') as result:
     dex = client.read('classes.dex')
     helper = Path('/tools/media.dex').read_bytes()
     if not all(d.startswith(b'dex\n') for d in (dex, helper)):
         print('Invalid client DEX')
         raise SystemExit(24)
-    result.writestr('classes.dex', dex)
-    result.writestr('classes2.dex', helper)
+    write_dex(result, ZipInfo('classes.dex'), dex)
+    write_dex(result, ZipInfo('classes2.dex'), helper)
 PY

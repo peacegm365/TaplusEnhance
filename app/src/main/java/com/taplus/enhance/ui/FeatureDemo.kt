@@ -155,12 +155,12 @@ private suspend fun JSONObject.dragScene(ctx: Context) {
     }
     val rail = withContext(Dispatchers.Main) {
         HaloDock(ctx, PointF(), text, null, pins, {}, {}).apply {
-            setApps(List(3) { HaloDock.Item("", placeholder) {} })
+            setApps(List(4) { HaloDock.Item("", placeholder) {} })
         }.previewRail()
     }
     image("rail", rail)
     val y = 386 - rail.height / 4
-    val target = 386 + rail.height / 4 - 36 // centre of the pinned Share slot
+    val target = 386 + rail.height / 4 - 36 // centre of the pinned Copy slot
     val out = JSONArray()
     val source = layers()
     val content = source.first { it.getString("nm") == "icon" }

@@ -2,9 +2,7 @@ package com.taplus.enhance.hooks
 
 import android.content.res.Configuration
 import android.graphics.Color
-import android.graphics.Outline
 import android.graphics.drawable.Drawable
-import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.SystemClock
 import android.text.SpannableString
@@ -14,9 +12,9 @@ import android.view.MotionEvent
 import android.view.SurfaceControl
 import android.view.View
 import android.view.ViewGroup
-import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.widget.TextView
+import androidx.core.view.children
 import androidx.core.view.descendants
 import androidx.core.view.doOnPreDraw
 import com.taplus.enhance.compose.applyMiuixGlass
@@ -61,15 +59,17 @@ internal object BubbleGlassHook {
         }.onFailure { L.w("BubbleGlass", "window blur update failed: ${it.cause ?: it}") }
     }
 
-    // Keep both screen-edge corners outside the visible blur and stroke, including during entry.
-    private val loadingOutline = object : ViewOutlineProvider() {
-        override fun getOutline(view: View, outline: Outline) {
-            val bg = view.background as? GradientDrawable
-            val radius = bg?.cornerRadii?.maxOrNull() ?: bg?.cornerRadius ?: view.height / 2f
-            val extra = kotlin.math.ceil(radius).toInt()
-            val rtl = view.layoutDirection == View.LAYOUT_DIRECTION_RTL
-            outline.setRoundRect(if (rtl) -extra else 0, 0, if (rtl) view.width else view.width + extra,
-                view.height, radius)
+    // Extend the actual blur and rim beyond the window. The host uses measuredWidth for
+    // both entry and the handoff to the result card, so keep measurement and padding intact.
+    private val loadingBounds = View.OnLayoutChangeListener { view, left, _, right, _, _, _, _, _ ->
+        val parent = view.parent as? ViewGroup ?: return@OnLayoutChangeListener
+        val extra = (view.height + 1) / 2
+        when {
+            right == parent.width -> view.right = right + extra
+            left == 0 -> {
+                view.left = -extra
+                (view as ViewGroup).children.forEach { it.offsetLeftAndRight(extra) }
+            }
         }
     }
 
@@ -88,7 +88,10 @@ internal object BubbleGlassHook {
                 if (colors.isNotEmpty()) label.text = SpannableString(text).apply { colors.forEach { removeSpan(it) } }
             }
         }
-        if (loading) outlineProvider = loadingOutline
+        if (loading) {
+            removeOnLayoutChangeListener(loadingBounds)
+            addOnLayoutChangeListener(loadingBounds)
+        }
         doOnPreDraw { it.updateSampler(dragging = false) }
     }
 

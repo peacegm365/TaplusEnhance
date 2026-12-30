@@ -7,7 +7,7 @@ plugins {
 }
 
 // 版本基线：编译脚本读这一行来拼 AlphaN / RCN
-val moduleBaseVersion = "1.0.2"
+val moduleBaseVersion = "1.0.3"
 
 // 由 编译.sh 通过 -P 注入；本地直接 assemble 时回落到基线
 val injectedVersionCode = providers.gradleProperty("moduleVersionCode").orNull?.toIntOrNull()
@@ -62,7 +62,7 @@ android {
         applicationId = "io.github.peacegm365.TaplusEnhance"
         minSdk = 26
         targetSdk = 35
-        versionCode = injectedVersionCode ?: 5
+        versionCode = injectedVersionCode ?: 7
         versionName = injectedVersionName ?: "$moduleBaseVersion-alpha"
         // PP-OCRv5 ships an arm64-only native library; other ABIs use the system engine.
         ndk {
@@ -131,15 +131,14 @@ dependencies {
     // Xposed/LSPosed 现代 API，仅编译期，不打包进 APK
     compileOnly("io.github.libxposed:api:102.0.0")
 
-    // Miuix 0.9.5-rc06 removed the legacy icon module; use its variable Symbol icon artifact.
     implementation("com.airbnb.android:lottie:6.6.7")
-    implementation("top.yukonga.miuix.kmp:miuix-preference-android:0.9.5-rc06")
-    implementation("top.yukonga.miuix.kmp:miuix-ui-android:0.9.5-rc06")
-    implementation("top.yukonga.miuix.kmp:miuix-icons-symbol-android:0.9.5-rc06")
-    implementation("top.yukonga.miuix.kmp:miuix-icons-symbol-android:0.9.5-rc06")
-    implementation("top.yukonga.miuix.kmp:miuix-glass-android:0.9.5-rc06")
-    implementation("top.yukonga.miuix.kmp:miuix-nav-android:0.9.5-rc06")
-    implementation("top.yukonga.miuix.kmp:miuix-material-android:0.9.5-rc06")
+    val miuixVersion = "0.9.5-rc07"
+    implementation("top.yukonga.miuix.kmp:miuix-preference-android:$miuixVersion")
+    implementation("top.yukonga.miuix.kmp:miuix-ui-android:$miuixVersion")
+    implementation("top.yukonga.miuix.kmp:miuix-icons-symbol-android:$miuixVersion")
+    implementation("top.yukonga.miuix.kmp:miuix-glass-android:$miuixVersion")
+    implementation("top.yukonga.miuix.kmp:miuix-nav-android:$miuixVersion")
+    implementation("top.yukonga.miuix.kmp:miuix-material-android:$miuixVersion")
     // APNG needs a frame decoder on hosts where ImageDecoder only exposes the default image.
     implementation("com.github.penfeizhou.android.animation:apng:3.0.5")
     implementation("com.github.penfeizhou.android.animation:awebp:3.0.5")

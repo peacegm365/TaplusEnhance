@@ -5,6 +5,28 @@ export PATH=/system/bin:/system/xbin
 umask 077
 . "$MODDIR/files/tools/mount-ns.sh"
 mode=${1:-}
+
+sync_update_channel() {
+    local prop base feed current
+    prop="$MODDIR/module.prop"
+    base='https://gitlab.com/FengGuan/TaplusEnhance/-/raw/main'
+    current=$(sed -n 's/^updateJson=//p' "$prop") || return
+    case "$current" in
+        "$base/update.json"|"$base/update-beta.json") ;;
+        *) return 0 ;; # 保留打包时指定的自定义更新源。
+    esac
+    case "$(settings get global taplus_enh_update_prerelease 2>/dev/null)" in
+        true) feed=update-beta.json ;;
+        false|null) feed=update.json ;;
+        *) return 1 ;;
+    esac
+    [ "$current" = "$base/$feed" ] || sed -i "s|^updateJson=.*|updateJson=$base/$feed|" "$prop"
+}
+
+if [ "$mode" = --channel ]; then
+    sync_update_channel
+    exit $?
+fi
 mkdir -p "$MODDIR/log" || exit 1
 # 热重载只刷新状态与日志，不清理正在使用的媒体缓存。
 if [ -z "$mode" ]; then
@@ -121,17 +143,27 @@ fi
     if [ "$mode" = --reload ]; then set -- -T 1; else set --; fi
     {
         /system/bin/logcat -b main -v threadtime "$@" \
-            TaplusPickedMedia:I TaplusMediaRoute:I TaplusInjector:W '*:S' </dev/null 2>>patch.log &
+            TaplusPickedMedia:I TaplusMediaRoute:I TaplusInjector:W TaplusUpdateChannel:I '*:S' </dev/null 2>>patch.log &
         reader=$!
         printf '%s\n' "$reader" > "$MODDIR/files/media-log.pid"
         wait "$reader"
     } | (
         export LC_ALL=C
+        # 开机时 SettingsProvider 可能晚于模块服务就绪。
+        attempts=0
+        until sync_update_channel || [ "$attempts" -ge 30 ]; do
+            sleep 2
+            attempts=$((attempts + 1))
+        done
         size=0
         if [ -f media.log ]; then
             size=$(wc -c < media.log)
         fi
         while IFS= read -r line; do
+            # 日志只负责唤醒，渠道由系统设置决定，不读取日志中的地址。
+            case "$line" in
+                *' I TaplusUpdateChannel: refresh') sync_update_channel; continue ;;
+            esac
             bytes=$((${#line} + 1))
             if [ "$((size + bytes))" -gt 1048576 ]; then
                 for index in 2 1; do
