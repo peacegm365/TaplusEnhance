@@ -1,5 +1,6 @@
 package com.taplus.enhance.hooks
 
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.drawable.Drawable
@@ -75,17 +76,18 @@ internal object BubbleGlassHook {
     private fun View.applyBubbleGlass() {
         val loading = javaClass.name == LOADING
         if (loading && background == null) return
+        val dark = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+        if (!applyMiuixGlass(passWindowBlur = true, loading = loading, dark = dark)) return
         if (Build.VERSION.SDK_INT >= 29) isForceDarkAllowed = false
         if (!loading && this is ViewGroup) {
             descendants.filterIsInstance<TextView>().forEach { label ->
-                label.setTextColor(Color.BLACK)
+                label.setTextColor(if (dark) Color.WHITE else Color.BLACK)
                 // Host recommendation subtitles may override the TextView color with spans.
                 val text = label.text as? Spanned ?: return@forEach
                 val colors = text.getSpans(0, text.length, ForegroundColorSpan::class.java)
                 if (colors.isNotEmpty()) label.text = SpannableString(text).apply { colors.forEach { removeSpan(it) } }
             }
         }
-        if (!applyMiuixGlass(passWindowBlur = true, loading = loading)) return
         if (loading) outlineProvider = loadingOutline
         doOnPreDraw { it.updateSampler(dragging = false) }
     }

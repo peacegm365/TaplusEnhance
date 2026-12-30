@@ -7,7 +7,7 @@ import com.taplus.enhance.util.L
 import kotlin.math.roundToInt
 
 /** The host Miuix popup's default transparent material, shared by the sheet, action bubbles and drag windows. */
-internal fun View.applyMiuixGlass(passWindowBlur: Boolean, loading: Boolean = false, dark: Boolean = false): Boolean = runCatching {
+internal fun View.applyMiuixGlass(passWindowBlur: Boolean, dark: Boolean, loading: Boolean = false): Boolean = runCatching {
     val cl = context.classLoader
     val viewType = View::class.java
     val bool = Boolean::class.javaPrimitiveType!!
@@ -21,8 +21,7 @@ internal fun View.applyMiuixGlass(passWindowBlur: Boolean, loading: Boolean = fa
     val token = cl.loadClass("miuix.popupwidget.widget.PopupWindow").getField("PopupView_Glass_Material").get(null)
     val configType = cl.loadClass("miuix.core.util.MaterialDayNightConfig")
     val config = configType.getMethod("create", Parcelable::class.java).invoke(null, token) ?: return@runCatching false
-    val light = if (passWindowBlur) !dark else cl.loadClass("miuix.core.util.MiuixUIUtils")
-        .getMethod("isLightTheme", Context::class.java).invoke(null, context) == true
+    val light = !dark
     val material = configType.getMethod("get", bool).invoke(config, light) ?: return@runCatching false
     fun get(name: String) = material.javaClass.getMethod(name).invoke(material)
     // As in the host PopupWindow, apply the glass shader to the card, not the whole window.
