@@ -298,9 +298,9 @@ object OcrFallbackHook {
             val top = topActivity.invoke(null, ctx) as? ComponentName
             if (!ballFallback && (top == null || top.packageName != source)) return
             val points = touchPoints(pick, bundle)
-            val hasNativeText = isTextMode() && !(content.get(null) as? CharSequence).isNullOrBlank()
+            fun hasNativeText() = isTextMode() && !(content.get(null) as? CharSequence).isNullOrBlank()
             // Keep real image picks and native single-finger text unchanged.
-            if (allowOcr && !forced && !hasNativeText && shot != null && points.isNotEmpty()) {
+            if (allowOcr && !forced && !hasNativeText() && shot != null && points.isNotEmpty()) {
                 touchFrame(ctx, shot, points)?.let { ready = imageWindow to Selection(null, it) }
             }
 
@@ -324,7 +324,8 @@ object OcrFallbackHook {
                     } finally { owned?.recycle() }
                     if (text.isNotBlank()) main.post {
                         if (catcherResult.get(null) === pick && mainFloat.get(self) === imageWindow &&
-                            !finished.getBoolean(null) && !showing.getBoolean(null) && topActivity.invoke(null, ctx) == top) {
+                            !(hasImage && hasNativeText()) && !finished.getBoolean(null) &&
+                            !showing.getBoolean(null) && topActivity.invoke(null, ctx) == top) {
                             splashFloat?.get(self)?.let { CopyDirectBubbleHook.onOcrText(it, text, null) }
                         }
                     }
@@ -421,6 +422,7 @@ object OcrFallbackHook {
                 }
                 return
             }
+            if (hasNativeText()) return
             if (hasImage) {
                 if (bundle.containsKey(MediaCaptureHook.X_MEDIA) || source == "com.twitter.android") return
                 val original = bundle.getParcelable("viewBitmap") as? Bitmap ?: svc.method("getBitmap")?.invoke(null) as? Bitmap
@@ -428,7 +430,6 @@ object OcrFallbackHook {
                 else if (shot != null) (bundle.getParcelable("view_rect") as? Rect)?.let { enqueuePictureText(shot, Rect(it)) }
                 return
             }
-            if (hasNativeText) return
             if (backTap) {
                 val splash = splashFloat?.get(self) ?: return
                 val screen = shot?.takeUnless { it.isRecycled } ?: run {

@@ -268,11 +268,16 @@ object PopupHook {
     }.onFailure { L.w("Popup", "small frame drawing unavailable: ${it.javaClass.simpleName}") }.getOrDefault(false)
 
     internal fun applyInitialText(cl: ClassLoader, window: Any, bounds: Rect, text: String, original: Boolean) {
-        if (sheetFor !== window || SheetBus.model.closing || SheetBus.model.layoutMode ||
-            pickedImageFrame || initialFrame?.first !== window) return
+        val model = SheetBus.model
+        if (sheetFor !== window || model.closing || model.layoutMode || pickedImageFrame ||
+            initialFrame?.first !== window || model.layoutNodes.getOrNull(model.layoutSelected)?.type == "HtmlText") return
         if (!updateInitialFrame(cl, window, bounds)) return
+        setInitialText(window, text, original)
+    }
+
+    private fun setInitialText(window: Any, text: String, original: Boolean) {
         imageRequest++ // Discard OCR already queued for the provisional frame.
-        nativeTextFrame = window to Rect(bounds)
+        nativeTextFrame = initialFrame
         imageOcrText = window to text
         SheetBus.model.imageMode = false
         if (original) SheetBus.model.setOriginal(text, Config.get(Runtime.ctx(), Config.SINGLE_HAN)) else SheetBus.model.text = text
@@ -572,6 +577,9 @@ object PopupHook {
                     }
                     val file = pick?.let(MediaCaptureHook::forPick)?.takeUnless { it.video || it.animated || it.stillImage }
                     if (file != null) initFileBubble(self, first, file)
+                    else if (pick != null && !backTap) {
+                        MediaCaptureHook.layoutFor(pick)?.let { bindWebTextBubble(pick, it.first, it.second) }
+                    }
                 }.onFailure { FLog.w("Popup", "recognition bubble: ${it.cause ?: it}") }
                 result
             }
@@ -1112,8 +1120,36 @@ object PopupHook {
         return null
     }
 
+    // The host binds the bubble's icon and click target before the web layout may arrive.
+    private fun bindWebTextBubble(pick: String, pkg: String?, layout: String) {
+        val bubble = mediaBubble?.takeIf { it.pick == pick } ?: return
+        val card = bubble.card.get() ?: return
+        val splash = bubble.splash.get() ?: return
+        if (card.tag != false || !layout.contains("HtmlText") || !layoutCaptureEnabled(card.context) ||
+            splash.fieldDeep("mIsFinishing")?.getBoolean(splash) == true) return
+        val cl = card.context.classLoader
+        val bundle = selectedMediaBundle(cl) ?: return
+        if (bundle.getString(MediaCaptureHook.PICK_ID) != pick || bundle.containsKey(MediaCaptureHook.X_MEDIA) ||
+            bundle.getBoolean(BackTapHook.PICK)) return
+        val service = cl.cls(SVC) ?: return
+        val result = service.field("mCatcherResult")?.get(null) ?: return
+        if (pkg == null || pkg != result.callNoArgs("getInjectorToken").callNoArgs("getPkgName")) return
+        val nodes = layoutNodes(layout)
+        val node = nodes.getOrNull(webHit(nodes, OcrFallbackHook.touchPoints(result, bundle))) ?: return
+        if (node.type != "HtmlText") return
+        val init = splash.javaClass.methodAny("initRecognitionCard") ?: return
+        val visibility = card.visibility
+        val setType = card.javaClass.method("setType", INT) ?: return
+        setType.invoke(card, 0)
+        try { init.invoke(splash, card) } finally { card.visibility = visibility }
+        service.field("sContent")?.set(null, node.text)
+        service.field("sIsTextMode")?.setBoolean(null, true)
+    }
+
     internal fun onLayout(pick: String, pkg: String?, layout: String) {
         if (Runtime.retired) return
+        if (popup?.isVisible() != true) runCatching { bindWebTextBubble(pick, pkg, layout) }
+            .onFailure { L.w("Popup", "web text bubble: $it") }
         val window = sheetFor ?: return
         val root = window.fieldDeep("mMainView")?.get(window) as? View ?: return
         if (!layoutCaptureEnabled(root.context) ||
@@ -1183,6 +1219,8 @@ object PopupHook {
         val screen = bundle.getParcelable(MediaCaptureHook.PICK_BOUNDS, Rect::class.java)
         val points = if (bundle.getBoolean(BackTapHook.PICK)) emptyList() else {
             val result = cl.cls(SVC)?.field("mCatcherResult")?.get(null) ?: return
+            if (model.layoutNodes.any { it.type == "HtmlText" } &&
+                model.layoutPackage != result.callNoArgs("getInjectorToken").callNoArgs("getPkgName")) return
             OcrFallbackHook.touchPoints(result, bundle)
         }
         val index = capturedNodeIndex(model.layoutNodes, points, screen, model.imageMode)
@@ -1190,9 +1228,24 @@ object PopupHook {
             val n = model.layoutNodes[index]
             val view = window.fieldDeep("mScreenshotView")?.get(window) as? View ?: return
             val bounds = screenshotBounds(view, Rect(n.left, n.top, n.right, n.bottom)) ?: return
-            if (window.fieldDeep("mPickedRect")?.get(window) != bounds && !updateInitialFrame(cl, window, bounds)) return
+            val webText = n.type == "HtmlText" && points.isNotEmpty() && !bundle.containsKey(MediaCaptureHook.X_MEDIA)
+            // A WebView bitmap can still contain the whole page even when the outline is correct.
+            if (webText || window.fieldDeep("mPickedRect")?.get(window) != bounds) {
+                if (!updateInitialFrame(cl, window, bounds)) return
+            }
             model.layoutSelected = index
-            if (!model.imageMode) nativeTextFrame = initialFrame
+            if (webText) {
+                if (window.fieldDeep("mShapeFactory")?.get(window) == null) {
+                    // Let initImageCard crop the new mPickedRect instead of reusing the page.
+                    val service = cl.cls(SVC)
+                    service?.method("setBitmap", Bitmap::class.java)?.invoke(null, null)
+                    service?.method("setBackupBitmap", Bitmap::class.java)?.invoke(null, null)
+                    model.bitmap = null
+                }
+                imageSource = null
+                recognizedBitmap = null
+                setInitialText(window, n.text, original = true)
+            } else if (!model.imageMode) nativeTextFrame = initialFrame
             return
         }
         if (model.imageMode || !usesNativeText(window)) return
