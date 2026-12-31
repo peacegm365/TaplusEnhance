@@ -34,22 +34,28 @@ import java.io.ByteArrayOutputStream
 
 private enum class Guide(val title: String, val source: String = "one_finger") {
     Hold("单指长按抓取"), TwoFinger("双指长按抓取", "double_finger"),
+    DoubleTap("双击抓取"), TripleTap("三击抓取"),
     Drag("长按拖拽"), Layout("布局捕获"), Copy("复制直达", "copy"),
 }
 
 @Composable
-internal fun FeatureDemo(route: String, mode: Int) {
-    val hold = if (mode == 2) Guide.TwoFinger else Guide.Hold
-    val pages = when (route) {
-        "传送门功能" -> listOf(hold, Guide.Drag, Guide.Layout)
-        else -> listOf(Guide.Copy)
+internal fun FeatureDemo(route: String, modes: Int) {
+    val pages = remember(route, modes) {
+        if (route != "传送门功能") listOf(Guide.Copy) else buildList {
+            if (modes and Config.SINGLE_HOLD != 0) add(Guide.Hold)
+            if (modes and Config.TWO_HOLD != 0) add(Guide.TwoFinger)
+            if (modes and Config.DOUBLE_TAP != 0) add(Guide.DoubleTap)
+            if (modes and Config.TRIPLE_TAP != 0) add(Guide.TripleTap)
+            add(Guide.Drag)
+            add(Guide.Layout)
+        }
     }
     val pager = rememberPagerState { pages.size }
     val scope = rememberCoroutineScope()
     val colors = MiuixTheme.colorScheme
     AppCard(Modifier.fillMaxWidth()) {
         Column(Modifier.fillMaxWidth().padding(top = 16.dp)) {
-            HorizontalPager(state = pager, modifier = Modifier.fillMaxWidth(), beyondViewportPageCount = pages.lastIndex) { page ->
+            HorizontalPager(state = pager, modifier = Modifier.fillMaxWidth(), beyondViewportPageCount = 1) { page ->
                 val guide = pages[page]
                 val settled = !pager.isScrollInProgress
                 Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -86,6 +92,20 @@ private fun GuidePlayback(guide: Guide, settled: Boolean, active: Boolean, loop:
                 val json = host.assets.open(asset).bufferedReader().use { JSONObject(it.readText()) }
                 json.put("fr", json.getDouble("fr") * .9)
                 when (guide) {
+                    Guide.DoubleTap, Guide.TripleTap -> {
+                        val layers = json.layers()
+                        val touch = layers.first { it.getString("nm") == "touch 4" }.transform()
+                        // End the last tap at the host bubble's entrance (frame 105).
+                        val starts = if (guide == Guide.DoubleTap) listOf(80, 97) else listOf(63, 80, 97)
+                        json.put("ip", starts.first() - 12)
+                        touch.put("o", motion(*starts.flatMap {
+                            listOf(it to v(0), it + 3 to v(100), it + 6 to v(100), it + 8 to v(0))
+                        }.toTypedArray()))
+                        touch.put("s", motion(*starts.flatMap {
+                            listOf(it to v(130,130,100), it + 4 to v(95,95,100), it + 8 to v(115,115,100))
+                        }.toTypedArray()))
+                        layers.first { it.getString("nm") == "circle 3" }.put("hd", true)
+                    }
                     Guide.Drag -> json.dragScene(context)
                     Guide.Layout -> json.layoutScene(dark)
                     else -> Unit

@@ -8261,7 +8261,7 @@ public final class Bridge {
         return fallbackEmpty;
     }
 
-    private static Rect toRectFromFourBox(Object boundsObj) {
+    static Rect toRectFromFourBox(Object boundsObj) {
         if (boundsObj == null) return null;
         try {
             ComposeBoxPlan plan = getComposeBoxPlan(boundsObj.getClass());

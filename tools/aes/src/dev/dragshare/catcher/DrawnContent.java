@@ -141,6 +141,7 @@ public final class DrawnContent extends Canvas {
     // Read only the current draw list, with the highlighted item painted last.
     private static List<Part> danmaku(View view, Region visible) throws ReflectiveOperationException {
         Class<?> type = view.getClass();
+        if (CaptureRules.COMPOSE_DANMAKU.equals(type.getName())) return composeDanmaku(view, visible);
         Object callback = type.getField(type.getName().endsWith(".DanmakuView") ? "a" : "b").get(view);
         if (callback == null) return Collections.emptyList();
         Object engine = callback.getClass().getField("LIZ").get(callback);
@@ -167,11 +168,46 @@ public final class DrawnContent extends Canvas {
             if (local.isEmpty() || !local.intersect(0, 0, view.getWidth(), view.getHeight())) continue;
             Rect bounds = new Rect();
             local.roundOut(bounds);
-            bounds.offset(origin[0], origin[1]);
-            Region clip = new Region(visible);
-            if (clip.op(bounds, Region.Op.INTERSECT)) result.add(new Part(clip.getBounds(), text, null, null));
+            addDanmaku(result, text, bounds, origin, visible);
         }
         return result;
+    }
+
+    // Compose moves attached layers independently of the accessibility tree.
+    private static List<Part> composeDanmaku(View view, Region visible) throws ReflectiveOperationException {
+        Object engine = view.getClass().getField("d").get(view);
+        if (engine == null) return Collections.emptyList();
+        Object renderer = engine.getClass().getField("LJI").get(engine);
+        if (renderer == null) return Collections.emptyList();
+        List<?> layers = (List<?>) renderer.getClass().getField("LIZJ").get(renderer);
+        Class<?> boxType = renderer.getClass().getClassLoader().loadClass("X.1G6g");
+        int[] origin = new int[2];
+        view.getLocationOnScreen(origin);
+        List<Part> result = new ArrayList<>();
+        for (Object layer : layers) {
+            if (result.size() >= MAX_PARTS) break;
+            Object entry = layer.getClass().getField("a").get(layer);
+            Class<?> type = entry.getClass();
+            if (type.getField("LIZLLL").getBoolean(entry) || type.getField("LJ").getFloat(entry) <= 0f) continue;
+            Object item = type.getField("LIZ").get(entry);
+            Class<?> model = item.getClass();
+            if (model.getField("LJII").getBoolean(item)) continue;
+            Object data = model.getField("LIZ").get(item);
+            String text = (String) data.getClass().getField("LIZIZ").get(data);
+            if (text == null || text.trim().isEmpty()) continue;
+            // Use the same local hit box as DDanmakuRenderOperator.findDanmaku.
+            Object box = boxType.getConstructor().newInstance();
+            model.getMethod("LIZ", boxType, int.class).invoke(item, box, 0);
+            Rect bounds = Bridge.toRectFromFourBox(boxType.getField("LIZ").get(box));
+            if (bounds != null && !bounds.isEmpty()) addDanmaku(result, text, bounds, origin, visible);
+        }
+        return result;
+    }
+
+    private static void addDanmaku(List<Part> result, String text, Rect bounds, int[] origin, Region visible) {
+        bounds.offset(origin[0], origin[1]);
+        Region clip = new Region(visible);
+        if (clip.op(bounds, Region.Op.INTERSECT)) result.add(new Part(clip.getBounds(), text, null, null));
     }
 
     public static List<Part> read(View view, Region visible) {

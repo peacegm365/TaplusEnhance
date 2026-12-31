@@ -48,8 +48,11 @@ public final class CaptureRules {
         return null;
     }
 
+    public static final String COMPOSE_DANMAKU = "com.bytedance.common.ultra.danmaku.ddanmaku.DDanmakuComposeView";
+
     public static boolean isDanmaku(View view) {
         switch (view.getClass().getName()) {
+            case COMPOSE_DANMAKU:
             case "com.bytedance.common.ultra.danmaku.view.DanmakuView":
             case "com.bytedance.common.ultra.danmaku.view.DanmakuFunctorView":
             case "com.bytedance.common.ultra.danmaku.view.DanmakuAsyncRenderParent":

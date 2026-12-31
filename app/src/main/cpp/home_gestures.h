@@ -118,7 +118,7 @@ bool restoreGestures() {
         const auto text = bundleString(result, gestureKeys[i], strlen(gestureKeys[i]));
         if (text.none) continue;
         if (text.value.data && text.value.length < 256) loaded[i].assign(text.value.data, text.value.length);
-        if (loaded[i] != kPortal && loaded[i] != kBall) {
+        if (loaded[i] != kPortal && loaded[i] != kManual && loaded[i] != kBall) {
             loaded[i].clear();
             dropString(text.value);
         } else {
@@ -155,7 +155,7 @@ bool putGesture(uint32_t kind, PutSetting original, void *resolver, const char *
     if (index < 0) return original(resolver, key, length, value);
     const bool ok = original(resolver, key, length, value);
     if (ok) {
-        const std::string saved = action == kPortal || action == kBall ? action : "";
+        const std::string saved = action == kPortal || action == kManual || action == kBall ? action : "";
         {
             std::lock_guard<std::mutex> guard(gestureLock);
             savedGestures[index] = saved;

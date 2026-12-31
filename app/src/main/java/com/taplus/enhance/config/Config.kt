@@ -60,7 +60,6 @@ object Config {
     const val CAPTURE_MOUSE_BUTTON = PREFIX + "capture_mouse_button"
     const val DRAG_MOUSE_BUTTON = PREFIX + "drag_mouse_button"
     val MOUSE_BUTTONS = listOf(MotionEvent.BUTTON_PRIMARY, MotionEvent.BUTTON_TERTIARY, MotionEvent.BUTTON_SECONDARY)
-    /** 双指长按的第二指落下间隔(ms)，由重打包 AES 的 Bridge 读取。 */
     const val DRAG_HOLD_DELAY = PREFIX + "drag_hold_delay"
     const val NATIVE_HOLD_DELAY = PREFIX + "native_hold_delay"
     val NATIVE_HOLD_CHOICES = (200..2000 step 50).toList()
@@ -74,6 +73,14 @@ object Config {
     private const val FORCE_HOLD_EXTRA_DEFAULT = 100
     const val RULE_MIRROR_ENABLED = PREFIX + "rule_mirror_enabled"
     const val RULE_MIRROR_URL = PREFIX + "rule_mirror_url"
+    const val TAP_MODE = PREFIX + "tap_mode"
+    const val SINGLE_HOLD = 1
+    const val TWO_HOLD = 2
+    const val DOUBLE_TAP = 4
+    const val TRIPLE_TAP = 8
+    const val TAPS = DOUBLE_TAP or TRIPLE_TAP
+    const val HOLDS = SINGLE_HOLD or TWO_HOLD
+    const val TAP_INTERVAL = PREFIX + "tap_interval"
     const val DOUBLE_PRESS_INTERVAL = PREFIX + "double_press_interval"
     private const val DOUBLE_PRESS_DEFAULT = 200
     val DOUBLE_PRESS_CHOICES = listOf(100, 150, 200, 300, 400)
@@ -229,17 +236,24 @@ object Config {
         }
     }
 
-    /** 双指间隔读写（ms）；打开设置页时将旧版已移除的档位恢复到默认 200。 */
-    fun doublePressInterval(ctx: Context?): Int {
-        val raw = globalString(ctx, DOUBLE_PRESS_INTERVAL) ?: return DOUBLE_PRESS_DEFAULT
-        val saved = raw.toIntOrNull()
-        if (saved != null && saved in DOUBLE_PRESS_CHOICES) return saved
-        setDoublePressInterval(ctx, DOUBLE_PRESS_DEFAULT)
-        return DOUBLE_PRESS_DEFAULT
+    // Keep the native hold setting and the existing tap IDs independent.
+    fun captureModes(ctx: Context): Int {
+        val cr = ctx.contentResolver
+        val hold = Settings.System.getInt(cr, "support_long_press_mode", SINGLE_HOLD)
+        val tap = when (Settings.Global.getInt(cr, TAP_MODE, 0)) {
+            3 -> DOUBLE_TAP
+            4 -> TRIPLE_TAP
+            else -> 0
+        }
+        return hold or tap
     }
 
-    fun setDoublePressInterval(ctx: Context?, ms: Int) {
-        if (ms in DOUBLE_PRESS_CHOICES) putGlobalString(ctx, DOUBLE_PRESS_INTERVAL, ms.toString())
+    fun pressInterval(ctx: Context, key: String): Int {
+        val raw = globalString(ctx, key) ?: return DOUBLE_PRESS_DEFAULT
+        val saved = raw.toIntOrNull()
+        if (saved != null && saved in DOUBLE_PRESS_CHOICES) return saved
+        putGlobalString(ctx, key, DOUBLE_PRESS_DEFAULT.toString())
+        return DOUBLE_PRESS_DEFAULT
     }
 
     // The boot framework changes only after a reboot. The client can be mounted later.

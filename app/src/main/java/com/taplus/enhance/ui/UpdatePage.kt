@@ -47,7 +47,6 @@ import top.yukonga.miuix.kmp.basic.SnackbarHost
 import top.yukonga.miuix.kmp.basic.SnackbarHostState
 import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
@@ -92,6 +91,7 @@ internal fun UpdateContent(
     val surface = MiuixTheme.colorScheme.surface
     BoxWithConstraints(Modifier.fillMaxSize().background(surface)) {
         val wide = maxWidth >= 840.dp || (maxWidth >= 600.dp && maxHeight / maxWidth < 1.2f)
+        val actionSpace = if (settings) 0.dp else 72.dp
         Scaffold(
             containerColor = Color.Transparent,
             topBar = {
@@ -105,38 +105,15 @@ internal fun UpdateContent(
                     actions = { if (!settings) UpdateMenu(backdrop, onSettings) },
                 )
             },
-            bottomBar = {
-                if (!settings) Column(
-                    Modifier.fillMaxWidth().background(surface).navigationBarsPadding().padding(horizontal = 24.dp, vertical = 12.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    UpdateActionButton(
-                        text = stringResource(when {
-                            checking -> R.string.update_checking
-                            newer -> R.string.update_download_main
-                            else -> R.string.update_check
-                        }),
-                        backdrop = backdrop,
-                        onClick = {
-                            if (newer && release != null) open(release.apkUrl ?: release.pageUrl)
-                            else UpdateMonitor.check(activity, force = true)
-                        },
-                        enabled = !checking,
-                        primary = newer,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    if (newer && release?.addonUrl != null) TextButton(
-                        text = stringResource(R.string.update_download_addon), onClick = { open(release.addonUrl) },
-                    )
-                }
+            snackbarHost = {
+                Column(Modifier.padding(bottom = actionSpace)) { SnackbarHost(state = snackbar) }
             },
-            snackbarHost = { SnackbarHost(state = snackbar) },
         ) { padding ->
             LazyColumn(
                 state = list,
                 modifier = Modifier.fillMaxSize().then(if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier)
                     .background(surface).nestedScroll(scroll.nestedScrollConnection),
-                contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 16.dp),
+                contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + actionSpace + 16.dp),
             ) {
                 if (settings) {
                     item(key = "testing") {
@@ -191,6 +168,21 @@ internal fun UpdateContent(
                 }
             }
         }
+        if (!settings) UpdateActionButton(
+            text = stringResource(when {
+                checking -> R.string.update_checking
+                newer -> R.string.update_download_main
+                else -> R.string.update_check
+            }),
+            backdrop = backdrop,
+            onClick = {
+                if (newer) open(release.apkUrl ?: release.pageUrl)
+                else UpdateMonitor.check(activity, force = true)
+            },
+            enabled = !checking,
+            primary = newer,
+            modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 12.dp),
+        )
     }
 }
 

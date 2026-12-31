@@ -216,6 +216,7 @@ class ModuleEntry : XposedModule() {
 
     override fun onPackageReady(param: PackageReadyParam) {
         if (param.packageName == BackTapHook.SETTINGS_PACKAGE) {
+            Runtime.api = this
             runCatching { BackTapHook.installSettings(this, param.classLoader) }
                 .onFailure { Log.e(Config.TAG, "back tap settings unavailable", it) }
             runCatching { PowerLayoutHook.installSettings(this, param.classLoader) }

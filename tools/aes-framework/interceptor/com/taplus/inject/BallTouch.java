@@ -25,7 +25,10 @@ public final class BallTouch implements BiConsumer<Supplier<?>, Intent> {
         if (activity == null) return;
         activity.runOnUiThread(() -> {
             try {
-                if (source.get() == interceptor) capture(activity, interceptor, intent);
+                if (source.get() != interceptor) return;
+                if (intent.getBooleanExtra("taplus_card_layout", false)) {
+                    LayoutCapture.captureShortcut(activity.getApplicationContext(), intent, activity);
+                } else capture(activity, interceptor, intent);
             } catch (Throwable error) {
                 Log.w(TAG, "ball request failed", error);
             }

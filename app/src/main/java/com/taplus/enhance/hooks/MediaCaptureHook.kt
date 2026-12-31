@@ -36,6 +36,7 @@ object MediaCaptureHook {
     private const val ACTION_LAYOUT = "com.taplus.enhance.LAYOUT_CAPTURED"
     internal const val PICK_ID = "taplus_media_pick"
     internal const val PICK_BOUNDS = "taplus_media_bounds"
+    internal const val X_MEDIA = "taplus_x_media"
     @Volatile private var installed = false
 
     fun install(api: XposedInterface, cl: ClassLoader) {

@@ -121,13 +121,14 @@ public final class PickedMedia {
         fromView(activity, view, result, screenshot, null);
     }
 
-    public static void fromView(Activity activity, View view, Bundle result, Bundle screenshot, Object interceptor) {
+    public static void fromView(Activity activity, View selected, Bundle result, Bundle screenshot, Object interceptor) {
         try {
-            if (view == null || !allowed(activity)) {
+            if (selected == null || !allowed(activity)) {
                 Log.i(TAG, "selection skipped: missing view or unavailable/secure activity");
                 return;
             }
             if (result == null || result.containsKey(PICK_ID)) return;
+            View view = PressSelection.foreground(activity, selected, result, screenshot);
             PressSelection.selectDanmaku(activity, view, result, screenshot);
             // The interceptor dispatches this screenshot before the original result for the same view.
             String pick = mark(result);
@@ -158,6 +159,27 @@ public final class PickedMedia {
             boolean animated = isAnimatedView(view) || isAnimatedDrawable(view);
             LayoutCapture.attach(activity, interceptor);
             LayoutCapture.publish(ctx, activity, view, pick, result, image, interceptor);
+            if (bitmap && "com.twitter.android".equals(ctx.getPackageName())) {
+                // Snapshot the bound player on its UI thread. Never feed an MP4 to the host's synchronous image loader.
+                Uri source = local != null ? local : image;
+                if (source == null && !result.containsKey("taplus_compose_rect") && !result.containsKey("taplus_drawn_rect")) {
+                    source = selectedVideo(view, true);
+                }
+                boolean video = isXVideoHost(source);
+                if (video || stockBitmap != null || image != null || local != null) {
+                    String kind = video ? "video" : "image";
+                    result.putString("taplus_x_media", kind);
+                    if (screenshot != null) screenshot.putString("taplus_x_media", kind);
+                }
+                if (video) {
+                    // The host checks key presence and clears its previous bitmap even for a null preview.
+                    result.remove("imgUrl");
+                    result.putParcelable("viewBitmap", stockBitmap);
+                    if (screenshot != null) screenshot.remove("imgUrl");
+                    fromLayoutImage(ctx, activity, pick, source);
+                    return;
+                }
+            }
             if (result.containsKey("taplus_drawn_rect")) {
                 if (stockBitmap != null) {
                     int index = result.getInt("taplus_drawn_index", -1);
@@ -179,7 +201,7 @@ public final class PickedMedia {
             Drawable vector = vectorDrawable(view);
             Bitmap vectorPreview = vector == null ? null : renderDrawable(view, vector, true);
             int vectorRes = vectorPreview == null ? 0 : vectorResourceId((ImageView) view, vector);
-            Uri request = !bitmap ? null : vector != null ? Bridge.selectedImageRequestUri(view)
+            Uri request = !bitmap ? null : vector != null || view != selected ? Bridge.selectedImageRequestUri(view)
                     : nearbyImageRequest(view, new int[] {64}, 0);
             java.util.List<String> motionSources = bitmap ? Bridge.selectedMotionPhotoVideos(view)
                     : java.util.Collections.emptyList();
@@ -774,7 +796,7 @@ public final class PickedMedia {
     }
 
     /** Prefer the selected ImageView's pixels to a stock crop when no file is available. */
-    private static Bitmap layoutDrawableBitmap(View view, boolean animated, Bitmap stockBitmap) {
+    static Bitmap layoutDrawableBitmap(View view, boolean animated, Bitmap stockBitmap) {
         if (animated || !(view instanceof ImageView)) return stockBitmap;
         Drawable drawable = ((ImageView) view).getDrawable();
         if (drawable == null || drawable.getAlpha() == 0 || drawable instanceof ColorDrawable) return stockBitmap;
@@ -1962,8 +1984,7 @@ public final class PickedMedia {
     private static boolean isXTimelinePlaylist(Context ctx, Uri source) {
         String path = source.getPath();
         return "com.twitter.android".equals(ctx.getPackageName())
-                && "https".equals(source.getScheme()) && "video.twimg.com".equalsIgnoreCase(source.getHost())
-                && path != null && path.toLowerCase(java.util.Locale.ROOT).endsWith(".m3u8");
+                && isXVideoHost(source) && path != null && path.toLowerCase(java.util.Locale.ROOT).endsWith(".m3u8");
     }
 
     private static final class XHlsPart {
@@ -2030,7 +2051,7 @@ public final class PickedMedia {
     private static String readXPlaylist(Context ctx, Uri source, long deadline) throws Exception {
         HttpURLConnection connection = null;
         try {
-            if (!isXTimelinePlaylistHost(source)) throw new java.io.IOException("untrusted X playlist host");
+            if (!isXVideoHost(source)) throw new java.io.IOException("untrusted X playlist host");
             InputStream input = MediaCache.open(ctx, source, 1024 * 1024);
             if (input == null) {
                 int timeout = (int) Math.max(1, Math.min(2500, deadline - android.os.SystemClock.elapsedRealtime()));
@@ -2131,13 +2152,13 @@ public final class PickedMedia {
         return Uri.parse(resolved.toString());
     }
 
-    private static boolean isXTimelinePlaylistHost(Uri source) {
+    static boolean isXVideoHost(Uri source) {
         return source != null && "https".equals(source.getScheme())
                 && "video.twimg.com".equalsIgnoreCase(source.getHost()) && source.getUserInfo() == null;
     }
 
     private static void downloadXHlsPart(Context ctx, XHlsPart part, OutputStream out, File assembled, long deadline) throws Exception {
-        if (!isXTimelinePlaylistHost(part.uri)) throw new java.io.IOException("untrusted X media segment host");
+        if (!isXVideoHost(part.uri)) throw new java.io.IOException("untrusted X media segment host");
         long remaining = LIMIT - assembled.length();
         if (remaining <= 0 || part.length > remaining) throw new java.io.IOException("X HLS size limit");
         if (part.length < 0) {
@@ -2419,7 +2440,7 @@ public final class PickedMedia {
                     .addFlags(Intent.FLAG_RECEIVER_FOREGROUND).putExtras(payload)
                     .putExtra(PICK_ID, pick).putExtra("mime", mime).putExtra("fileName", name)
                     .putExtra("isVideo", video).putExtra("isAnimated", animation).putExtra("primaryMime", primaryMime);
-            if (animation && !pick.startsWith("layout:")) {
+            if ((animation || (video && "com.twitter.android".equals(ctx.getPackageName()))) && !pick.startsWith("layout:")) {
                 transfer.delivery = intent;
                 pendingAnimation = transfer;
             }
@@ -2438,7 +2459,7 @@ public final class PickedMedia {
 
     static void replayAnimation(Context context, String pick) {
         CaptureTransfer transfer = pendingAnimation;
-        if (transfer == null) return;
+        if (transfer == null || pick == null) return;
         synchronized (transfer) {
             Intent intent = transfer.delivery;
             if (intent != null && pick.equals(intent.getStringExtra(PICK_ID))) {

@@ -19,6 +19,7 @@
 
 namespace {
 constexpr char kPortal[] = "TaplusPortal";
+constexpr char kManual[] = "TaplusManual";
 constexpr char kBall[] = "TaplusIntentBall";
 using Hook = int (*)(void *, void *, void **);
 struct NativeApi { uint32_t version; Hook hook; int (*unhook)(void *); };
@@ -59,7 +60,7 @@ bool equal(const RustString &s, const char *text) {
     return s.capacity != SIZE_MAX && s.length == strlen(text) &&
         s.data && memcmp(s.data, text, s.length) == 0;
 }
-bool custom(const RustString &s) { return equal(s, kPortal) || equal(s, kBall); }
+bool custom(const RustString &s) { return equal(s, kPortal) || equal(s, kManual) || equal(s, kBall); }
 RustString owned(const char *s) {
     const size_t n = strlen(s);
     auto *p = static_cast<char *>(rustAlloc(n ? n : 1, 1));
@@ -89,12 +90,12 @@ void loadConfig(ConfigVec *out, RustString *packageName, RustString *functions) 
     originalLoad(out, packageName, functions);
     if (!voice || !rustReady || !dartReady || out->length > 128) return;
     for (size_t i = 0; i < out->length; ++i) if (custom(out->data[i].fields[0])) return;
-    for (const char *action : {kPortal, kBall}) {
+    for (const char *action : {kPortal, kManual, kBall}) {
         ConfigItem item{};
         // Option<String>::None is represented by the capacity niche, not a null pointer.
         for (auto &field : item.fields) field = {SIZE_MAX, nullptr, 0};
         item.fields[0] = owned(action);
-        item.fields[1] = owned(action == kPortal ? "传送门" : "传送门灵感球");
+        item.fields[1] = owned(action == kPortal ? "传送门·布局捕获" : action == kManual ? "传送门·手动框选" : "传送门灵感球");
         item.fields[2] = owned("voice_assist_function_key");
         item.fields[3] = owned("wake_up_voice_assist");
         item.fields[4] = owned("all");
@@ -109,7 +110,7 @@ void loadConfig(ConfigVec *out, RustString *packageName, RustString *functions) 
 }
 void resourceString(RustString *out, const char *name, size_t length, const char *pkg, size_t pkgLength) {
     if (pkgLength == 20 && memcmp(pkg, "com.miui.voiceassist", 20) == 0) {
-        if (length == strlen("taplus_portal_title") && memcmp(name, "taplus_portal_title", length) == 0) { *out = owned("传送门"); return; }
+        if (length == strlen("taplus_portal_title") && memcmp(name, "taplus_portal_title", length) == 0) { *out = owned("传送门·布局捕获"); return; }
         if (length == strlen("taplus_ball_title") && memcmp(name, "taplus_ball_title", length) == 0) { *out = owned("传送门灵感球"); return; }
     }
     originalResource(out, name, length, pkg, pkgLength);

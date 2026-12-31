@@ -119,7 +119,7 @@ internal object ScreenHoldReceiver {
                 (params.invoke(pick, "image_pick") as? Map<*, *>)?.get("image_pick_mode")
             val value = if (text != null) pickTextValue(data) else null
             val hasContent = value != null || (text == null && data is Bundle &&
-                (!data.getString("imgUrl").isNullOrBlank() ||
+                (data.containsKey(MediaCaptureHook.X_MEDIA) || !data.getString("imgUrl").isNullOrBlank() ||
                     data.getParcelable("viewBitmap", android.graphics.Bitmap::class.java)?.isRecycled == false))
             val task = pressCapture.get()
             if (task != null && SystemClock.uptimeMillis() <= task.until) {
@@ -152,10 +152,18 @@ internal object ScreenHoldReceiver {
             if (hasContent) lastNativeAt.set(SystemClock.uptimeMillis())
             // The initial layout broadcast can precede the portal process on a cold start.
             val layoutPick = (data as? Bundle)?.getString(MediaCaptureHook.PICK_ID)
-            if (addon && layoutPick != null && MediaCaptureHook.layoutFor(layoutPick) == null) {
+            if (addon && layoutPick != null) {
                 val pkg = pick.callNoArgs("getInjectorToken").callNoArgs("getPkgName") as? String
                 val ctx = com.taplus.enhance.runtime.Runtime.ctx()
-                if (ctx != null && !pkg.isNullOrBlank() && Config.layoutCaptureEnabled(ctx)) runCatching {
+                val missingVideo = data.getString(MediaCaptureHook.X_MEDIA) == "video" &&
+                    !MediaCaptureHook.pendingFor(layoutPick) && MediaCaptureHook.forPick(layoutPick) == null
+                if (missingVideo) {
+                    // A cold portal can miss both the start hint and the single-use transfer.
+                    MediaCaptureHook.markCapturing(layoutPick)
+                    main.postDelayed({ PopupHook.onCaptureStarted(layoutPick) }, 30_001L)
+                }
+                if (ctx != null && !pkg.isNullOrBlank() && (missingVideo ||
+                    (MediaCaptureHook.layoutFor(layoutPick) == null && Config.layoutCaptureEnabled(ctx)))) runCatching {
                     ctx.sendBroadcast(Intent("com.taplus.enhance.LAYOUT_REPLAY").setPackage(pkg)
                         .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
                         .putExtra(MediaCaptureHook.PICK_ID, layoutPick))
@@ -186,9 +194,11 @@ internal object ScreenHoldReceiver {
                 fun skipped(reason: String) = L.d("ScreenHold", "system hold skipped: $reason")
                 val pointer = if (backTap) null else intent.getParcelableExtra(DragPointer.EXTRA, ResultReceiver::class.java)
                 if (pointer != null && !Config.dragEnabled(self)) return@runCatching skipped("drag disabled")
-                val mouse = !backTap && pointer == null && intent.getBooleanExtra(ScreenHoldHook.MOUSE, false)
+                val tap = intent.getBooleanExtra(ScreenHoldHook.TAP, false)
+                if (tap && Config.captureModes(self) and Config.TAPS == 0) return@runCatching skipped("tap disabled")
+                val directPress = !backTap && pointer == null && (tap || intent.getBooleanExtra(ScreenHoldHook.MOUSE, false))
                 val force = Config.globalString(self, Config.SCREEN_HOLD) == "true"
-                if (!backTap && !mouse && pointer == null && !force) return@runCatching skipped("feature disabled")
+                if (!backTap && !directPress && pointer == null && !force) return@runCatching skipped("feature disabled")
                 if (PortalIntentBall.isVisible() || pendingCapture != null) return@runCatching skipped("intent ball already active")
                 if (!finished.getBoolean(null)) return@runCatching skipped("portal already active")
                 if (!backTap && Settings.System.getInt(self.contentResolver, ScreenHoldHook.K_ENABLED, 0) != 1) {
@@ -307,8 +317,13 @@ internal object ScreenHoldReceiver {
                     setToken.invoke(pick, tokenCtor.newInstance(target.packageName, target.className, 0))
                     val bundle = Bundle().apply {
                         putString("viewContent", "")
-                        if (!mouse || force) putBoolean(FORCE_LOCAL, true)
-                        if (backTap && !ball) putBoolean(BackTapHook.PICK, true)
+                        if (!directPress || force) putBoolean(FORCE_LOCAL, true)
+                        if (backTap && !ball) {
+                            putBoolean(BackTapHook.PICK, true)
+                            putBoolean(BackTapHook.MANUAL_PICK, intent.getBooleanExtra(BackTapHook.MANUAL_PICK, false))
+                            putBoolean(BackTapHook.OPEN_SELECTION, intent.getBooleanExtra(BackTapHook.OPEN_SELECTION, false))
+                            putParcelable(BackTapHook.BALL_ALIAS, intent.getParcelableExtra(BackTapHook.BALL_ALIAS, ComponentName::class.java))
+                        }
                         if (forcedOcr) putBoolean(BALL_FALLBACK, true)
                         if (shortcut != null) putString(MediaCaptureHook.PICK_ID, shortcut)
                         putParcelableArray("touch_points", listOfNotNull(released ?: first, second).toTypedArray())
@@ -316,7 +331,7 @@ internal object ScreenHoldReceiver {
                     addContent.invoke(pick, "text_pick", "pick_mode", bundle)
                     val point = released ?: first
                     addProperty.invoke(pick, "coordinate", "${point.x}-${point.y}")
-                    // Layout delivery and its timeout both run after the initial task check.
+                    // A native result may already own this gesture.
                     if (!backTap && (!finished.getBoolean(null) || lastNativeAt.get() >= downTime)) return@launch
                     val oldPick = current.get(null)
                     val oldTextMode = textMode.getBoolean(null)
@@ -345,13 +360,13 @@ internal object ScreenHoldReceiver {
                         pendingCapture = null
                         captureSession = null
                         if (!com.taplus.enhance.runtime.Runtime.retired) runCatching {
-                            if (!mouse || top.invoke(null, self) == target) launch(request, point, ball)
+                            if (!directPress || top.invoke(null, self) == target) launch(request, point, ball)
                         }.onFailure { L.w("ScreenHold", "capture dispatch failed: $it") }
                     }
                     runCatching { requestPress(self, task, request) }.onFailure { fallback() }
                     main.postDelayed({ fallback() }, 1500L)
                 }
-                if (mouse && addon && !intent.getBooleanExtra(ScreenHoldHook.SUBWINDOW, false)) {
+                if (directPress && addon && !intent.getBooleanExtra(ScreenHoldHook.SUBWINDOW, false)) {
                     if (lastNativeAt.get() < downTime) pressAt(target, first, java.util.UUID.randomUUID().toString())
                 } else if (ball) {
                     // AES checks Activity.getComponentName() and uses it in the callback token.
@@ -381,8 +396,14 @@ internal object ScreenHoldReceiver {
                             .putExtra(MediaCaptureHook.PICK_ID, request).putExtra("activity", ballTarget.className)
                             .putExtra(HomeGestureHook.BALL, true).putExtra("at", SystemClock.uptimeMillis()))
                     }
-                } else if (!addon || !Config.layoutCaptureEnabled(self)) {
+                } else if (!addon || (backTap && intent.getBooleanExtra(BackTapHook.MANUAL_PICK, false)) ||
+                    !Config.layoutCaptureEnabled(self)) {
                     launch(null, null, false)
+                } else if (!backTap) {
+                    // Do not hold up the screenshot while the app walks its window.
+                    val request = java.util.UUID.randomUUID().toString()
+                    launch(request, null, false)
+                    if (lastNativeAt.get() < downTime) requestLayout(request)
                 } else {
                     val request = java.util.UUID.randomUUID().toString()
                     pendingShortcut = request

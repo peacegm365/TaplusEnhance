@@ -67,7 +67,7 @@ internal object HomeGestureHook {
                     table.getMethod("getStringForUser", android.content.ContentResolver::class.java, String::class.java, INT)
                         .invoke(null, ctx.contentResolver, gesture, user) as? String
                 }.getOrNull()
-                if (action != "TaplusPortal" && action != "TaplusIntentBall") return@intercept chain.proceed()
+                if (action != "TaplusPortal" && action != "TaplusManual" && action != "TaplusIntentBall") return@intercept chain.proceed()
                 val selectedAction = if (gesture == "SideSlideHold") "TaplusIntentBall" else action
                 val function = intent.getStringExtra("voice_assist_function_key").orEmpty()
                 val session = intent.getStringExtra(SESSION)
@@ -77,7 +77,8 @@ internal object HomeGestureHook {
                         if (selectedAction == "TaplusIntentBall" && !session.isNullOrEmpty()) {
                             dispatchBallEnd(ctx, user, session, function)
                         }
-                    } else BackTapHook.dispatchLayout(cl, ctx, ball = selectedAction == "TaplusIntentBall", session = session)
+                    } else BackTapHook.dispatchLayout(cl, ctx, manual = selectedAction == "TaplusManual",
+                        ball = selectedAction == "TaplusIntentBall", session = session)
                 }
                 ComponentName("com.miui.contentextension", ScreenHoldHook.SERVICE)
             }

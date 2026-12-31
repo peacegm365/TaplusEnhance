@@ -49,14 +49,26 @@ internal object PortalSettings {
                 }
                 Settings.System.getInt(cr, key, 0) == if (flag) 1 else 0
             }
-            MODE -> n != null && n in 0..2 && (n != 1 || Config.set(ctx, Config.LONG_PRESS_DRAG, false)) && mode(n)
+            MODE -> {
+                if (n == null || n !in 0..(Config.HOLDS or Config.TAPS)) return false
+                val hold = n and Config.HOLDS
+                if (hold == Config.HOLDS) return false
+                val tap = when (n and Config.TAPS) {
+                    0 -> 0
+                    Config.DOUBLE_TAP -> 3
+                    Config.TRIPLE_TAP -> 4
+                    else -> return false
+                }
+                (hold != Config.SINGLE_HOLD || Config.set(ctx, Config.LONG_PRESS_DRAG, false)) &&
+                    mode(hold) && Settings.Global.putInt(cr, Config.TAP_MODE, tap)
+            }
             Config.LONG_PRESS_DRAG -> flag != null && (!flag || Settings.System.getInt(cr, MODE, 1) != 1 || mode(2)) && Config.set(ctx, key, flag)
             Config.CAPTURE_MOUSE_BUTTON, Config.DRAG_MOUSE_BUTTON ->
                 n != null && n in Config.MOUSE_BUTTONS && Config.putGlobalString(ctx, key, value)
             Config.NATIVE_HOLD_DELAY, Config.DRAG_HOLD_DELAY -> n != null && n in Config.NATIVE_HOLD_CHOICES &&
                 Config.putGlobalString(ctx, key, value) && (key != Config.NATIVE_HOLD_DELAY || Settings.System.putInt(cr, "support_long_press_time_out", n))
             Config.FORCE_HOLD_EXTRA -> n != null && n in Config.FORCE_HOLD_EXTRA_CHOICES && Config.putGlobalString(ctx, key, value)
-            Config.DOUBLE_PRESS_INTERVAL -> n != null && n in Config.DOUBLE_PRESS_CHOICES && Config.putGlobalString(ctx, key, value)
+            Config.DOUBLE_PRESS_INTERVAL, Config.TAP_INTERVAL -> n != null && n in Config.DOUBLE_PRESS_CHOICES && Config.putGlobalString(ctx, key, value)
             in toggles -> flag != null && Config.set(ctx, key, flag)
             else -> flag != null && (key in sections || apps.matches(key)) && Settings.Secure.putInt(cr, key, if (flag) 1 else 0)
         }

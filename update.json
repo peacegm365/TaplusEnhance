@@ -1,6 +1,6 @@
 {
-  "version": "1.0.2",
-  "versionCode": 6001799,
-  "zipUrl": "https://github.com/peacegm365/TaplusEnhance/releases/latest/download/Taplus-AES-Magisk-v1.0.2.zip",
-  "changelog": "https://raw.githubusercontent.com/peacegm365/TaplusEnhance/main/docs/addon-changelog.md"
+  "version": "1.0.3",
+  "versionCode": 8,
+  "zipUrl": "https://gitlab.com/api/v4/projects/89965781/packages/generic/TaplusEnhance/8-1.0.3/Taplus-AES-Magisk-v1.0.3.zip",
+  "changelog": "https://gitlab.com/FengGuan/TaplusEnhance/-/raw/main/docs/addon-changelog.md"
 }

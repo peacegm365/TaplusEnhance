@@ -3,22 +3,12 @@ package com.taplus.enhance.hooks
 import com.taplus.enhance.reflect.*
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import com.taplus.enhance.config.Config
 import com.taplus.enhance.util.L
 import io.github.libxposed.api.XposedInterface
 
-/**
- * 只停用云端黑名单。
- *
- * 宿主 BlacklistUtils.getAllBlacklist() = 云端(或随包 assets 副本) + 设置页里你自己勾选的本地列表。
- * 本开关只把「云端那一份」清空，并跳过云端拉取：
- *   getBlacklistFromCloudOrAssets() -> 空表
- *   getBlacklistIfNeed()            -> 不发请求
- *
- * 用户自己在设置页勾的应用黑名单照常生效（那边本来就能自己关），合并表与写回
- * Settings.Global(taplus_blacklist) 都不拦截，所以宿主放行判定和目标进程的手势监听
- * 看到的仍然是「只剩你本地那份」。
- */
+/** 宿主从默认名单中剔除用户手动放行的应用，再合并本地黑名单并写回系统。 */
 object BlacklistHook {
     private const val BL = "com.miui.contentextension.setting.whitelist.utils.BlacklistUtils"
 
@@ -30,9 +20,20 @@ object BlacklistHook {
 
         val bl = cl.cls(BL) ?: return
 
-        bl.methodsAny("getBlacklistFromCloudOrAssets").forEach { m ->
+        bl.method("getBlacklistFromCloudOrAssets", Context::class.java)?.let { m ->
             api.hook(m).intercept { chain ->
-                if (chain.cfg(Config.BLACKLIST_OFF)) ArrayList<String>() else chain.proceed()
+                val defaults = linkedSetOf<String>()
+                if (!chain.cfg(Config.BLACKLIST_OFF)) (chain.proceed() as? List<*>)?.filterIsInstanceTo(defaults)
+                val ctx = chain.getArg(0) as Context
+                runCatching {
+                    for (app in ctx.packageManager.getInstalledApplications(0)) {
+                        @Suppress("DEPRECATION")
+                        if (app.category == ApplicationInfo.CATEGORY_GAME || app.flags and ApplicationInfo.FLAG_IS_GAME != 0) {
+                            defaults.add(app.packageName)
+                        }
+                    }
+                }.onFailure { L.w("Blacklist", "game detection failed: $it") }
+                ArrayList(defaults)
             }
             L.i("Blacklist", "getBlacklistFromCloudOrAssets hooked")
         }

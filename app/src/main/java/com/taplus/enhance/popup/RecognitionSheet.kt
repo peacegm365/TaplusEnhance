@@ -155,6 +155,8 @@ class SheetModel {
 
     /** 原图尚未回传时，图片页优先展示已有的选区截图。 */
     var capturePending by mutableStateOf(false)
+    internal var xVideo by mutableStateOf(false)
+    internal var deferImageOcr = false
 
     /** 控件树：唤醒传送门时自动抓取，弹窗新增“控件”页。 */
     var layoutNodes by mutableStateOf<List<LayoutNode>>(emptyList())
@@ -282,14 +284,21 @@ internal fun RecognitionSheet(
     PortalTheme {
         val opensOnImage = model.imageMode
         val layoutFocus = model.layoutFocus
-        var tab by remember(model, opensOnImage, layoutFocus) {
-            mutableIntStateOf(if (layoutFocus > 0) 3 else if (opensOnImage) 1 else 0)
+        val opensOnVideo = opensOnImage && model.xVideo
+        var tab by remember(model, opensOnImage, layoutFocus, opensOnVideo) {
+            mutableIntStateOf(when {
+                layoutFocus > 0 -> 3
+                opensOnVideo -> 2
+                opensOnImage -> 1
+                else -> 0
+            })
         }
         var manuallySwitched by remember(model, opensOnImage, layoutFocus) { mutableStateOf(false) }
         val media = model.media
         val livePhoto = model.livePhotoMedia
         val motion = model.motionMedia
-        val video = motion?.video == true
+        val video = motion?.video ?: (model.motionPending && if (model.layoutMode)
+            model.layoutNodes.getOrNull(model.layoutSelected)?.type == "ComposeVideo" else model.xVideo)
         val hasMotion = livePhoto == null && (motion != null || model.motionPending ||
             (!model.layoutMode && (model.animatedImage != null || model.guideAnimation != null)))
         val layoutNodes = model.layoutNodes

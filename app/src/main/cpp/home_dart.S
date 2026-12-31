@@ -76,11 +76,19 @@ taplus_function_key:
     movz x10, #0x6154
     movk x10, #0x6c70, lsl #16
     movk x10, #0x7375, lsl #32
-    movk x10, #0x6f50, lsl #48
+    movk x10, #0x6f50, lsl #48 // TaplusPo
+    cmp x9, x10
+    b.eq 3f
+    movk x10, #0x614d, lsl #48 // TaplusMa
     cmp x9, x10
     b.ne 9f
     ldur w9, [x1, #23]
+    movz w10, #0x756e
+    b 4f
+3:
+    ldur w9, [x1, #23]
     movz w10, #0x7472
+4:
     movk w10, #0x6c61, lsl #16
     cmp w9, w10
     b.ne 9f

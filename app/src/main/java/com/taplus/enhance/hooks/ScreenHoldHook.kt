@@ -39,6 +39,7 @@ internal object ScreenHoldHook {
     const val WINDOW = "taplus_press_window"
     const val SUBWINDOW = "taplus_press_subwindow"
     const val MOUSE = "taplus_press_mouse"
+    const val TAP = "taplus_press_tap"
     const val ACTION = "com.taplus.enhance.SCREEN_HOLD"
     const val SERVICE = "com.miui.contentextension.services.TextContentExtensionService"
     const val K_ENABLED = "content_catcher_network_enabled_content_extension"
@@ -139,10 +140,11 @@ internal object ScreenHoldHook {
                             .putExtra("target", hold.target.app).putExtra("at", SystemClock.uptimeMillis())
                             .putExtra("x", hold.x).putExtra("y", hold.y)
                         if (hold.mouse) intent.putExtra(MOUSE, true)
+                        if (hold.tap) intent.putExtra(TAP, true)
                         if (drag != null) intent.putExtra(DragPointer.EXTRA, drag.connection)
                         else intent.putExtra("downTime", hold.down)
                         hold.second?.let { intent.putExtra("x2", it.x).putExtra("y2", it.y) }
-                        val launch = if (drag != null || hold.mouse) startDrag else start
+                        val launch = if (drag != null || hold.mouse || hold.tap) startDrag else start
                         launch.invoke(ctx, intent, userOf.invoke(null, hold.target.user)) == ComponentName(Config.HOST, SERVICE)
                     } else false
                 })
@@ -203,9 +205,18 @@ internal object ScreenHoldHook {
                         changes.onChange(false)
                     }
                 }
+                val selection = object : BroadcastReceiver() {
+                    override fun onReceive(context: Context, intent: Intent) {
+                        // Let the no-display activity finish before resolving the focused window.
+                        main.postDelayed({
+                            if (usable()) BackTapHook.dispatchLayout(cl, ctx, manual = true, direct = true)
+                        }, 120L)
+                    }
+                }
                 detach = {
                     inputHandler.post {
                         observer.reset()
+                        runCatching { ctx.unregisterReceiver(selection) }
                         runCatching { ctx.unregisterReceiver(screen) }
                         if (gate != null) runCatching { ctx.unregisterReceiver(gate) }
                         runCatching { resolver.unregisterContentObserver(changes) }
@@ -216,6 +227,10 @@ internal object ScreenHoldHook {
                         }.onFailure { L.w("ScreenHold", "detach input observer failed: $it") }
                     }
                 }
+                runCatching {
+                    ctx.registerReceiver(selection, IntentFilter(BackTapHook.OPEN_SELECTION),
+                        BackTapHook.OPEN_SELECTION, main, Context.RECEIVER_EXPORTED)
+                }.onFailure { L.w("ScreenHold", "selection shortcut unavailable: $it") }
                 if (gate != null) runCatching {
                     ctx.registerReceiver(gate, IntentFilter(CaptureRequest.CHECK),
                         "android.permission.READ_FRAME_BUFFER", main, Context.RECEIVER_EXPORTED)
@@ -230,6 +245,8 @@ internal object ScreenHoldHook {
                     resolver.registerContentObserver(Settings.Global.getUriFor(Config.LONG_PRESS_DRAG), false, changes)
                     resolver.registerContentObserver(Settings.System.getUriFor(K_ENABLED), false, changes)
                     resolver.registerContentObserver(Settings.System.getUriFor("support_long_press_mode"), false, changes)
+                    resolver.registerContentObserver(Settings.Global.getUriFor(Config.TAP_MODE), false, changes)
+                    resolver.registerContentObserver(Settings.Global.getUriFor(Config.TAP_INTERVAL), false, changes)
                     resolver.registerContentObserver(Settings.Global.getUriFor(Config.SUPPRESS_APP_HOLD), false, changes)
                     inputHandler.post { changes.onChange(false) }
                 }.onFailure { L.w("ScreenHold", "switch input monitor unavailable: $it") }
@@ -297,7 +314,9 @@ internal object ScreenHoldHook {
     }
 
     private data class Target(val window: Any, val app: ComponentName, val user: Int, val inputToken: IBinder)
-    private data class Hold(val target: Target, val down: Long, val x: Float, val y: Float, val mouseButton: Int, val second: PointF? = null) {
+    private data class Tap(val token: IBinder, val x: Float, val y: Float, val up: Long, val count: Int, val mode: Int)
+    private data class Hold(val target: Target, val down: Long, val x: Float, val y: Float, val mouseButton: Int,
+                            val second: PointF? = null, val tap: Boolean = false) {
         val mouse get() = mouseButton != 0
     }
 
@@ -313,17 +332,22 @@ internal object ScreenHoldHook {
     ) {
         private val settings = ctx.contentResolver
         private val slop = ViewConfiguration.get(ctx).scaledTouchSlop
+        private val tapSlop = ViewConfiguration.get(ctx).scaledDoubleTapSlop
+        private var lastTap: Tap? = null
+        private var tapCount = 0
         private var hold: Hold? = null
         private var dragCandidate = false
         private var dragAt = 0L
         private var drag: DragPointer? = null
         private var mode = 0
+        private val holdMode get() = mode and Config.HOLDS
+        private val tapMode get() = mode and Config.TAPS
         private var firstId = -1
         private var secondId = -1
         private var fired = false
         private var captured = false
         private fun stillHolding(pending: Hold): Boolean = enabled(pending.mouse) &&
-            Settings.System.getInt(settings, "support_long_press_mode", 1) == mode &&
+            Config.captureModes(ctx) == mode &&
             target(pending.x, pending.y) == pending.target &&
             (pending.second?.let { target(it.x, it.y) == pending.target } != false) &&
             allowed(pending.target.app.packageName)
@@ -348,7 +372,7 @@ internal object ScreenHoldHook {
                 // An in-app menu may now cover the original point. Only reveal the
                 // existing snapshot; never request a new capture of the menu.
                 if (!enabled() || !Config.dragEnabled(ctx) || !allowed(pending.target.app.packageName) ||
-                    Settings.System.getInt(settings, "support_long_press_mode", 1) != mode) {
+                    Config.captureModes(ctx) != mode) {
                     reset()
                     return@Runnable
                 }
@@ -378,8 +402,12 @@ internal object ScreenHoldHook {
 
         private fun handle(e: MotionEvent) {
             check(Looper.myLooper() === handler.looper)
-            val mouse = e.isFromSource(InputDevice.SOURCE_MOUSE)
             var action = e.actionMasked
+            if (hold == null && action != MotionEvent.ACTION_DOWN) {
+                if (action == MotionEvent.ACTION_CANCEL) lastTap = null
+                return
+            }
+            val mouse = e.isFromSource(InputDevice.SOURCE_MOUSE)
             if (mouse && action != MotionEvent.ACTION_DOWN) {
                 val pending = hold?.takeIf { it.mouse } ?: return
                 // Android may send BUTTON_RELEASE with an empty buttonState before UP.
@@ -390,7 +418,8 @@ internal object ScreenHoldHook {
                     return reset()
                 }
             }
-            if ((!mouse && !e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)) || !usable() ||
+            if ((!mouse && !e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)) ||
+                (action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_DOWN && !usable()) ||
                 (!mouse && hold?.mouse == true && action != MotionEvent.ACTION_DOWN) ||
                 e.flags and MotionEvent.FLAG_WINDOW_IS_OBSCURED != 0) {
                 reset()
@@ -423,34 +452,47 @@ internal object ScreenHoldHook {
             }
             when (action) {
                 MotionEvent.ACTION_DOWN -> {
+                    val previous = lastTap
                     reset()
+                    mode = Config.captureModes(ctx)
+                    if (mode == 0 && !Config.dragEnabled(ctx)) return
                     if (!enabled(mouse)) return
-                    mode = Settings.System.getInt(settings, "support_long_press_mode", 1)
                     val button = if (mouse) e.buttonState else 0
-                    dragCandidate = mode != 1 && Config.dragEnabled(ctx) &&
+                    dragCandidate = holdMode != Config.SINGLE_HOLD && Config.dragEnabled(ctx) &&
                         (!mouse || button == Config.mouseButton(ctx, Config.DRAG_MOUSE_BUTTON))
                     if (!dragCandidate) {
-                        if (mode !in 1..2) return
+                        if (mode == 0) return
                         if (mouse && button != Config.mouseButton(ctx, Config.CAPTURE_MOUSE_BUTTON)) return
                     }
                     val app = target(e.x, e.y) ?: return
                     if (!allowed(app.app.packageName)) return
                     hold = Hold(app, e.downTime, e.x, e.y, button)
                     firstId = e.getPointerId(0)
+                    if (!mouse && tapMode != 0 && e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
+                        tapCount = 1
+                        if (previous != null && previous.mode == mode && previous.token === app.inputToken &&
+                            e.downTime - previous.up in 0L..Config.pressInterval(ctx, Config.TAP_INTERVAL).toLong()) {
+                            val dx = e.x - previous.x
+                            val dy = e.y - previous.y
+                            if (dx * dx + dy * dy <= tapSlop * tapSlop) tapCount += previous.count
+                        }
+                    }
                     if (dragCandidate) {
                         // Snapshot the drag delay once for both the timer and queued moves.
                         dragAt = e.downTime + Config.dragHoldDelay(ctx)
                         handler.postAtTime(prepareDrag, minOf(dragAt, e.downTime + 200L))
                         handler.postAtTime(armDrag, dragAt)
-                    } else if (mouse || mode == 1) schedule(e.eventTime)
+                    } else if (mouse || holdMode == Config.SINGLE_HOLD) schedule(e.eventTime)
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     val pending = hold ?: return
+                    tapCount = 0
                     if (fired) return
                     cancelDrag()
                     val index = e.actionIndex
                     val second = PointF(e.getX(index), e.getY(index))
-                    if (mode != 2 || e.pointerCount != 2 || secondId != -1 || e.eventTime - pending.down > Config.doublePressInterval(ctx) ||
+                    if (holdMode != Config.TWO_HOLD || e.pointerCount != 2 || secondId != -1 ||
+                        e.eventTime - pending.down > Config.pressInterval(ctx, Config.DOUBLE_PRESS_INTERVAL) ||
                         target(second.x, second.y) != pending.target || moved(e, firstId, pending.x, pending.y)) {
                         reset()
                         return
@@ -462,6 +504,7 @@ internal object ScreenHoldHook {
                 MotionEvent.ACTION_MOVE -> {
                     val pending = hold ?: return
                     if (dragCandidate) {
+                        if (tapCount > 0 && moved(e, firstId, pending.x, pending.y)) tapCount = 0
                         val dx = e.x - pending.x
                         val dy = e.y - pending.y
                         val slop = 16f * ctx.resources.displayMetrics.density
@@ -487,7 +530,23 @@ internal object ScreenHoldHook {
                         if (lifted == secondId) secondId = -1
                     } else reset()
                 }
-                MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP -> reset()
+                MotionEvent.ACTION_CANCEL -> reset()
+                MotionEvent.ACTION_UP -> {
+                    val pending = hold ?: return reset()
+                    if (tapCount == 0 || fired || drag != null || e.downTime != pending.down) return reset()
+                    val duration = e.eventTime - pending.down
+                    if (duration !in 0L until ViewConfiguration.getLongPressTimeout().toLong() ||
+                        (holdMode == Config.SINGLE_HOLD && duration >= nativeDelay()) ||
+                        moved(e, firstId, pending.x, pending.y)) return reset()
+                    val count = tapCount
+                    reset()
+                    val required = if (tapMode == Config.DOUBLE_TAP) 2 else 3
+                    if (count == required) {
+                        if (stillHolding(pending)) send(pending.copy(tap = true), null)
+                    } else {
+                        lastTap = Tap(pending.target.inputToken, pending.x, pending.y, e.eventTime, count, mode)
+                    }
+                }
             }
         }
 
@@ -500,9 +559,11 @@ internal object ScreenHoldHook {
             return dx * dx + dy * dy > slop * slop
         }
 
+        private fun nativeDelay() = Settings.System.getInt(settings, "support_long_press_time_out", 0)
+            .takeIf { it > 0 } ?: Config.nativeHoldDelay(ctx)
+
         private fun schedule(eventTime: Long, allowGestureSuppression: Boolean = false) {
-            val nativeDelay = Settings.System.getInt(settings, "support_long_press_time_out", Config.nativeHoldDelay(ctx))
-                .takeIf { it > 0 } ?: Config.nativeHoldDelay(ctx)
+            val nativeDelay = nativeDelay()
             if (hold?.mouse == true) {
                 handler.postAtTime(fire, eventTime + nativeDelay)
             } else if (forceEnabled() || (allowGestureSuppression && suppressEnabled())) {
@@ -519,6 +580,8 @@ internal object ScreenHoldHook {
         }
 
         fun reset() {
+            lastTap = null
+            tapCount = 0
             handler.removeCallbacks(fire)
             cancelDrag()
             hold = null
@@ -534,7 +597,7 @@ internal object ScreenHoldHook {
         private fun suppressEnabled() = canSuppress() && Config.globalString(ctx, Config.SUPPRESS_APP_HOLD) == "true"
 
         private fun enabled(mouse: Boolean = false) = usable() && Settings.System.getInt(settings, K_ENABLED, 0) == 1 &&
-            (mouse || forceEnabled() || suppressEnabled() || Config.dragEnabled(ctx))
+            (mouse || tapMode != 0 || forceEnabled() || suppressEnabled() || Config.dragEnabled(ctx))
 
         fun allowed(pkg: String): Boolean {
             if (pkg == "com.miui.personalassistant" || pkg == "com.android.systemui" || pkg == "com.miui.home") return false

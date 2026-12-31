@@ -2,6 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <uses-sdk tools:overrideLibrary="top.yukonga.miuix.kmp.blur,top.yukonga.miuix.kmp.glass" />
+    <permission android:name="${applicationId}.OPEN_SELECTION" android:protectionLevel="signature" />
+    <uses-permission android:name="${applicationId}.OPEN_SELECTION" />
     <queries>
         <package android:name="com.miui.contentcatcher" />
         <package android:name="com.miui.contentextension" />
@@ -39,6 +41,12 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/text_capture" />
         </service>
+        <activity
+            android:name=".ui.ScreenSelectionActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:label="传送门框选"
+            android:theme="@android:style/Theme.NoDisplay" />
         <activity
             android:name=".ui.MediaShareActivity"
             android:exported="true"

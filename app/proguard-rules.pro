@@ -9,6 +9,7 @@
 -keep class com.taplus.enhance.storage.ShareCacheProvider { *; }
 -keep class com.taplus.enhance.storage.SharedFileProvider { *; }
 -keep class com.taplus.enhance.accessibility.TextCaptureService { *; }
+-keep class com.taplus.enhance.ui.ScreenSelectionActivity { *; }
 -keep class com.taplus.enhance.ui.MediaShareActivity { *; }
 
 # libtaplus_ocr.so exports Java_com_taplus_enhance_ocr_PPOcrEngine_* JNI symbols.

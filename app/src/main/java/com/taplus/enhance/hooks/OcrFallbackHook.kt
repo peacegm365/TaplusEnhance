@@ -249,7 +249,7 @@ object OcrFallbackHook {
             result
         }
 
-        fun Bundle.hasImage() = containsKey("viewBitmap") || !getString("imgUrl").isNullOrBlank()
+        fun Bundle.hasImage() = containsKey("viewBitmap") || !getString("imgUrl").isNullOrBlank() || containsKey(MediaCaptureHook.X_MEDIA)
 
         // Check the touch before TaplusSplashFloatView covers the right side of the app.
         // The portal can prepare its screenshot while we wait for the reply on the worker.
@@ -422,6 +422,7 @@ object OcrFallbackHook {
                 return
             }
             if (hasImage) {
+                if (bundle.containsKey(MediaCaptureHook.X_MEDIA) || source == "com.twitter.android") return
                 val original = bundle.getParcelable("viewBitmap") as? Bitmap ?: svc.method("getBitmap")?.invoke(null) as? Bitmap
                 if (original != null && !original.isRecycled) enqueuePictureText(original)
                 else if (shot != null) (bundle.getParcelable("view_rect") as? Rect)?.let { enqueuePictureText(shot, Rect(it)) }
@@ -435,6 +436,21 @@ object OcrFallbackHook {
                     return
                 }
                 PopupHook.prepareBackTap(imageWindow)
+                if (bundle.getBoolean(BackTapHook.OPEN_SELECTION)) {
+                    main.post {
+                        if (Runtime.retired || catcherResult.get(null) !== pick || mainFloat.get(self) !== imageWindow ||
+                            finished.getBoolean(null) || showing.getBoolean(null)) return@post
+                        runCatching {
+                            if (topActivity.invoke(null, ctx) != top) {
+                                svc.method("cancelTask")?.invoke(self)
+                                return@runCatching
+                            }
+                            splash.javaClass.method("hideSplashFloatView", BOOL)?.invoke(splash, false)
+                            show.invoke(self, false)
+                        }.onFailure { L.w("ScreenHold", "open selection failed: $it") }
+                    }
+                    return
+                }
                 backTapBubble = splash
                 backTapText = null
                 backTapVisible = false
@@ -606,6 +622,7 @@ object OcrFallbackHook {
             runCatching {
                 if (self == null || pick == null) return@runCatching
                 val bundle = pick.pickBundle("text_pick", "pick_mode") ?: return@runCatching
+                if (bundle.containsKey(MediaCaptureHook.X_MEDIA)) return@runCatching
                 val backTap = bundle.getBoolean(BackTapHook.PICK) || bundle.getBoolean(ScreenHoldReceiver.BALL_FALLBACK)
                 // Do not take over native text or bypass presentation policy.
                 if (!bundle.getCharSequence("viewContent").isNullOrBlank() ||

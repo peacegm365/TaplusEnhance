@@ -479,6 +479,11 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
             onSelectedIndexChange = { save(key, options[it]) })
     }
 
+    @Composable private fun IntervalChoice(title: String, key: String) {
+        val interval = remember(revision, key) { Config.pressInterval(this@PortalSettingsPage, key) }
+        Choice(title, key, Config.DOUBLE_PRESS_CHOICES, interval)
+    }
+
     @Composable private fun MouseButtonChoice(key: String) {
         val button = remember(revision, key) { Config.mouseButton(this@PortalSettingsPage, key) }
         Choice("鼠标按键", key, Config.MOUSE_BUTTONS, button) {
@@ -492,11 +497,26 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
 
     @Composable private fun GestureSettings(back: () -> Unit) {
         var selected by rememberSaveable { mutableIntStateOf(0) }
-        val mode = remember(revision) { Settings.System.getInt(contentResolver, Pref.MODE, 1) }
-        val twoFinger = mode == 2
+        val modes = remember(revision) { Config.captureModes(this@PortalSettingsPage) }
+        val twoFinger = modes and Config.TWO_HOLD != 0
+        val taps = modes and Config.TAPS
+        val gestures = remember(modes) {
+            fun option(flag: Int, label: String): DropdownItem {
+                val checked = modes and flag != 0
+                val group = if (flag and Config.HOLDS != 0) Config.HOLDS else Config.TAPS
+                return DropdownItem(text = label, selected = checked, onClick = {
+                    save(Pref.MODE, if (checked) modes xor flag else (modes and group.inv()) or flag)
+                })
+            }
+            DropdownEntry(items = listOf(
+                option(Config.SINGLE_HOLD, "单指长按"), option(Config.TWO_HOLD, "双指长按"),
+                option(Config.DOUBLE_TAP, "双击"), option(Config.TRIPLE_TAP, "三击"),
+                DropdownItem(text = "无", selected = modes == 0, onClick = { save(Pref.MODE, 0) }),
+            ))
+        }
         Page("传送门功能", back) {
             item(key = "demo") {
-                FeatureDemo("传送门功能", mode)
+                key(modes) { FeatureDemo("传送门功能", modes) }
             }
             item(key = "tabs") {
                 // The row is inside the page recording: use a surface sample, not the row itself.
@@ -515,13 +535,16 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
                 AppCard(Modifier.fillMaxWidth().animateContentSize()) {
                     if (selected == 0) {
                         SystemToggle("传送门", Pref.ENABLE)
-                        Choice("操作方式", Pref.MODE, listOf(1, 2, 0), mode) { when (it) { 1 -> "单指"; 2 -> "双指"; else -> "无" } }
+                        GlassDropdownPreference(title = "操作方式", entries = listOf(gestures),
+                            backdrop = pageLayer.current, collapseOnSelection = false)
+                        MouseButtonChoice(Config.CAPTURE_MOUSE_BUTTON)
                         if (twoFinger) {
                             Config.SWITCHES.filter { it.key in gestureKeys }.forEach { Toggle(it) }
-                            val interval = remember(revision) { Config.doublePressInterval(this@PortalSettingsPage) }
-                            Choice("双指按下间隔", Config.DOUBLE_PRESS_INTERVAL, Config.DOUBLE_PRESS_CHOICES, interval)
+                            IntervalChoice("双指按下间隔", Config.DOUBLE_PRESS_INTERVAL)
                         }
-                        MouseButtonChoice(Config.CAPTURE_MOUSE_BUTTON)
+                        if (taps != 0) {
+                            IntervalChoice(if (taps == Config.DOUBLE_TAP) "双击间隔" else "三击间隔", Config.TAP_INTERVAL)
+                        }
                         val delay = remember(revision) { Config.nativeHoldDelay(this@PortalSettingsPage) }
                         Choice("普通抓取长按时间", Config.NATIVE_HOLD_DELAY, Config.NATIVE_HOLD_CHOICES, delay)
                         Config.SWITCHES.filter { it.key in captureKeys }.forEach { meta ->

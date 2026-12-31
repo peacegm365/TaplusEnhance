@@ -32,7 +32,7 @@ import dev.dragshare.catcher.CaptureRules;
 import dev.dragshare.catcher.DrawnContent;
 
 /**
- * 长按唤醒传送门时把当前窗口的控件树抓下来：
+ * 传送门卡片或快捷手势请求当前窗口的控件树：
  * 将节点和屏幕坐标交给传送门；绘制和选中交互由传送门处理。
  */
 final class LayoutCapture {
@@ -168,16 +168,16 @@ final class LayoutCapture {
                         if (ACTION_BALL.equals(intent.getAction())) captureBall(intent);
                         else if (ACTION_REPLAY.equals(intent.getAction())) {
                             String pick = intent.getStringExtra(PICK_KEY);
+                            PickedMedia.replayAnimation(app, pick);
                             LayoutCapture capture = forPick(pick);
                             if (capture == null || !enabled(app)) return;
-                            PickedMedia.replayAnimation(app, pick);
                             WORKER.execute(() -> {
                                 if (capture.lastLayout != null && pick.equals(capture.lastPick)
                                         && pick.equals(capture.lastLayout.getStringExtra(PICK_KEY))) {
                                     app.sendBroadcast(capture.lastLayout);
                                 }
                             });
-                        } else captureShortcut(app, intent);
+                        } else captureShortcut(app, intent, null);
                     } catch (Throwable error) {
                         Log.w(TAG, "capture request failed", error);
                     }
@@ -202,15 +202,20 @@ final class LayoutCapture {
         }
     }
 
-    private static synchronized void captureShortcut(Context context, Intent intent) {
+    static void captureShortcut(Context context, Intent intent, Activity resumed) {
         String pick = intent.getStringExtra(PICK_KEY);
         String target = intent.getStringExtra("activity");
         long age = android.os.SystemClock.uptimeMillis() - intent.getLongExtra("at", 0);
         Log.i(TAG, "layout request target=" + target + " age=" + age + " ball="
                 + intent.getBooleanExtra("taplus_enh_intent_ball", false));
         if (pick == null || target == null || age < 0 || age > 1000 || !enabled(context)) return;
-        Activity matched = find(target);
-        if (!PickedMedia.allowed(matched)) return;
+        if (forPick(pick) != null || !context.getPackageName().equals(intent.getPackage())) return;
+        Activity matched = resumed != null ? resumed : find(target);
+        if (!PickedMedia.allowed(matched) || matched.isFinishing()) return;
+        if (resumed != null) {
+            String name = resumed.getComponentName().getClassName();
+            if (!name.equals(target) && !target.startsWith(name + "-") && !name.startsWith(target + "-")) return;
+        }
         View decor = matched.getWindow().peekDecorView();
         View root = decor;
         if (intent.hasExtra("taplus_press_window")) {
@@ -227,7 +232,7 @@ final class LayoutCapture {
             }
         }
         if (!PickedMedia.isPressRoot(decor, root)) return;
-        if (!matched.hasWindowFocus() && !root.hasWindowFocus()
+        if (resumed == null && !matched.hasWindowFocus() && !root.hasWindowFocus()
                 && !intent.getBooleanExtra("taplus_enh_intent_ball", false)) return;
         SHORTCUT.collectLayout(context, matched, root, pick, null, null, interceptorOf(matched));
     }
@@ -236,12 +241,9 @@ final class LayoutCapture {
     private static void captureBall(Intent intent) {
         String target = intent.getStringExtra("activity");
         if (target == null) return;
-        Object interceptor;
-        synchronized (LayoutCapture.class) {
-            Activity activity = find(target);
-            if (activity == null) return;
-            interceptor = interceptorOf(activity);
-        }
+        Activity activity = find(target);
+        if (activity == null) return;
+        Object interceptor = interceptorOf(activity);
         new BallTouch().accept(() -> interceptor, intent);
     }
 
@@ -249,7 +251,7 @@ final class LayoutCapture {
      * AES reports a short activity name while MIUI may append an instance suffix such as -New1.
      * Exact match first, then a prefix match, and finally the only live Activity.
      */
-    private static Activity find(String target) {
+    private static synchronized Activity find(String target) {
         Activity loose = null;
         Activity focused = null;
         Activity only = null;
@@ -272,7 +274,7 @@ final class LayoutCapture {
         return null;
     }
 
-    private static Object interceptorOf(Activity activity) {
+    private static synchronized Object interceptorOf(Activity activity) {
         WeakReference<Object> value = interceptors.get(activity);
         return value == null ? null : value.get();
     }
@@ -304,7 +306,15 @@ final class LayoutCapture {
 
     /** 抓树并发给传送门。 */
     static void publish(Context context, Activity activity, View anchor, String pick, Bundle result, Uri image, Object interceptor) {
-        PRESS.collectLayout(context, activity, anchor, pick, result, image, interceptor);
+        if (anchor == null || !anchor.isAttachedToWindow() || !enabled(context)) return;
+        // Return the hit immediately. View traversal must stay on the owning UI thread.
+        View root = anchor.getRootView();
+        root.post(() -> {
+            if (forPick(pick) != null || !PickedMedia.allowed(activity)
+                    || !PickedMedia.isPressRoot(activity.getWindow().peekDecorView(), root)) return;
+            if (anchor.getRootView() == root) PRESS.collectLayout(context, activity, anchor, pick, result, image, interceptor);
+            else PRESS.collectLayout(context, activity, root, pick, null, null, interceptor);
+        });
     }
 
     private void collectLayout(Context context, Activity activity, View anchor, String pick, Bundle result, Uri image, Object interceptor) {
@@ -395,7 +405,11 @@ final class LayoutCapture {
             if (node != null) out.add(node);
         }
         boolean semantic = false;
-        if (visible && view instanceof ViewGroup && !(view instanceof WebView)) {
+        List<DrawnContent.Part> parts = null;
+        if (visible && view instanceof ViewGroup && CaptureRules.COMPOSE_DANMAKU.equals(view.getClass().getName())) {
+            // Prefer live positions over duplicate Compose children, keeping semantics as a fallback.
+            parts = drawnParts(view);
+        } else if (visible && view instanceof ViewGroup && !(view instanceof WebView)) {
             android.view.accessibility.AccessibilityNodeProvider flutter = CaptureRules.flutterProvider(view);
             semantic = flutter != null || CaptureRules.isComposeHost(view);
             if (semantic) {
@@ -420,12 +434,13 @@ final class LayoutCapture {
                     if (bounds == null) continue;
                     String imagePath = path + "." + image.key;
                     composeImages.put(imagePath, image);
-                    out.add(new Node(imagePath, "ComposeImage", depth + 2, bounds.left, bounds.top,
+                    String type = PickedMedia.isXVideoHost(image.source) ? "ComposeVideo" : "ComposeImage";
+                    out.add(new Node(imagePath, type, depth + 2, bounds.left, bounds.top,
                             bounds.right, bounds.bottom, FLAG_IMAGE, ""));
                 }
             }
         }
-        if (view instanceof ViewGroup) {
+        if (view instanceof ViewGroup && (parts == null || parts.isEmpty())) {
             ViewGroup group = (ViewGroup) view;
             int count = group.getChildCount();
             int[] order = drawingOrder(group, count);
@@ -440,7 +455,7 @@ final class LayoutCapture {
         if (!visible) return;
         if (canCover(view) && view.isOpaque()) covered.op(boundsOnScreen, Region.Op.UNION);
         if (budget[0] <= 0 || semantic || (out.size() != start && !CaptureRules.isDanmaku(view))) return;
-        List<DrawnContent.Part> parts = drawnParts(view);
+        if (parts == null) parts = drawnParts(view);
         for (int i = 0; i < parts.size() && budget[0] > 0; i++) {
             DrawnContent.Part part = parts.get(i);
             String key = path + ".d" + i;

@@ -11,17 +11,17 @@ import java.io.File
 /** Called only inside the portal, for both launcher and system shortcuts. */
 internal object GestureStore {
     private val gestureKeys = listOf("SideSlideHold", "NavLongPress", "NavDoubleClick")
-    private val shortcutKeys = listOf("back_double_tap", "back_triple_tap", "long_press_power_key")
+    private val shortcutKeys = listOf("back_double_tap", "back_triple_tap", "long_press_power_key", "double_click_power_key")
     private val allKeys = gestureKeys + shortcutKeys
     private val delayKey = Config.SIDE_SLIDE_DELAY
-    private fun portalAction(value: String?) = value == "TaplusPortal" || value == "TaplusIntentBall" ||
-        value == "launch_taplus_enhance"
+    private fun portalAction(value: String?) = value == "TaplusPortal" || value == "TaplusManual" ||
+        value == "TaplusIntentBall" || value == "launch_taplus_enhance" || value == "launch_taplus_manual"
 
     private fun readValue(ctx: Context, key: String): String? = when (key) {
         "SideSlideHold" -> Settings.Global.getString(ctx.contentResolver, key)
         "NavLongPress", "NavDoubleClick", "back_double_tap", "back_triple_tap" ->
             Settings.Secure.getString(ctx.contentResolver, key)
-        "long_press_power_key" -> Settings.System.getString(ctx.contentResolver, key)
+        "long_press_power_key", "double_click_power_key" -> Settings.System.getString(ctx.contentResolver, key)
         else -> null
     }
 
