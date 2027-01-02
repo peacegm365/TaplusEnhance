@@ -120,7 +120,25 @@ def patch(root, suppress_app_hold=False):
     if args != expected or receiver != ('v0' if original else 'v2'):
         raise ValueError('Unexpected AES event registers')
     listener = smali(root, listener_type)
-    one(listener.read_text(), r'^\.method public final ' + re.escape(method + signature) + '$', 'listener method')
+    entry = one(listener.read_text(), r'^\.method public final ' + re.escape(method + signature) +
+                r'\n    \.locals (\d+)', 'listener method')
+    if int(entry[1]) < 3:
+        raise ValueError('Missing AES timer registers')
+    delay = one(listener.read_text(), r'"support_long_press_time_out"[\s\S]*?iput \w+, p0, (' +
+                re.escape(listener_type) + r'->[\w$]+:I)', 'listener delay')[1]
+    host = one(listener.read_text(), rf'iput-object p3, p0, ({re.escape(listener_type)}->[\w$]+:Landroid/app/Activity;)', 'listener activity')[1]
+    motion = 'p1' if signature.startswith('(Landroid/view/MotionEvent;') else 'p2'
+    edit(listener, entry[0], entry[0] + f'''
+    invoke-virtual/range {{{motion} .. {motion}}}, Landroid/view/MotionEvent;->getActionMasked()I
+    move-result v0
+    if-nez v0, :taplus_delay_ready
+    move-object/from16 v0, p0
+    iget-object v1, v0, {host}
+    iget v2, v0, {delay}
+    invoke-static {{v1, v2}}, Lcom/taplus/inject/ClientHealth;->stationaryHoldDelay(Landroid/app/Activity;I)I
+    move-result v2
+    iput v2, v0, {delay}
+    :taplus_delay_ready''')
     load = one(body, rf'iget-object {receiver}, p0, {INTERCEPTOR}->[\w$]+:{re.escape(listener_type)}\n\n'
                rf'    if-eqz {receiver}, (:cond_\w+)', 'listener load')
     if suppress_app_hold:
@@ -261,15 +279,6 @@ def patch_hold(root, listener, kind, press, legacy, suppress):
     iput-boolean v0, p0, {kind}->taplusHoldPending:Z
 
 ''' + double)
-        delay = one(text, rf'    iget p0, p0, ({owner}->[\w$]+:I)\n\n    int-to-long v1, p0', 'hold delay')
-        edit(listener, delay[0], f'''    iget v1, p0, {delay[1]}
-    iget-boolean v2, p0, {kind}->taplusHoldPending:Z
-    if-eqz v2, :taplus_post_hold
-    iget-object v2, p0, {activity}
-    invoke-static {{v2, v1}}, Lcom/taplus/inject/ClientHealth;->stationaryHoldDelay(Landroid/app/Activity;I)I
-    move-result v1
-    :taplus_post_hold
-    int-to-long v1, v1''')
     else:
         # Only the two-finger branch stores v2. The single-finger branch stores v1.
         view = one(callback, rf'iget-object v2, p0, ({owner}->[\w$]+:Landroid/view/View;)', 'hold view')[1]
@@ -277,19 +286,6 @@ def patch_hold(root, listener, kind, press, legacy, suppress):
         block = one(text, re.escape(store) + r'(?:(?!\n    :)[\s\S])*?'
                     r'invoke-virtual [^\n]+->sendMessageDelayed\(Landroid/os/Message;J\)Z', 'two-finger timer')[0]
         patched = block.replace('\n\n', f'\n    const/4 v3, 0x1\n    iput-boolean v3, v0, {kind}->taplusHoldPending:Z\n\n', 1)
-        if 'int-to-long v3, v1' in block:
-            # Newer clients load the delay after creating the message.
-            anchor = '    int-to-long v3, v1'
-            patched = replace_once(patched, anchor, f'''    iget-object v3, v0, {activity}
-    invoke-static {{v3, v1}}, Lcom/taplus/inject/ClientHealth;->stationaryHoldDelay(Landroid/app/Activity;I)I
-    move-result v1
-''' + anchor)
-        else:
-            if f'iget-object v8, v0, {activity}' not in text or 'int-to-long v1, v5' not in block:
-                raise ValueError('Unsupported AES timer registers')
-            patched = replace_once(patched, '    int-to-long v1, v5', '''    invoke-static {v8, v5}, Lcom/taplus/inject/ClientHealth;->stationaryHoldDelay(Landroid/app/Activity;I)I
-    move-result v5
-    int-to-long v1, v5''')
         edit(listener, block, patched)
     point = one(callback, rf'^    iget-object v3, p0, {owner}->[\w$]+:Landroid/graphics/PointF;$', 'hold point')[0]
     edit(handler, point, f'''    iget-boolean v3, p0, {kind}->taplusHoldPending:Z

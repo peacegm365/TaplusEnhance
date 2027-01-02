@@ -89,7 +89,14 @@ public final class ClientHealth {
     }
 
     public static int stationaryHoldDelay(Activity activity, int stockDelay) {
-        return suppressAppHold(activity) ? Math.min(stockDelay, 100) : stockDelay;
+        if (activity == null) return stockDelay;
+        try {
+            int delay = Settings.Global.getInt(((android.content.Context) activity).getContentResolver(),
+                    "taplus_enh_native_hold_delay", stockDelay);
+            return delay >= 200 && delay <= 2000 && delay % 50 == 0 ? delay : stockDelay;
+        } catch (RuntimeException unavailable) {
+            return stockDelay;
+        }
     }
 
     public static void acceptAppHold(Activity activity) {

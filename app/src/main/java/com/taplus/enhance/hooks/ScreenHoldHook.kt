@@ -359,7 +359,7 @@ internal object ScreenHoldHook {
             allowed(pending.target.app.packageName)
 
 
-        private val prepareDrag = Runnable {
+        private val armDrag = Runnable {
             val pending = hold ?: return@Runnable
             runCatching {
                 if (!dragCandidate || !stillHolding(pending) || !Config.dragEnabled(ctx)) {
@@ -368,23 +368,13 @@ internal object ScreenHoldHook {
                 }
                 val stream = DragPointer(handler, pending.x, pending.y)
                 drag = stream
-                if (!send(pending, stream)) reset()
-            }.onFailure { reset(); L.w("ScreenHold", "drag start failed: $it") }
-        }
-
-        private val armDrag = Runnable {
-            val pending = hold ?: return@Runnable
-            runCatching {
-                // An in-app menu may now cover the original point. Only reveal the
-                // existing snapshot; never request a new capture of the menu.
-                if (!enabled() || !Config.dragEnabled(ctx) || !allowed(pending.target.app.packageName) ||
-                    Config.captureModes(ctx) != mode) {
+                if (!send(pending, stream)) {
                     reset()
                     return@Runnable
                 }
                 dragCandidate = false
-                drag?.activate()
-            }.onFailure { reset(); L.w("ScreenHold", "drag activation failed: $it") }
+                stream.activate()
+            }.onFailure { reset(); L.w("ScreenHold", "drag start failed: $it") }
         }
 
         private val fire = Runnable {
@@ -431,7 +421,7 @@ internal object ScreenHoldHook {
                 reset()
                 return
             }
-            if (dragCandidate && action == MotionEvent.ACTION_MOVE && e.eventTime >= dragAt && drag != null) {
+            if (dragCandidate && action == MotionEvent.ACTION_MOVE && e.eventTime >= dragAt) {
                 handler.removeCallbacks(armDrag)
                 armDrag.run()
             }
@@ -486,7 +476,6 @@ internal object ScreenHoldHook {
                     if (dragCandidate) {
                         // Snapshot the drag delay once for both the timer and queued moves.
                         dragAt = e.downTime + Config.dragHoldDelay(ctx)
-                        handler.postAtTime(prepareDrag, minOf(dragAt, e.downTime + 200L))
                         handler.postAtTime(armDrag, dragAt)
                     } else if (mouse || holdMode == Config.SINGLE_HOLD) schedule(e.eventTime)
                 }
@@ -578,7 +567,6 @@ internal object ScreenHoldHook {
         }
 
         private fun cancelDrag() {
-            handler.removeCallbacks(prepareDrag)
             handler.removeCallbacks(armDrag)
             drag?.update(MotionEvent.ACTION_CANCEL, 0f, 0f)
             drag = null
