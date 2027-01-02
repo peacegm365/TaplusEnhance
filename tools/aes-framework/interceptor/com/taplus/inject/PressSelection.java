@@ -27,6 +27,7 @@ public final class PressSelection {
     }
 
     static boolean enabled(Context context) {
+        if (!ClientHealth.gestureAllowed(context)) return false;
         try { return mode(context) != 0; }
         catch (RuntimeException | LinkageError failure) {
             Log.w(TAG, "native hold setting unavailable", failure);

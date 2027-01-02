@@ -121,17 +121,18 @@ internal object LongPressDrag {
                 try { original.copy(Bitmap.Config.ARGB_8888, false) } finally { original.recycle() }
             }.onFailure { L.w("Drag", "press screenshot: $it") }.getOrNull() ?: return null
             if (closed || point.x >= screen.width || point.y >= screen.height) return null
-            val hit = try {
+            val result = try {
                 native?.get(1500L, TimeUnit.MILLISECONDS)
             } catch (_: java.util.concurrent.TimeoutException) {
                 native?.complete(null)
                 native?.getNow(null)
             }
             if (!usable()) return null
+            val hit = result?.takeUnless { it.getBoolean(MediaCaptureHook.WEB_PREVIEW) }
             val text = hit?.getString("viewContent")?.takeUnless { OcrFallbackHook.isDouyinPlaybackLabel(source.packageName, it) }
             val image = hit != null && !hit.containsKey("viewContent")
             val layoutEnabled = Config.layoutCaptureEnabled(ctx)
-            val pick = hit?.getString(MediaCaptureHook.PICK_ID)
+            val pick = result?.getString(MediaCaptureHook.PICK_ID)
                 ?: if (layoutEnabled) runCatching(fallbackLayout).getOrNull() else null
             val bounds = (hit?.getParcelable(MediaCaptureHook.PICK_BOUNDS, Rect::class.java)
                 ?: hit?.getParcelable("view_rect", Rect::class.java))?.takeUnless { it.isEmpty }

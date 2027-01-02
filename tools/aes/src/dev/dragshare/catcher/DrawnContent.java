@@ -9,13 +9,18 @@ import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Region;
+import android.graphics.drawable.Animatable;
+import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityNodeInfo;
+import java.io.File;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -57,6 +62,110 @@ public final class DrawnContent extends Canvas {
             return source != null && other.source != null && bounds.equals(other.bounds)
                     && Objects.equals(imageRect, other.imageRect) && generation == other.generation
                     && source.get() != null && source.get() == other.source.get();
+        }
+
+        // Decoders refill mutable bitmap and shader slots even when their identity is unchanged.
+        public boolean reusableSnapshot(Part current) {
+            Object image = source == null ? null : source.get();
+            return image instanceof Bitmap && !((Bitmap) image).isMutable() && sameImage(current);
+        }
+
+        // Match the exact Canvas input, not the first animation or file in a message row.
+        public Drawable animationDrawable() {
+            View view = host == null ? null : host.get();
+            Object frame = source == null ? null : source.get();
+            if (view == null || frame == null) return null;
+            try {
+                List<Drawable> animations = new ArrayList<>();
+                collectAnimations(view, animations);
+                Drawable selected = null;
+                for (Drawable drawable : animations) {
+                    if (!ownsFrame(drawable, frame)) continue;
+                    if (selected != null && selected != drawable) return null;
+                    selected = drawable;
+                }
+                return selected;
+            } catch (IllegalAccessException | RuntimeException | LinkageError unavailable) { return null; }
+        }
+
+        public static File animationFile(Drawable drawable) {
+            File direct = null, finished = null;
+            try {
+                for (Class<?> c = drawable.getClass(); appClass(c); c = c.getSuperclass()) {
+                    for (Field field : c.getDeclaredFields()) {
+                        if (Modifier.isStatic(field.getModifiers())) continue;
+                        if (field.getType() == File.class) {
+                            field.setAccessible(true);
+                            File file = (File) field.get(drawable);
+                            if (file == null || !file.isAbsolute()) continue;
+                            if (direct != null && !direct.equals(file)) return null;
+                            direct = file;
+                        } else if (holder(field.getType())) {
+                            // A streaming decoder can retain its initial .temp path after the file moves.
+                            Field path;
+                            try { path = field.getType().getDeclaredField("finishedFilePath"); }
+                            catch (NoSuchFieldException absent) { continue; }
+                            if (path.getType() != String.class || Modifier.isStatic(path.getModifiers())) continue;
+                            field.setAccessible(true);
+                            Object stream = field.get(drawable);
+                            if (stream == null) continue;
+                            path.setAccessible(true);
+                            String value = (String) path.get(stream);
+                            if (value == null || !value.startsWith("/")) continue;
+                            File file = new File(value);
+                            if (finished != null && !finished.equals(file)) return null;
+                            finished = file;
+                        }
+                    }
+                }
+                if (direct == null || direct.getName().endsWith(".temp") || !direct.isFile()) return finished;
+                return finished == null || direct.equals(finished) ? direct : null;
+            } catch (IllegalAccessException | RuntimeException | LinkageError unavailable) { return null; }
+        }
+
+        private static boolean appClass(Class<?> c) {
+            return c != null && c.getClassLoader() != View.class.getClassLoader();
+        }
+
+        private static boolean holder(Class<?> type) {
+            return !type.isPrimitive() && !type.isArray() && appClass(type)
+                    && !View.class.isAssignableFrom(type) && !Drawable.class.isAssignableFrom(type);
+        }
+
+        // Inspect direct drawable fields and one receiver level, never other views or message lists.
+        private static void collectAnimations(Object owner, List<Drawable> out) throws IllegalAccessException {
+            for (Class<?> c = owner.getClass(); appClass(c); c = c.getSuperclass()) {
+                for (Field f : c.getDeclaredFields()) {
+                    if (Modifier.isStatic(f.getModifiers())) continue;
+                    Class<?> type = f.getType();
+                    boolean drawable = Drawable.class.isAssignableFrom(type);
+                    if (!drawable && (!(owner instanceof View) || !holder(type))) continue;
+                    f.setAccessible(true);
+                    Object value = f.get(owner);
+                    if (value instanceof Drawable && value instanceof Animatable) out.add((Drawable) value);
+                    else if (!drawable && value != null && !(value instanceof View)) collectAnimations(value, out);
+                }
+            }
+        }
+
+        private static boolean ownsFrame(Object owner, Object frame) throws IllegalAccessException {
+            for (Class<?> c = owner.getClass(); appClass(c); c = c.getSuperclass()) {
+                for (Field f : c.getDeclaredFields()) {
+                    if (Modifier.isStatic(f.getModifiers())) continue;
+                    Class<?> type = f.getType();
+                    boolean buffer = owner instanceof Drawable && holder(type);
+                    if (!buffer && type != Bitmap.class && type != BitmapShader.class && type != BitmapShader[].class) continue;
+                    f.setAccessible(true);
+                    Object value = f.get(owner);
+                    if (value == null) continue;
+                    if (value == frame) return true;
+                    if (value instanceof BitmapShader[]) for (BitmapShader shader : (BitmapShader[]) value) {
+                        if (shader == frame) return true;
+                    }
+                    if (buffer && !(value instanceof Drawable) && !(value instanceof View) && ownsFrame(value, frame)) return true;
+                }
+            }
+            return false;
         }
 
         public Bitmap bitmap() {

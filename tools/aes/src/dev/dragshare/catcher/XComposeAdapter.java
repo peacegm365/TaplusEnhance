@@ -265,68 +265,122 @@ final class XComposeAdapter {
         if (modifier == null) return null;
         Object head = modifierHead(semantics, modifier);
         if (head == null) return null;
-        return painterSource(head, modifier, host, false, hit);
+        return painterSource(head, modifier, host, hit);
     }
 
-    private Object named(Object owner, String name) {
-        if (owner != null) for (Field field : fields(owner.getClass())) {
-            if (field.getName().equals(name)) return read(owner, field);
+    private LayoutTree tree;
+
+    // Cache only members, never a host or a live layout. R8 can rename every node in the tree.
+    private final class LayoutTree {
+        final Class<?> type, modifier;
+        final Field[] path;
+        final Method config, placed;
+        final List<Method> lists = new ArrayList<>();
+        Method children, box;
+        Field coordinator, semanticsConfig;
+
+        LayoutTree(Object semantics, Object layout, Field[] path) {
+            this.path = path;
+            type = layout.getClass();
+            modifier = modifierType(semantics);
+            children = Bridge.findMethod(type, "getChildren$androidx_compose_ui_ui");
+            if (children == null) children = Bridge.findMethod(type, "getChildrenInfo");
+            config = Bridge.findMethod(type, "getSemanticsConfiguration");
+            placed = Bridge.findMethod(type, "isPlaced");
+            if (config == null) for (Field f : fields(type)) {
+                if (Iterable.class.isAssignableFrom(f.getType()) && hasField(semantics.getClass(), f.getType()))
+                    semanticsConfig = f;
+            }
+            if (children == null) for (Method m : type.getDeclaredMethods()) {
+                if (!Modifier.isStatic(m.getModifiers()) && m.getParameterCount() == 0
+                        && List.class.isAssignableFrom(m.getReturnType())) lists.add(m);
+            }
+            // NodeChain.outerCoordinator shares its type with Modifier.Node.coordinator.
+            // LayoutCoordinates.localBoundingBoxOf(other, clipBounds) accounts for nested transforms.
+            for (Field f : fields(path[1].getType())) {
+                Class<?> c = f.getType();
+                if (!f.getName().equals("outerCoordinator") && (c.getClassLoader() != loader
+                        || !hasField(modifier, c) || !hasField(c, type))) continue;
+                for (Method m : c.getMethods()) {
+                    if (m.getParameterCount() != 2 || m.getReturnType().isPrimitive() || Modifier.isStatic(m.getModifiers())) continue;
+                    Class<?>[] args = m.getParameterTypes();
+                    if (args[0].isInterface() && args[0].isAssignableFrom(c) && args[1] == boolean.class) {
+                        coordinator = f;
+                        box = m;
+                        return;
+                    }
+                }
+            }
         }
-        return null;
+
+        List<?> children(Object layout) throws ReflectiveOperationException {
+            if (children != null) return (List<?>) children.invoke(layout);
+            // LayoutNode also returns lists of measurables. Require a child with a link back to this parent.
+            for (Method m : lists) {
+                List<?> items;
+                try { items = (List<?>) m.invoke(layout); } catch (ReflectiveOperationException ignored) { continue; }
+                if (items == null || items.isEmpty() || !type.isInstance(items.get(0))) continue;
+                for (Field f : fields(type)) if (f.getType() == type && read(items.get(0), f) == layout) {
+                    children = m;
+                    return items;
+                }
+            }
+            return Collections.emptyList();
+        }
     }
 
-    // Decorative icons have no semantics node. Stay within this control, stopping at
-    // the next semantics boundary so an adjacent label keeps its own text target.
-    synchronized void childVectors(Object semantics, View host, Rect bounds, String key, List<Bridge.ComposeImage> out) {
+    // Stay within this control: labels and other semantic children are visited separately by Bridge.
+    synchronized void childImages(Object semantics, View host, int[] origin, Rect bounds, String key, List<Bridge.ComposeImage> out) {
         Field[] path = plan(semantics.getClass(), "modifiers");
         if (path == null || path.length != 3) return;
         Object layout = read(semantics, path[0]);
-        if (layout == null || !layout.getClass().getName().equals("androidx.compose.ui.node.LayoutNode")) return;
+        if (layout == null) return;
+        if (tree == null || tree.path != path) tree = new LayoutTree(semantics, layout, path);
+        if (tree.box == null || (tree.config == null && tree.semanticsConfig == null)) return;
         try {
-            Method children = Bridge.findMethod(layout.getClass(), "getChildren$androidx_compose_ui_ui");
-            if (children == null) children = Bridge.findMethod(layout.getClass(), "getChildrenInfo");
-            if (children != null) childVectors(layout, children, path, modifierType(semantics), host, bounds, key, out, 0, new int[]{24});
+            Method getter = Bridge.findMethod(host.getClass(), "getRoot");
+            Object root = getter == null ? null : getter.invoke(host);
+            if (root == null) for (Field f : fields(host.getClass())) {
+                if (f.getType() == tree.type) { root = read(host, f); break; }
+            }
+            Object coords = read(root, path[1], tree.coordinator);
+            if (coords != null) childImages(layout, coords, host, origin, bounds, key, out, 0, new int[]{64});
         } catch (ReflectiveOperationException ignored) { }
     }
 
-    private void childVectors(Object layout, Method children, Field[] path, Class<?> modifier, View host,
-                              Rect bounds, String key, List<Bridge.ComposeImage> out, int depth, int[] budget)
-            throws ReflectiveOperationException {
-        if (depth >= 4) return;
-        Object items = children.invoke(layout);
-        if (!(items instanceof List)) return;
+    private void childImages(Object layout, Object root, View host, int[] origin, Rect bounds, String key,
+                             List<Bridge.ComposeImage> out, int depth, int[] budget) throws ReflectiveOperationException {
+        if (depth >= 8) return;
         int index = 0;
-        for (Object child : (List<?>) items) {
+        for (Object child : tree.children(layout)) {
             if (--budget[0] < 0) return;
             String id = key + "." + index++;
-            if (!layout.getClass().isInstance(child)) continue;
-            Method config = Bridge.findMethod(child.getClass(), "getSemanticsConfiguration");
-            if (config != null && config.invoke(child) != null) continue;
-            Method placed = Bridge.findMethod(child.getClass(), "isPlaced");
-            if (placed != null && Boolean.FALSE.equals(placed.invoke(child))) continue;
-            Object head = read(child, path[1], path[2]);
-            if (!modifier.isInstance(head)) continue;
+            if (!tree.type.isInstance(child)) continue;
+            if ((tree.config != null ? tree.config.invoke(child) : read(child, tree.semanticsConfig)) != null) continue;
+            if (tree.placed != null && Boolean.FALSE.equals(tree.placed.invoke(child))) continue;
+            Object chain = read(child, tree.path[1]);
+            Object head = read(chain, tree.path[2]);
+            if (!tree.modifier.isInstance(head)) continue;
             PainterHit hit = new PainterHit();
-            Uri source = painterSource(head, modifier, host, true, hit);
-            if (!hit.painter) {
-                childVectors(child, children, path, modifier, host, bounds, id, out, depth + 1, budget);
+            Uri source = painterSource(head, tree.modifier, host, hit);
+            if (source == null && !hit.painter) {
+                childImages(child, root, host, origin, bounds, id, out, depth + 1, budget);
                 continue;
             }
-            Object coords = named(read(child, path[1]), "outerCoordinator");
+            Object coords = read(chain, tree.coordinator);
             if (coords == null) continue;
             Method transparent = Bridge.findMethod(coords.getClass(), "isTransparent");
             if (transparent != null && Boolean.TRUE.equals(transparent.invoke(coords))) continue;
-            Method screen = coords.getClass().getMethod("localToScreen-MK-Hz9U", long.class);
-            long size = (Long) coords.getClass().getMethod("getSize-YbymL2g").invoke(coords);
-            long end = ((long) Float.floatToIntBits((int) (size >> 32)) << 32) | (Float.floatToIntBits((int) size) & 0xffffffffL);
-            long a = (Long) screen.invoke(coords, 0L), b = (Long) screen.invoke(coords, end);
-            Rect rect = new Rect(Math.round(Float.intBitsToFloat((int) (a >> 32))), Math.round(Float.intBitsToFloat((int) a)),
-                    Math.round(Float.intBitsToFloat((int) (b >> 32))), Math.round(Float.intBitsToFloat((int) b)));
-            if (!rect.isEmpty() && rect.intersect(bounds)) out.add(new Bridge.ComposeImage(id, rect, source, hit.bitmap, hit.vector));
+            Rect rect;
+            try { rect = Bridge.toRectFromFourBox(tree.box.invoke(root, coords, true)); }
+            catch (ReflectiveOperationException detached) { continue; }
+            if (rect == null || rect.isEmpty()) continue;
+            rect.offset(origin[0], origin[1]);
+            if (rect.intersect(bounds)) out.add(new Bridge.ComposeImage(id, rect, source, hit.bitmap, hit.vector));
         }
     }
 
-    private Uri painterSource(Object head, Class<?> modifier, View host, boolean vectorOnly, PainterHit hit) {
+    private Uri painterSource(Object head, Class<?> modifier, View host, PainterHit hit) {
         Field[] links = plan(modifier, "links");
         if (links == null) {
             List<Field> found = new ArrayList<>();
@@ -341,23 +395,22 @@ final class XComposeAdapter {
             if (seen.put(current, Boolean.TRUE) != null) continue;
             List<Field> images = painterFields(current.getClass());
             if (!images.isEmpty() && !transparent(current)) {
-                Uri source = vectorOnly ? null : url(read(current, plan(current.getClass(), "source")));
+                Uri source = url(read(current, plan(current.getClass(), "source")));
                 if (source != null) return source;
                 for (Field image : images) {
                     Object boundPainter = read(current, image);
                     if (boundPainter == null) continue;
-                    if (boundPainter.getClass().getName().equals("androidx.compose.ui.graphics.vector.VectorPainter")) {
-                        hit.painter = true;
-                        Uri vector = vectorSource(host, boundPainter, hit);
-                        if (vector != null) return vector;
-                        continue;
-                    }
-                    if (vectorOnly) continue;
-                    if (boundPainter.getClass().getName().equals("androidx.compose.ui.graphics.painter.BitmapPainter")) {
+                    String name = boundPainter.getClass().getName();
+                    if (name.equals("androidx.compose.ui.graphics.painter.BitmapPainter")) {
                         hit.painter = true;
                         hit.bitmap = imageBitmap(boundPainter);
                         continue;
                     }
+                    boolean named = name.equals("androidx.compose.ui.graphics.vector.VectorPainter");
+                    Uri vector = vectorSource(host, boundPainter, named, hit);
+                    if (vector != null) return vector;
+                    if (hit.vector != null) return null;
+                    if (named) continue;
                     for (Field input : fields(boundPainter.getClass())) {
                         Class<?> inputType = input.getType();
                         if (inputType.getClassLoader() != loader || inputType.isInterface()
@@ -410,10 +463,12 @@ final class XComposeAdapter {
 
     // VectorPainter -> VectorComponent -> drawCacheProvider -> ImageVector. Match by
     // identity in this ComposeView's cache, not by icon name, dimensions or colour.
-    private Uri vectorSource(View host, Object painter, PainterHit hit) {
+    private Uri vectorSource(View host, Object painter, boolean named, PainterHit hit) {
+        if (named) hit.painter = true;
         for (Field component : fields(painter.getClass())) {
             Class<?> type = component.getType();
             if (type.getClassLoader() != loader || !hasField(type, String.class) || !hasField(type, long.class)) continue;
+            boolean matched = named;
             for (Field provider : fields(type)) {
                 Class<?> providerType = provider.getType();
                 if (providerType.getClassLoader() != loader || fields(providerType).size() != 3) continue;
@@ -421,14 +476,18 @@ final class XComposeAdapter {
                     Class<?> v = vector.getType();
                     if (v.getClassLoader() != loader || !hasField(v, String.class) || !hasField(v, float.class)
                             || !hasField(v, long.class) || !hasField(v, int.class)) continue;
+                    boolean supported = ComposeVector.matches(v);
+                    if (!named && !supported) continue;
+                    matched = true;
+                    hit.painter = true;
                     Object image = read(painter, component, provider, vector);
-                    if (image != null) {
-                        Uri source = vectorResource(host, image);
-                        if (source != null) return source;
-                        if (v.getName().equals("androidx.compose.ui.graphics.vector.ImageVector")) hit.vector = image;
-                    }
+                    if (image == null) continue;
+                    Uri source = vectorResource(host, image);
+                    if (source != null) return source;
+                    if (supported) hit.vector = image;
                 }
             }
+            if (!matched) continue;
             // A programmatic vector may only retain its DrawCache, not a resource ID.
             for (Field cache : fields(type)) {
                 Class<?> c = cache.getType();

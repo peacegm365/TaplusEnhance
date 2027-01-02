@@ -65,7 +65,7 @@ mkdir -p "$MODPATH/log" || fail_install 3 '无法创建安装日志目录。'
     fi
 } > "$prepare_log" || fail_install 3 '无法写入安装日志。'
 [ -x /system/bin/sh ] || fail_install 22 '无法启动组件准备环境：缺少 Android 系统 Shell。'
-for file in files/runtime.tar.gz files/tools/apktool.jar files/tools/media.dex files/prepare.sh files/tools/status-check.sh uninstall.sh post-fs-data.sh files/tools/repair.sh files/tools/check_interface.py files/tools/patch_factory.py files/tools/patch_client.py files/tools/merge_framework.py files/tools/mount-ns.sh files/tools/stage-client.sh files/tools/reload.sh; do
+for file in files/runtime.tar.gz files/tools/apktool.jar files/tools/media.dex files/prepare.sh files/tools/status-check.sh uninstall.sh post-fs-data.sh emulated-soft-reboot.sh files/tools/repair.sh files/tools/check_interface.py files/tools/patch_factory.py files/tools/patch_client.py files/tools/merge_framework.py files/tools/mount-ns.sh files/tools/stage-client.sh files/tools/reload.sh; do
     [ -f "$MODPATH/$file" ] || fail_install 2 "安装包不完整：缺少 $file。"
 done
 
@@ -127,10 +127,11 @@ rm -rf "$MODPATH/files/patch-work"
 
 # Register the per-boot effectiveness check outside module service hooks.
 status_dir=/data/adb/service.d
-status_tmp="$status_dir/.taplus-aes-status.sh.$$"
-mkdir -p "$status_dir" || fail_install 3 '无法创建开机状态检查目录。'
-cp "$MODPATH/files/tools/status-check.sh" "$status_tmp" || fail_install 3 '无法安装开机状态检查脚本。'
-chmod 0755 "$status_tmp" && mv -f "$status_tmp" "$status_dir/taplus-aes-status.sh" || fail_install 3 '无法启用开机状态检查脚本。'
+if [ -d "$status_dir" ]; then
+    status_tmp="$status_dir/.taplus-aes-status.sh.$$"
+    cp "$MODPATH/files/tools/status-check.sh" "$status_tmp" || fail_install 3 '无法安装开机状态检查脚本。'
+    chmod 0755 "$status_tmp" && mv -f "$status_tmp" "$status_dir/taplus-aes-status.sh" || fail_install 3 '无法启用开机状态检查脚本。'
+fi
 
 chmod 0755 "$MODPATH/files/tools/reload.sh" || fail_install 3 '无法设置热重载脚本权限。'
 if [ "$mount_mode" = manager ]; then
@@ -147,6 +148,13 @@ if [ "$MODPATH" != "$active" ]; then
             ui_print "无法保留历史日志：$name"
         fi
     done
+fi
+# KSU 先执行当前模块的软重启脚本，再启用待更新目录。首次升级需补给旧版。
+hook=emulated-soft-reboot.sh
+if [ "${manager%% *}" = KernelSU ] && [ "$MODPATH" = /data/adb/modules_update/taplus_modules ] &&
+   [ -f "$active/files/mount.mode" ] && [ ! -e "$active/$hook" ]; then
+    cp "$MODPATH/$hook" "$active/.$hook.$$" && mv "$active/.$hook.$$" "$active/$hook" ||
+        fail_install 3 '无法为旧版附加模块安装软重启清理脚本。'
 fi
 . "$MODPATH/files/tools/mount-ns.sh"
 if [ "$MODPATH" = "/data/adb/modules_update/taplus_modules" ] &&

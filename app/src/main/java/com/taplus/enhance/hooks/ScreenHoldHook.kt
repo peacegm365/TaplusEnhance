@@ -140,7 +140,13 @@ internal object ScreenHoldHook {
                             .putExtra("target", hold.target.app).putExtra("at", SystemClock.uptimeMillis())
                             .putExtra("x", hold.x).putExtra("y", hold.y)
                         if (hold.mouse) intent.putExtra(MOUSE, true)
-                        if (hold.tap) intent.putExtra(TAP, true)
+                        if (hold.tap) {
+                            intent.putExtra(TAP, true)
+                            val owner = record.get(hold.target.window)
+                            val launch = owner.fieldDeep("intent")?.get(owner) as? Intent
+                            launch?.component?.takeIf { it.packageName == hold.target.app.packageName && it != hold.target.app }
+                                ?.let { intent.putExtra(BackTapHook.BALL_ALIAS, it) }
+                        }
                         if (drag != null) intent.putExtra(DragPointer.EXTRA, drag.connection)
                         else intent.putExtra("downTime", hold.down)
                         hold.second?.let { intent.putExtra("x2", it.x).putExtra("y2", it.y) }

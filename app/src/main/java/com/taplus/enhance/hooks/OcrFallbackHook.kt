@@ -110,7 +110,7 @@ object OcrFallbackHook {
 
     private val ocrWorker = HostWorkers.Worker()
     private val forceFrameWorker = HostWorkers.Worker()
-    private data class Selection(val text: String?, val rect: Rect)
+    private data class Selection(val text: String?, val rect: Rect, val web: Boolean = false)
     private class Fallback(val pick: Any, val target: ComponentName, val points: List<PointF>) {
         // Produced and consumed on the same serial worker.
         var hit: CaptureRequest.Hit? = null
@@ -119,6 +119,11 @@ object OcrFallbackHook {
     private var originalWindow: Any? = null
     internal fun isOriginal(window: Any) = originalWindow === window
     private var ready: Pair<Any, Selection>? = null // Main thread only
+    internal fun stageWebSelection(window: Any, text: String?, bounds: Rect) {
+        originalWindow = if (text != null) window else null
+        stageSelection(window, Selection(text, bounds, web = true))
+    }
+
     private fun stageSelection(window: Any, selection: Selection) {
         // The host reads mPickedRect in its posted showMainFloat runnable. Set it
         // before expansion, even when the host skips the service's show hook.
@@ -550,6 +555,7 @@ object OcrFallbackHook {
                             if ((forced || semantic == null) && !screenFallbackEnabled(ctx)) return@runCatching
                             if (catcherResult.get(null) !== pick || topActivity.invoke(null, ctx) != top ||
                                 mainFloat.get(self) !== imageWindow || finished.getBoolean(null)) return@runCatching
+                            if (ready?.let { it.first === imageWindow && it.second.web } == true) return@runCatching
                             if (semantic != null && (!(content.get(null) as? CharSequence).isNullOrBlank() ||
                                 pick.pickBundle("image_pick", "image_pick_mode")?.hasImage() == true)) return@runCatching
                             if (selection != null) {
@@ -674,6 +680,7 @@ object OcrFallbackHook {
                         pick.pickBundle("text_pick", "pick_mode") ?: primary
                     } else primary
                 }.getOrNull() ?: Bundle()
+                if (bundle.getBoolean(MediaCaptureHook.WEB_PREVIEW)) return@intercept chain.proceed()
                 val fallback = prepared?.takeIf { it.pick === pick && method == startImage }
                     ?: runCatching { begin(self, pick, bundle) }.getOrNull()
                 val result = chain.proceed()

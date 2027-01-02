@@ -1499,7 +1499,7 @@ public final class Bridge {
         return kind;
     }
 
-    private static boolean isWebViewLike(View view) {
+    public static boolean isWebViewLike(View view) {
         return viewKind(view) == VIEW_KIND_WEBVIEW;
     }
 
@@ -1713,13 +1713,14 @@ public final class Bridge {
                             + "touchElement=inner;}catch(ie){break;}}"
                             + "if(!touchElement)return null;"
                             + "var sel='';try{sel=(doc.getSelection?doc.getSelection().toString():(window.getSelection?window.getSelection().toString():'')).trim();}catch(se){}"
-                            + "var imgSrc=touchElement.currentSrc||touchElement.src||(touchElement.getAttribute&&(touchElement.getAttribute('data-src')||touchElement.getAttribute('data-original')||touchElement.getAttribute('src')))||'';"
+                            + WEB_IMAGE_SOURCE
+                            + "var imgSrc=imageSource(touchElement);"
                             + "if(!imgSrc&&touchElement.querySelectorAll){"
                             + "var imgs=touchElement.querySelectorAll('img');"
                             + "for(var k=0;k<imgs.length;k++){"
                             + "var r=imgs[k].getBoundingClientRect();"
                             + "if(x>=r.left-4&&x<=r.right+4&&y>=r.top-4&&y<=r.bottom+4&&r.width>=24&&r.height>=24){"
-                            + "var cand=imgs[k].currentSrc||imgs[k].src||(imgs[k].getAttribute&&(imgs[k].getAttribute('data-src')||imgs[k].getAttribute('data-original')))||'';"
+                            + "var cand=imageSource(imgs[k]);"
                             + "if(cand){imgSrc=cand;touchElement=imgs[k];break;}}}}"
                             + "var tag=(touchElement.tagName||'').toUpperCase();"
                             + "var rawText='';"
@@ -1749,38 +1750,37 @@ public final class Bridge {
                             + "})()",
                     cssX, cssY);
 
-            if (webView instanceof WebView) {
-                ((WebView) webView).evaluateJavascript(js, new ValueCallback<String>() {
-                    @Override
-                    public void onReceiveValue(String value) {
-                        handleWebResult(webView, cache, value, cssX, cssY, allowImageDownload);
-                    }
-                });
-            } else {
-                Method evalMethod = findWebEvaluateMethod(webView.getClass());
-                if (evalMethod != null) {
-                    Class<?> callbackType = evalMethod.getParameterTypes()[1];
-                    Object proxy = Proxy.newProxyInstance(
-                            callbackType.getClassLoader(),
-                            new Class<?>[]{callbackType},
-                            (proxyObject, proxyMethod, args) -> {
-                                if ("onReceiveValue".equals(proxyMethod.getName())
-                                        && args != null && args.length > 0) {
-                                    handleWebResult(webView, cache,
-                                            args[0] == null ? null : String.valueOf(args[0]),
-                                            cssX, cssY, allowImageDownload);
-                                }
-                                return null;
-                            });
-                    evalMethod.invoke(webView, js, proxy);
-                } else {
-                    cache.inFlight = false;
-                }
-            }
+            evaluateWeb(webView, js, value -> handleWebResult(webView, cache, value, cssX, cssY, allowImageDownload));
         } catch (Throwable throwable) {
             Log.d(TAG, "prefetchWebView failed: " + throwable);
         }
     }
+
+    public static void evaluateWeb(View view, String js, ValueCallback<String> callback) throws ReflectiveOperationException {
+        if (view instanceof WebView) {
+            ((WebView) view).evaluateJavascript(js, callback);
+            return;
+        }
+        Method method = findWebEvaluateMethod(view.getClass());
+        if (method == null) {
+            callback.onReceiveValue(null);
+            return;
+        }
+        Class<?> type = method.getParameterTypes()[1];
+        Object proxy = Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, (obj, call, args) -> {
+            if ("onReceiveValue".equals(call.getName()) && args != null && args.length > 0)
+                callback.onReceiveValue(args[0] == null ? null : args[0].toString());
+            return null;
+        });
+        method.invoke(view, js, proxy);
+    }
+
+    public static final String WEB_IMAGE_SOURCE =
+            "function imageSource(el){if(el.tagName==='IMG'){"
+            + "const src=el.currentSrc||el.src,lazy=el.getAttribute('data-original')||el.getAttribute('data-src');"
+            + "if(lazy&&(!src||el.naturalWidth<=1)){try{return new URL(lazy,el.baseURI).href}catch(e){}}return src;}"
+            + "const bg=getComputedStyle(el).backgroundImage;"
+            + "return bg.startsWith('url(\"')&&bg.endsWith('\")')&&!bg.includes('\"),')?bg.slice(5,-2):'';}";
 
     private static String optCleanJsonString(JSONArray array, int index) {
         if (array == null || index < 0 || index >= array.length() || array.isNull(index)) {
@@ -7136,9 +7136,8 @@ public final class Bridge {
                 XComposeAdapter.PainterHit hit = new XComposeAdapter.PainterHit();
                 if (images != null) try {
                     source = adapter.imageSource(node, host, hit);
-                    if (source == null && !hit.painter && Math.min(bounds.width(), bounds.height())
-                            <= 128 * host.getResources().getDisplayMetrics().density) {
-                        adapter.childVectors(node, host, bounds, "c." + id, images);
+                    if (source == null && !hit.painter) {
+                        adapter.childImages(node, host, origin, bounds, "c." + id, images);
                     }
                 } catch (RuntimeException | LinkageError ignored) { }
                 boolean[] imageRole = {imageClass || hit.painter};

@@ -5,10 +5,27 @@ export PATH=/system/bin:/system/xbin
 umask 077
 . "$MODDIR/files/tools/mount-ns.sh"
 mode=${1:-}
+prop="$MODDIR/module.prop"
+status_prop="$MODDIR/files/status.prop"
+
+# sed -i 不能替换挂载点。只卸下本模块的显示副本，渠道变更写回原文件。
+refresh_prop() {
+    if [ -f "$status_prop" ] && in_mount_ns 1 test "$prop" -ef "$status_prop"; then
+        in_mount_ns 1 umount "$prop" || return 1
+        [ -n "$display_status" ] || display_status=$(sed -n 's/^description=.* 挂载状态：//p' "$status_prop")
+    fi
+    if [ -n "$1" ]; then
+        sed -i "s|^updateJson=.*|updateJson=$1|" "$prop" || return 1
+    fi
+    if [ ! -d /data/adb/service.d ] && [ -n "$display_status" ]; then
+        sed "/^description=/s/$/ 挂载状态：$display_status/" "$prop" > "$status_prop" &&
+            chmod 0644 "$status_prop" &&
+            in_mount_ns 1 mount -o bind "$status_prop" "$prop"
+    fi
+}
 
 sync_update_channel() {
-    local prop base feed current
-    prop="$MODDIR/module.prop"
+    local base feed current
     base='https://gitlab.com/FengGuan/TaplusEnhance/-/raw/main'
     current=$(sed -n 's/^updateJson=//p' "$prop") || return
     case "$current" in
@@ -20,7 +37,7 @@ sync_update_channel() {
         false|null) feed=update.json ;;
         *) return 1 ;;
     esac
-    [ "$current" = "$base/$feed" ] || sed -i "s|^updateJson=.*|updateJson=$base/$feed|" "$prop"
+    [ "$current" = "$base/$feed" ] || refresh_prop "$base/$feed"
 }
 
 if [ "$mode" = --channel ]; then
@@ -97,15 +114,14 @@ if [ -f "$MODDIR/files/framework.repair" ]; then
     fi
 fi
 
-# The packaged description is status-free. KernelSU's temporary description
-# override is cleared on reboot. Status detection itself is run from service.d;
-# do not bind-mount a generated module.prop for display on other managers.
-if [ -f "$MODDIR/module.prop" ]; then
+if [ -f "$prop" ]; then
     display_status='❌未挂载'
     [ "$status" != 已挂载 ] || display_status='✅已挂载。'
-    base_description=$(sed -n 's/^description=//p' "$MODDIR/module.prop" | head -n 1 | sed 's/ 挂载状态：.*$//')
-    display_description="$base_description 挂载状态：$display_status"
-    if [ -x /data/adb/ksud ]; then
+    if [ ! -d /data/adb/service.d ]; then
+        refresh_prop || printf '%s\n' '无法挂载模块状态描述' >> "$MODDIR/log/patch.log"
+    elif [ -x /data/adb/ksud ]; then
+        base_description=$(sed -n 's/^description=//p' "$prop" | head -n 1 | sed 's/ 挂载状态：.*$//')
+        display_description="$base_description 挂载状态：$display_status"
         KSU_MODULE=taplus_modules /data/adb/ksud module config set --temp override.description "$display_description" >/dev/null 2>&1 || :
     fi
 fi
@@ -124,30 +140,22 @@ fi
     for pid in $(pidof com.miui.contentextension 2>/dev/null); do log_mount_view 传送门 "$pid"; done
 } >> "$MODDIR/log/patch.log"
 
-# The patched client runs under app UIDs. Collect only its diagnostic tags from logd here.
-if [ -f "$MODDIR/files/media-log.pid" ]; then
-    previous=$(cat "$MODDIR/files/media-log.pid")
-    case "$previous" in
-        ''|*[!0-9]*) ;;
-        *) if [ "/proc/$previous/exe" -ef /system/bin/logcat ] &&
-               [ "/proc/$previous/cwd" -ef "$MODDIR/log" ]; then
-               kill "$previous" 2>/dev/null || :
-           fi ;;
+# 热更新会移走整个旧目录，不能依赖新目录里的 PID 文件。只回收本模块的日志管道。
+for reader in $(pidof logcat 2>/dev/null); do
+    [ "/proc/$reader/exe" -ef /system/bin/logcat ] || continue
+    case "$(readlink "/proc/$reader/fd/2" 2>/dev/null)" in
+        "$MODDIR/log/patch.log"*|/data/adb/ksu/hot_install_trash/taplus_modules.*/log/patch.log*|/data/adb/.taplus-previous.*/module/log/patch.log*)
+            grep -aFq 'TaplusPickedMedia:I' "/proc/$reader/cmdline" 2>/dev/null && kill "$reader" 2>/dev/null ;;
     esac
-fi
+done
 
 # Keep both the loader/handshake diagnostics and the media events in the rolling log.
 # logcat -f buffers writes on HyperOS. Stream stdout instead.
 (
     cd "$MODDIR/log" || exit 1
     if [ "$mode" = --reload ]; then set -- -T 1; else set --; fi
-    {
-        /system/bin/logcat -b main -v threadtime "$@" \
-            TaplusPickedMedia:I TaplusMediaRoute:I TaplusInjector:W TaplusUpdateChannel:I '*:S' </dev/null 2>>patch.log &
-        reader=$!
-        printf '%s\n' "$reader" > "$MODDIR/files/media-log.pid"
-        wait "$reader"
-    } | (
+    /system/bin/logcat -b main -v threadtime "$@" \
+        TaplusPickedMedia:I TaplusMediaRoute:I TaplusInjector:W TaplusUpdateChannel:I '*:S' </dev/null 2>>patch.log | (
         export LC_ALL=C
         # 开机时 SettingsProvider 可能晚于模块服务就绪。
         attempts=0
@@ -159,6 +167,7 @@ fi
         if [ -f media.log ]; then
             size=$(wc -c < media.log)
         fi
+        exec 3>>media.log
         while IFS= read -r line; do
             # 日志只负责唤醒，渠道由系统设置决定，不读取日志中的地址。
             case "$line" in
@@ -172,9 +181,10 @@ fi
                     fi
                 done
                 mv -f media.log media.log.1 || exit 1
+                exec 3>>media.log
                 size=0
             fi
-            printf '%s\n' "$line" >> media.log || exit 1
+            printf '%s\n' "$line" >&3 || exit 1
             size=$((size + bytes))
         done
     )

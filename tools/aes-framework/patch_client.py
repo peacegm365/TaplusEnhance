@@ -141,12 +141,26 @@ def patch(root, suppress_app_hold=False):
     patch_hold(root, listener, listener_type, press[1], legacy, suppress_app_hold)
     end = text.index('.end method', press.end())
     text = text[:press.end()] + patch_press_roots(text[press.end():end], 1) + text[end:]
+    # Per interceptor: 0 before the first event, 1 enabled, -1 disabled. Refresh on every DOWN.
+    text = replace_once(text, '# instance fields', '# instance fields\n.field private taplusHoldState:I')
     start = body.index('\n', body.index('    .locals ')) + 1
     body = body[:start] + f'''
+    if-eqz p1, :taplus_native_hold_enabled
+    invoke-virtual {{p1}}, Landroid/view/MotionEvent;->getActionMasked()I
+    move-result v0
+    if-eqz v0, :taplus_read_hold
+    iget v0, p0, {INTERCEPTOR}->taplusHoldState:I
+    if-nez v0, :taplus_check_hold
+    :taplus_read_hold
     iget-object v0, p0, {activity}
     invoke-static {{v0}}, Lcom/taplus/inject/PickedMedia;->nativeHoldEnabled(Landroid/content/Context;)Z
     move-result v0
-    if-nez v0, :taplus_native_hold_enabled
+    if-nez v0, :taplus_store_hold
+    const/4 v0, -0x1
+    :taplus_store_hold
+    iput v0, p0, {INTERCEPTOR}->taplusHoldState:I
+    :taplus_check_hold
+    if-gtz v0, :taplus_native_hold_enabled
     const/4 v0, 0x0
     return v0
     :taplus_native_hold_enabled
@@ -198,7 +212,7 @@ def patch(root, suppress_app_hold=False):
                      rf'    iget-object v2, v7, ({INTERCEPTOR}->[\w$]+:Landroid/view/View;)$', 'web view')
     edit(interceptor, web_bitmap[0], f'''    iget-object v1, v7, {activity}
     iget-object v2, v7, {web_bitmap[1]}
-    invoke-static {{v1, v2, v0, v7}}, Lcom/taplus/inject/PickedMedia;->fromView(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;Ljava/lang/Object;)V
+    invoke-static {{v1, v2, v0, v7}}, Lcom/taplus/inject/PickedMedia;->fromWebPreview(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;Ljava/lang/Object;)V
 
 ''' + web_bitmap[0])
     web = base / 'interceptor/catcher/WebViewCatcher.smali'

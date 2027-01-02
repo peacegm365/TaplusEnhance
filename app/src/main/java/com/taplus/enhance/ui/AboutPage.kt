@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -33,6 +34,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -63,6 +65,8 @@ import com.taplus.enhance.R
 import com.taplus.enhance.compose.ComposeOwners
 import com.taplus.enhance.util.L
 import com.taplus.enhance.update.UpdateMonitor
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
@@ -222,7 +226,9 @@ internal fun AboutContent(
     projectActions: @Composable () -> Unit = {},
 ) {
     val context = LocalContext.current
-    val current = remember(context) { UpdateMonitor.installedVersionCode(context) }
+    val current by produceState<Long?>(null, context) {
+        value = withContext(Dispatchers.IO) { UpdateMonitor.installedVersionCode(context) }
+    }
     val update = UpdateMonitor.release?.takeIf { UpdateMonitor.isNewer(it, current) }
     LaunchedEffect(Unit) { UpdateMonitor.check(context) }
     val listState = rememberLazyListState()
@@ -314,9 +320,14 @@ internal fun AboutContent(
                             projectActions()
                         }
                         SmallTitle(text = stringResource(R.string.about_open_source_licenses), insideMargin = titleMargin)
-                        PortalPageCard(backdrop, Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-                            openSourceLicenses.forEach { OpenSourceLicenseRow(it, onOpenUrl) }
-                        }
+                    }
+                }
+                itemsIndexed(openSourceLicenses, key = { _, entry -> entry.name }) { index, entry ->
+                    val top = if (index == 0) 16.dp else 0.dp
+                    val bottom = if (index == openSourceLicenses.lastIndex) 16.dp else 0.dp
+                    PortalPageCard(backdrop, Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                        shape = RoundedCornerShape(top, top, bottom, bottom)) {
+                        OpenSourceLicenseRow(entry, onOpenUrl)
                     }
                 }
             }

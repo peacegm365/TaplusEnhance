@@ -88,6 +88,7 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.state.ToggleableState
@@ -349,12 +350,17 @@ private fun OobeScreen(
         }
         val hidden = page == OobePage.Welcome && transition.currentState == OobePage.Welcome
         if (!hidden || prepareTerms) {
-            // Measure during the intro, but don't place or expose the terms until the arrow is tapped.
+            // Draw once behind the opaque welcome screen so glass and text are ready before the reveal.
+            var drawn by remember { mutableStateOf(false) }
             val destination = Modifier.fillMaxSize().layout { measurable, constraints ->
                 val child = measurable.measure(constraints)
-                layout(child.width, child.height) { if (!hidden) child.place(0, 0) }
+                layout(child.width, child.height) { if (!hidden || !drawn) child.place(0, 0) }
             }
-            OobeBackground(destination.oobeReveal(buttonLayer, bounds, welcome), flow) {
+            val reveal = if (hidden) Modifier.zIndex(-1f).clearAndSetSemantics {}.drawWithContent {
+                drawContent()
+                drawn = true
+            } else Modifier.oobeReveal(buttonLayer, bounds, welcome)
+            OobeBackground(destination.then(reveal), flow) {
                 if (page != OobePage.Complete || transition.currentState != OobePage.Complete) {
                     Box(Modifier.fillMaxSize().graphicsLayer { translationX = -size.width * (position - 1f).coerceIn(0f, 1f) }) {
                         OobeTermsPage(

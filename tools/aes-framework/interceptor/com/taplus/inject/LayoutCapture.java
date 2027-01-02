@@ -5,8 +5,10 @@ import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.graphics.Bitmap;
+import android.graphics.Matrix;
 import android.graphics.PointF;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.Region;
 import android.os.Build;
 import android.os.Bundle;
@@ -15,7 +17,6 @@ import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inspector.WindowInspector;
-import android.webkit.WebView;
 import android.widget.ImageView;
 import android.widget.TextView;
 import java.lang.ref.WeakReference;
@@ -70,6 +71,7 @@ final class LayoutCapture {
     // Only the layout worker reads or replaces this snapshot.
     private Intent lastLayout;
     private WeakReference<Activity> lastActivity;
+    private Map<String, WebImage> lastWebImages = java.util.Collections.emptyMap();
     private Map<String, Bridge.ComposeImage> lastComposeImages = java.util.Collections.emptyMap();
     private Map<String, DrawnContent.Part> lastDrawnImages = java.util.Collections.emptyMap();
     private static android.content.BroadcastReceiver receiver;
@@ -107,6 +109,27 @@ final class LayoutCapture {
                     View root = capture.lastRoot.get();
                     Activity owner = capture.lastActivity.get();
                     if (!PickedMedia.allowed(owner) || !PickedMedia.isPressRoot(owner.getWindow().peekDecorView(), root)) return;
+                    WebImage web = capture.lastWebImages.get(path);
+                    if (web != null) {
+                        if (!web.page.current(root)) return;
+                        if (web.direct != null) {
+                            PickedMedia.fromWebImage(app, request, web.direct);
+                        } else {
+                            CaptureDispatcher.submit(app, request, () -> {
+                                try {
+                                    Uri source = web.resolveGecko();
+                                    if (source != null) root.post(() -> {
+                                        if (pick.equals(capture.lastPick) && PickedMedia.allowed(owner) && web.page.current(root))
+                                            PickedMedia.fromWebImage(app, request, source);
+                                    });
+                                    else Log.i(TAG, request + " no unique static web image");
+                                } catch (Exception | LinkageError error) {
+                                    Log.w(TAG, request + " web source unavailable: " + error.getClass().getSimpleName());
+                                }
+                            });
+                        }
+                        return;
+                    }
                     DrawnContent.Part drawn = capture.lastDrawnImages.get(path);
                     if (drawn != null) {
                         View host = resolve(root, path.substring(0, path.lastIndexOf('.')));
@@ -143,6 +166,7 @@ final class LayoutCapture {
                     View node = resolve(root, path);
                     if (node != null && node.isShown()) {
                         Uri image = capture.lastAnchor.get() == node ? capture.lastAnchorImage : null;
+                        if (Bridge.isWebViewLike(node) && image == null) return;
                         Bundle stock = fetchStock(capture.lastInterceptor.get(), node, 2);
                         // 只要还能取到原图来源就交给捕获流程，不再要求宿主把它判成图片。
                         if (image == null && stock != null) image = PickedMedia.imageUri(stock);
@@ -216,11 +240,19 @@ final class LayoutCapture {
             String name = resumed.getComponentName().getClassName();
             if (!name.equals(target) && !target.startsWith(name + "-") && !name.startsWith(target + "-")) return;
         }
-        View decor = matched.getWindow().peekDecorView();
+        View root = pressRoot(matched, intent);
+        if (root == null) return;
+        if (resumed == null && !matched.hasWindowFocus() && !root.hasWindowFocus()
+                && !intent.getBooleanExtra("taplus_enh_intent_ball", false)) return;
+        SHORTCUT.collectLayout(context, matched, root, pick, null, null, interceptorOf(matched), freeformTransform(matched));
+    }
+
+    static View pressRoot(Activity activity, Intent intent) {
+        View decor = activity.getWindow().peekDecorView();
         View root = decor;
         if (intent.hasExtra("taplus_press_window")) {
             android.os.IBinder token = intent.getExtras().getBinder("taplus_press_window");
-            if (token == null || decor == null) return;
+            if (token == null || decor == null) return null;
             if (decor.getWindowToken() != token) {
                 root = null;
                 for (View candidate : WindowInspector.getGlobalWindowViews()) {
@@ -231,10 +263,7 @@ final class LayoutCapture {
                 }
             }
         }
-        if (!PickedMedia.isPressRoot(decor, root)) return;
-        if (resumed == null && !matched.hasWindowFocus() && !root.hasWindowFocus()
-                && !intent.getBooleanExtra("taplus_enh_intent_ball", false)) return;
-        SHORTCUT.collectLayout(context, matched, root, pick, null, null, interceptorOf(matched));
+        return PickedMedia.isPressRoot(decor, root) ? root : null;
     }
 
     /** 旧版框架会主动创建客户端，沿用进程接收器，落点校验和长按入口与新框架共用。 */
@@ -289,6 +318,7 @@ final class LayoutCapture {
         final int bottom;
         final int flags;
         final String text;
+        WebImage webImage;
 
         Node(String path, String type, int depth, int left, int top, int right, int bottom,
              int flags, String text) {
@@ -304,20 +334,39 @@ final class LayoutCapture {
         }
     }
 
+    // MIUI scales the task surface around its top-left, after View and DOM layout.
+    static Matrix freeformTransform(Activity activity) {
+        if (!activity.isInMultiWindowMode()) return null;
+        try {
+            Object info = Class.forName("miui.app.MiuiFreeFormManager")
+                    .getMethod("getFreeFormStackInfoByActivity", Activity.class).invoke(null, activity);
+            if (info == null) return null;
+            float scale = info.getClass().getField("freeFormScale").getFloat(info);
+            Rect bounds = (Rect) info.getClass().getField("bounds").get(info);
+            if (!Float.isFinite(scale) || scale <= 0 || scale == 1 || bounds == null || bounds.isEmpty()) return null;
+            Matrix transform = new Matrix();
+            transform.setScale(scale, scale, bounds.left, bounds.top);
+            return transform;
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+            return null;
+        }
+    }
+
     /** 抓树并发给传送门。 */
-    static void publish(Context context, Activity activity, View anchor, String pick, Bundle result, Uri image, Object interceptor) {
+    static void publish(Context context, Activity activity, View anchor, String pick, Bundle result, Uri image, Object interceptor, Matrix transform) {
         if (anchor == null || !anchor.isAttachedToWindow() || !enabled(context)) return;
         // Return the hit immediately. View traversal must stay on the owning UI thread.
         View root = anchor.getRootView();
         root.post(() -> {
             if (forPick(pick) != null || !PickedMedia.allowed(activity)
                     || !PickedMedia.isPressRoot(activity.getWindow().peekDecorView(), root)) return;
-            if (anchor.getRootView() == root) PRESS.collectLayout(context, activity, anchor, pick, result, image, interceptor);
-            else PRESS.collectLayout(context, activity, root, pick, null, null, interceptor);
+            if (anchor.getRootView() == root) PRESS.collectLayout(context, activity, anchor, pick, result, image, interceptor, transform);
+            else PRESS.collectLayout(context, activity, root, pick, null, null, interceptor, transform);
         });
     }
 
-    private void collectLayout(Context context, Activity activity, View anchor, String pick, Bundle result, Uri image, Object interceptor) {
+    private void collectLayout(Context context, Activity activity, View anchor, String pick, Bundle result, Uri image,
+                               Object interceptor, Matrix transform) {
         if (context == null || anchor == null || pick == null || !PickedMedia.allowed(activity)) return;
         if (!enabled(context)) {
             Log.i(TAG, pick + " layout capture disabled by settings");
@@ -337,6 +386,8 @@ final class LayoutCapture {
             List<CompletableFuture<List<Node>>> pages = new ArrayList<>();
             Map<String, DrawnContent.Part> drawnImages = new HashMap<>();
             collect(root, "0", 0, nodes, new int[] {MAX_NODES}, new Region(), anchor, composeImages, drawnImages, pages);
+            Map<String, WebImage> webImages = new java.util.concurrent.ConcurrentHashMap<>();
+            lastWebImages = webImages;
             lastDrawnImages = drawnImages;
             lastRoot = new WeakReference<>(root);
             lastAnchor = new WeakReference<>(anchor);
@@ -358,9 +409,12 @@ final class LayoutCapture {
                 if (!pick.equals(lastPick)) return;
                 for (CompletableFuture<List<Node>> page : pages) {
                     List<Node> html = page.getNow(null);
-                    if (html != null) nodes.addAll(html);
+                    for (Node node : html) {
+                        if (node.webImage != null) webImages.put(node.path, node.webImage);
+                        nodes.add(node);
+                    }
                 }
-                sendLayout(context, pick, nodes);
+                sendLayout(context, pick, nodes, transform);
             }, WORKER);
         } catch (Throwable error) {
             Log.w(TAG, "layout capture failed: " + error.getClass().getSimpleName());
@@ -392,12 +446,13 @@ final class LayoutCapture {
         if (clips && !visible) return;
         budget[0]--;
         int start = out.size();
-        if (visible && view instanceof WebView) {
+        boolean webHost = visible && view instanceof ViewGroup && Bridge.isWebViewLike(view);
+        if (webHost) {
             Region area = visibleArea(view);
-            if (area != null) pages.add(captureHtml((WebView) view, path, depth, area));
+            if (area != null) pages.add(captureHtml(view, path, depth, area));
         } else if (visible && view instanceof android.widget.FrameLayout && isGeckoView(view)) {
             Region area = visibleArea(view);
-            if (area != null) captureGecko(view, path, depth, area, out);
+            if (area != null) pages.add(captureGecko(view, path, depth, area));
             return;
         }
         if (!(view instanceof ViewGroup) && view != anchor) {
@@ -409,7 +464,7 @@ final class LayoutCapture {
         if (visible && view instanceof ViewGroup && CaptureRules.COMPOSE_DANMAKU.equals(view.getClass().getName())) {
             // Prefer live positions over duplicate Compose children, keeping semantics as a fallback.
             parts = drawnParts(view);
-        } else if (visible && view instanceof ViewGroup && !(view instanceof WebView)) {
+        } else if (visible && view instanceof ViewGroup && !webHost) {
             android.view.accessibility.AccessibilityNodeProvider flutter = CaptureRules.flutterProvider(view);
             semantic = flutter != null || CaptureRules.isComposeHost(view);
             if (semantic) {
@@ -491,28 +546,36 @@ final class LayoutCapture {
         return false;
     }
 
-    private static void captureGecko(View view, String path, int depth, Region area, List<Node> out) {
-        int start = out.size();
+    private static CompletableFuture<List<Node>> captureGecko(View view, String path, int depth, Region area) {
+        Rect r = area.getBounds();
+        Node viewport = new Node(path, "GeckoViewport", depth, r.left, r.top, r.right, r.bottom, FLAG_VIEWPORT, "");
         if (Build.VERSION.SDK_INT >= 34) {
             try {
                 AccessibilityNodeInfo root = view.createAccessibilityNodeInfo();
                 if (root != null) {
-                    if (sensitive(root)) return;
+                    if (sensitive(root)) return CompletableFuture.completedFuture(java.util.Collections.emptyList());
                     if (root.getChildCount() > 0) {
                         root.setQueryFromAppProcessEnabled(view, true);
-                        boolean restricted = collectGecko(root, path, depth, area, out, new int[]{512},
-                                android.os.SystemClock.uptimeMillis() + 40);
-                        if (restricted) return;
+                        WebImage.Page page = WebImage.Page.snapshot(view);
+                        // Query the virtual tree off the UI thread, within the shortcut's layout deadline.
+                        return CompletableFuture.supplyAsync(() -> {
+                            List<Node> nodes = new ArrayList<>();
+                            try {
+                                boolean restricted = collectGecko(root, path + ".gecko", depth, area, page, nodes, new int[]{MAX_NODES},
+                                        android.os.SystemClock.uptimeMillis() + 450);
+                                if (!restricted && nodes.isEmpty()) nodes.add(viewport);
+                            } catch (RuntimeException | LinkageError unavailable) {
+                                // Keep completed nodes, but don't OCR a partially validated page.
+                            }
+                            return nodes;
+                        }, WORKER);
                     }
                 }
             } catch (RuntimeException | LinkageError unavailable) {
                 // A detached provider must not discard the browser toolbar.
             }
-            if (out.size() > start) return;
         }
-        // Gecko does not always publish an accessibility tree. Send geometry, not a selectable control.
-        Rect r = area.getBounds();
-        out.add(new Node(path, "GeckoViewport", depth, r.left, r.top, r.right, r.bottom, FLAG_VIEWPORT, ""));
+        return CompletableFuture.completedFuture(java.util.Collections.singletonList(viewport));
     }
 
     private static boolean sensitive(AccessibilityNodeInfo node) {
@@ -520,7 +583,7 @@ final class LayoutCapture {
     }
 
     // Do not fall back to pixels for a page with protected fields.
-    private static boolean collectGecko(AccessibilityNodeInfo parent, String path, int depth, Region area,
+    private static boolean collectGecko(AccessibilityNodeInfo parent, String path, int depth, Region area, WebImage.Page page,
                                      List<Node> out, int[] budget, long deadline) {
         if (depth >= MAX_DEPTH) return false;
         boolean restricted = false;
@@ -532,53 +595,73 @@ final class LayoutCapture {
                 restricted = true;
                 continue;
             }
-            String key = path + "." + i;
-            int before = out.size();
-            boolean hidden = collectGecko(child, key, depth + 1, area, out, budget, deadline);
-            restricted |= hidden;
-            if (hidden || out.size() != before || !child.isVisibleToUser() || child.isShowingHintText()) continue;
             Rect rect = new Rect();
             child.getBoundsInScreen(rect);
+            // Don't spend the snapshot budget on earlier, scrolled-away sections of a long document.
+            if (!rect.isEmpty() && area.quickReject(rect)) continue;
+            String key = path + "." + i;
+            String type = String.valueOf(child.getClassName());
+            boolean image = "android.widget.Image".equals(type)
+                    || "android.widget.ImageView".equals(type) || "android.widget.ImageButton".equals(type);
+            // Gecko may expose the image's alt label as a text child, not just as its description.
+            if (!image && child.getChildCount() > 0) {
+                int before = out.size();
+                boolean hidden = collectGecko(child, key, depth + 1, area, page, out, budget, deadline);
+                restricted |= hidden;
+                if (hidden || out.size() != before || budget[0] <= 0 || android.os.SystemClock.uptimeMillis() >= deadline) continue;
+            }
+            if (!child.isVisibleToUser() || child.isShowingHintText() || "android.webkit.WebView".equals(type)) continue;
             Rect r = clipped(area, rect);
-            if (r == null || "android.webkit.WebView".equals(child.getClassName())) continue;
-            boolean image = "android.widget.Image".equals(child.getClassName())
-                    || "android.widget.ImageView".equals(child.getClassName());
+            if (r == null) continue;
             CharSequence value = child.getText();
             if (value == null || value.length() == 0) value = child.getContentDescription();
-            String text = image || value == null ? "" : value.toString().trim();
+            String text = value == null ? "" : value.toString().trim();
             if (!image && text.isEmpty()) continue;
-            out.add(new Node(key, image ? "HtmlImage" : "HtmlText", depth + 1, r.left, r.top, r.right, r.bottom,
-                    image ? FLAG_IMAGE : FLAG_TEXT, text));
+            Node node = new Node(key, image ? "HtmlImage" : "HtmlText", depth + 1, r.left, r.top, r.right, r.bottom,
+                    image ? FLAG_IMAGE : FLAG_TEXT, image ? "" : text);
+            if (image && page != null) {
+                String id = child.getViewIdResourceName();
+                if (!text.isEmpty() || (id != null && !id.isEmpty())) node.webImage = new WebImage(page, id, text, rect.width());
+            }
+            out.add(node);
         }
         return restricted;
     }
 
-    // Text ranges avoid duplicating a paragraph's content at every ancestor. No field values or URLs.
+    // Text ranges avoid duplicating a paragraph's content at every ancestor. Keep image URLs local to this snapshot.
     private static final String HTML_NODES = "(function(){"
             + "const v=window.visualViewport,x=v?v.offsetLeft:0,y=v?v.offsetTop:0,"
             + "w=v?v.width:innerWidth,h=v?v.height:innerHeight,out=[w];"
             + "if(!document.body||!w||!h)return out;"
+            + Bridge.WEB_IMAGE_SOURCE
             + "const walk=document.createTreeWalker(document.body,5),range=document.createRange();"
-            + "let n,count=0,chars=0;while((n=walk.nextNode())&&++count<=4096&&chars<60000){"
-            + "const img=n.nodeName==='IMG',el=img?n:n.parentElement;"
-            + "if(!el||(img?(!n.complete||!n.naturalWidth):n.nodeType!==3))continue;"
-            + "const value=img?'':n.data.trim();if(!img&&!value)continue;"
+            + "let n,count=0,chars=0,urls=0;while((n=walk.nextNode())&&++count<=4096){"
+            + "const img=n.nodeType===1,el=img?n:n.parentElement;"
+            + "if(!el||el.tagName==='IMG'&&(!el.complete||!el.naturalWidth))continue;"
+            + "const value=img?'':n.data.trim();if(!img&&(!value||chars>=60000))continue;"
             + "if(!img)range.selectNodeContents(n);"
             + "const r=(img?n:range).getBoundingClientRect(),l=Math.max(x,r.left),t=Math.max(y,r.top),"
             + "b=Math.min(y+h,r.bottom),a=Math.min(x+w,r.right);if(a<=l||b<=t)continue;"
+            + "const src=img?imageSource(el):'';if(img&&!src)continue;"
             + "if(el.isContentEditable||el.closest('input,textarea,select,script,style,noscript,[hidden]'))continue;"
-            + "if(el.checkVisibility&&!el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))continue;"
+            + "let box=el;while(box&&getComputedStyle(box).display==='contents')box=box.parentElement;"
+            + "if(!box||box.checkVisibility&&!box.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))continue;"
             + "const style=getComputedStyle(el);if(style.visibility!=='visible'||style.opacity==='0'||"
             + "(!img&&(style.webkitTextSecurity!=='none'&&style.webkitTextSecurity||style.color==='rgba(0, 0, 0, 0)')))continue;"
-            + "const top=document.elementFromPoint((l+a)/2,(t+b)/2);if(top!==el&&!el.contains(top))continue;"
+            + "const hit=(u,v)=>{const top=document.elementFromPoint(l+(a-l)*u,t+(b-t)*v);"
+            + "return top===el||el.contains(top)||(box!==el||style.pointerEvents==='none')&&top&&top.contains(el);};"
+            + "if(!hit(.5,.5)&&!hit(.2,.2)&&!hit(.8,.8)&&!hit(.2,.8)&&!hit(.8,.2))continue;"
             + "const text=value.slice(0,60000-chars);chars+=text.length;"
-            + "out.push([l-x,t-y,a-x,b-y,text]);}return out;})()";
+            + "const row=[l-x,t-y,a-x,b-y,text];"
+            + "if((src.startsWith('https://')||src.startsWith('http://'))&&src.length<=8192&&urls+src.length<=60000){row.push(src);urls+=src.length;}"
+            + "out.push(row);}return out;})()";
 
-    private static CompletableFuture<List<Node>> captureHtml(WebView web, String path, int depth, Region area) {
+    private static CompletableFuture<List<Node>> captureHtml(View web, String path, int depth, Region area) {
         CompletableFuture<List<Node>> page = new CompletableFuture<>();
         Rect frame = screenBoundsOf(web);
         try {
-            web.evaluateJavascript(HTML_NODES, value -> WORKER.execute(() -> {
+            WebImage.Page host = WebImage.Page.snapshot(web);
+            Bridge.evaluateWeb(web, HTML_NODES, value -> WORKER.execute(() -> {
                 if (page.isDone()) return;
                 List<Node> nodes = new ArrayList<>();
                 try {
@@ -596,15 +679,20 @@ final class LayoutCapture {
                         if (bounds == null) continue;
                         String text = row.getString(4);
                         boolean image = text.isEmpty();
-                        nodes.add(new Node(path + ".html" + i, image ? "HtmlImage" : "HtmlText", depth + 1,
-                                bounds.left, bounds.top, bounds.right, bounds.bottom, image ? FLAG_IMAGE : FLAG_TEXT, text));
+                        Node node = new Node(path + ".html" + i, image ? "HtmlImage" : "HtmlText", depth + 1,
+                                bounds.left, bounds.top, bounds.right, bounds.bottom, image ? FLAG_IMAGE : FLAG_TEXT, text);
+                        if (image && host != null && row.length() > 5) {
+                            WebImage source = new WebImage(host, row.getString(5));
+                            if (source.direct != null) node.webImage = source;
+                        }
+                        nodes.add(node);
                     }
                 } catch (org.json.JSONException ignored) {
                 } finally {
                     page.complete(nodes);
                 }
             }));
-        } catch (RuntimeException unavailable) {
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
             page.complete(java.util.Collections.emptyList());
         }
         return page;
@@ -759,13 +847,21 @@ final class LayoutCapture {
         return text == null || text.toString().trim().isEmpty() ? "" : text.toString();
     }
 
-    private void sendLayout(Context context, String pick, List<Node> nodes) {
+    private void sendLayout(Context context, String pick, List<Node> nodes, Matrix transform) {
         StringBuilder out = new StringBuilder(4096);
+        Rect screen = new Rect();
+        RectF mapped = new RectF();
         for (Node node : nodes) {
+            screen.set(node.left, node.top, node.right, node.bottom);
+            if (transform != null) {
+                mapped.set(screen);
+                transform.mapRect(mapped);
+                mapped.round(screen);
+            }
             out.append(node.path).append(FIELD).append(node.depth).append(FIELD)
                     .append(node.type).append(FIELD)
-                    .append(node.left).append(',').append(node.top).append(',')
-                    .append(node.right).append(',').append(node.bottom).append(FIELD)
+                    .append(screen.left).append(',').append(screen.top).append(',')
+                    .append(screen.right).append(',').append(screen.bottom).append(FIELD)
                     .append(node.flags).append(FIELD)
                     .append(node.text.replace(FIELD, ' ').replace(LINE, ' '))
                     .append(LINE);

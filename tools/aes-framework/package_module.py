@@ -50,7 +50,7 @@ def main(runtime, apktool, dex, output, version, apk_code):
     with zipfile.ZipFile(pending, 'w', zipfile.ZIP_DEFLATED) as module:
         module.writestr('module.prop', PROP.format(
             version=version, apk_code=apk_code, update_url=UPDATE_JSON_URL))
-        for script in ('customize.sh', 'service.sh', 'post-fs-data.sh', 'uninstall.sh'):
+        for script in ('customize.sh', 'service.sh', 'post-fs-data.sh', 'emulated-soft-reboot.sh', 'uninstall.sh'):
             add_script(module, src / script, script)
         add_script(module, src / 'status-check.sh', 'files/tools/status-check.sh')
         add_script(module, src / 'mount-ns.sh', 'files/tools/mount-ns.sh')

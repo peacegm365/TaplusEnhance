@@ -47,7 +47,7 @@ sed "s/return \"0\.4\.113\";/return \"$version\";/" \
     "$ROOT/TaplusEnhance-mian/app/src/main/java/com/taplus/inject/GuideAsset.java" \
     "$ROOT/TaplusEnhance-mian/app/src/main/java/com/taplus/inject/ImageFormat.java" \
     "$ROOT/TaplusEnhance-mian/app/src/main/java/com/taplus/inject/MotionPhoto.java" \
-    "$SRC"/interceptor/com/taplus/inject/{AnimatedViewRecorder,BallTouch,CaptureDispatcher,LayoutCapture,LottieRaster,PickedMedia,PressSelection}.java \
+    "$SRC"/interceptor/com/taplus/inject/{AnimatedViewRecorder,BallTouch,CaptureDispatcher,LayoutCapture,LottieRaster,PickedMedia,PressSelection,WebImage}.java \
     "$WORK/ClientHealth.java"
 "$JAVA/bin/jar" cf "$WORK/client-classes.jar" -C "$WORK/classes" com/taplus/inject -C "$WORK/classes" dev/dragshare/catcher
 "$JAVA/bin/java" -cp "$D8" com.android.tools.r8.D8 --min-api 29 --output "$WORK/dex" "$WORK/client-classes.jar"

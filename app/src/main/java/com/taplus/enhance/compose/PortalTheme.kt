@@ -13,11 +13,12 @@ import top.yukonga.miuix.kmp.theme.ThemeController
 
 /** Compose's accessibility delegate resolves state strings using IDs from the module APK. */
 internal fun Context.forModuleCompose(): Context {
-    // The framework already knows the module APK, even when the host cannot query its package.
+    // Some ROMs return a Resources object without the module's resource table.
+    fun Resources.moduleTable() = takeIf { getResourcePackageName(com.taplus.enhance.R.string.app_name) == Config.MODULE }
     val module = runCatching {
-        Runtime.api?.moduleApplicationInfo?.let { packageManager.getResourcesForApplication(it) }
+        Runtime.api?.moduleApplicationInfo?.let { packageManager.getResourcesForApplication(it).moduleTable() }
     }.getOrNull() ?: runCatching {
-        packageManager.getResourcesForApplication(Config.MODULE)
+        packageManager.getResourcesForApplication(Config.MODULE).moduleTable()
     }.getOrNull() ?: return this
     return object : ContextWrapper(this) {
         override fun getResources(): Resources = module

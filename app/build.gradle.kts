@@ -7,7 +7,7 @@ plugins {
 }
 
 // 版本基线：编译脚本读这一行来拼 AlphaN / RCN
-val moduleBaseVersion = "1.0.3"
+val moduleBaseVersion = "1.0.4"
 
 // 由 编译.sh 通过 -P 注入；本地直接 assemble 时回落到基线
 val injectedVersionCode = providers.gradleProperty("moduleVersionCode").orNull?.toIntOrNull()
@@ -62,7 +62,7 @@ android {
         applicationId = "io.github.peacegm365.TaplusEnhance"
         minSdk = 26
         targetSdk = 35
-        versionCode = injectedVersionCode ?: 8
+        versionCode = injectedVersionCode ?: 10
         versionName = injectedVersionName ?: "$moduleBaseVersion-alpha"
         // PP-OCRv5 ships an arm64-only native library; other ABIs use the system engine.
         ndk {

@@ -31,7 +31,8 @@ internal object ScreenHoldReceiver {
 
     private val invisibleChars = Regex("[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]")
 
-    private class PressCapture(val target: ComponentName, val point: PointF, val drag: CompletableFuture<Bundle?>? = null) {
+    private class PressCapture(val target: ComponentName, val point: PointF, val drag: CompletableFuture<Bundle?>? = null,
+                               val tapPick: String? = null) {
         val until = SystemClock.uptimeMillis() + 3500L
         val completed = java.util.concurrent.atomic.AtomicBoolean()
 
@@ -64,6 +65,14 @@ internal object ScreenHoldReceiver {
     private fun sameActivity(source: String?, target: String): Boolean =
         source != null && (source == target || source.startsWith("$target-") || target.startsWith("$source-"))
 
+    // The resumed proxy can initialize AES before the first touch in the app.
+    internal fun requestShortcutLayout(ctx: Context, target: ComponentName, pick: String) {
+        ctx.sendBroadcast(Intent("com.taplus.enhance.BALL_TOUCH").setPackage(target.packageName)
+            .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+            .putExtra(MediaCaptureHook.PICK_ID, pick).putExtra("activity", target.className)
+            .putExtra("taplus_card_layout", true).putExtra("at", SystemClock.uptimeMillis()))
+    }
+
     fun install(api: XposedInterface, cl: ClassLoader) {
         val service = cl.cls(ScreenHoldHook.SERVICE) ?: return
         val start = service.method("onStartCommand", Intent::class.java, INT, INT) ?: return
@@ -91,19 +100,20 @@ internal object ScreenHoldReceiver {
         val top = contextMethod("utils.Utilities", "getTopActivity") ?: return
 
         val main = Handler(Looper.getMainLooper())
-        var pendingShortcut: String? = null
         var pendingCapture: String? = null
         var captureSession: String? = null
         val pressCapture = java.util.concurrent.atomic.AtomicReference<PressCapture?>()
-        fun requestPress(ctx: Context, task: PressCapture, request: String) {
+        fun requestPress(ctx: Context, task: PressCapture, request: String, window: android.os.IBinder? = null) {
             pressCapture.set(task)
             // Keep consuming duplicate callbacks, including a late result after cancellation.
             main.postAtTime({ pressCapture.compareAndSet(task, null) }, task.until)
-            ctx.sendBroadcast(Intent("com.taplus.enhance.BALL_TOUCH").setPackage(task.target.packageName)
+            val press = Intent("com.taplus.enhance.BALL_TOUCH").setPackage(task.target.packageName)
                 .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
                 .putExtra(MediaCaptureHook.PICK_ID, request)
                 .putExtra("activity", task.target.className).putExtra("at", SystemClock.uptimeMillis())
-                .putExtra("x", task.point.x).putExtra("y", task.point.y))
+                .putExtra("x", task.point.x).putExtra("y", task.point.y)
+            if (window != null) press.putExtras(Bundle().apply { putBinder(ScreenHoldHook.WINDOW, window) })
+            ctx.sendBroadcast(press)
         }
         val addon = Config.addonAvailable()
         val lastNativeAt = java.util.concurrent.atomic.AtomicLong(-1L)
@@ -144,6 +154,10 @@ internal object ScreenHoldReceiver {
                         return@intercept null
                     }
                     if (task.completed.getAndSet(true)) return@intercept null
+                    // Plain text callbacks have no Bundle to carry the tap's layout ID.
+                    if (task.tapPick != null && (data as? Bundle)?.getString(MediaCaptureHook.PICK_ID) == null) {
+                        main.post { PopupHook.bindCardPick(pick, task.tapPick) }
+                    }
                     pendingCapture = null
                     captureSession = null
                     L.i("IntentBall", "ordinary AES result received text=${text != null} coordinate=${props.containsKey("coordinate")}")
@@ -249,7 +263,7 @@ internal object ScreenHoldReceiver {
                         .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
                         .putExtra(MediaCaptureHook.PICK_ID, request).putExtra("activity", target.className)
                         .putExtras(Bundle().apply {
-                            if (!backTap) putBinder(ScreenHoldHook.WINDOW, intent.extras?.getBinder(ScreenHoldHook.WINDOW))
+                            putBinder(ScreenHoldHook.WINDOW, intent.extras?.getBinder(ScreenHoldHook.WINDOW))
                         })
                         .putExtra("at", SystemClock.uptimeMillis()))
                 }
@@ -305,6 +319,10 @@ internal object ScreenHoldReceiver {
                     return@runCatching
                 }
                 val ball = backTap && intent.getBooleanExtra(HomeGestureHook.BALL, false)
+                val alias = if (backTap || tap) intent.getParcelableExtra(BackTapHook.BALL_ALIAS, ComponentName::class.java)
+                    ?.takeIf { it.packageName == target.packageName } else null
+                val tapWindow = if (tap) intent.extras?.getBinder(ScreenHoldHook.WINDOW)
+                    ?: return@runCatching skipped("missing tap window") else null
                 val launch: (String?, PointF?, Boolean) -> Unit = launch@{ shortcut, released, forcedOcr ->
                     if (backTap && forcedOcr) runCatching {
                         service.method("cancelTask")?.invoke(self)
@@ -320,10 +338,10 @@ internal object ScreenHoldReceiver {
                         if (!directPress || force) putBoolean(FORCE_LOCAL, true)
                         if (backTap && !ball) {
                             putBoolean(BackTapHook.PICK, true)
-                            putBoolean(BackTapHook.MANUAL_PICK, intent.getBooleanExtra(BackTapHook.MANUAL_PICK, false))
+                            putBoolean(BackTapHook.MANUAL_PICK, shortcut == null)
                             putBoolean(BackTapHook.OPEN_SELECTION, intent.getBooleanExtra(BackTapHook.OPEN_SELECTION, false))
-                            putParcelable(BackTapHook.BALL_ALIAS, intent.getParcelableExtra(BackTapHook.BALL_ALIAS, ComponentName::class.java))
                         }
+                        if (alias != null) putParcelable(BackTapHook.BALL_ALIAS, alias)
                         if (forcedOcr) putBoolean(BALL_FALLBACK, true)
                         if (shortcut != null) putString(MediaCaptureHook.PICK_ID, shortcut)
                         putParcelableArray("touch_points", listOfNotNull(released ?: first, second).toTypedArray())
@@ -354,7 +372,7 @@ internal object ScreenHoldReceiver {
                 }
                 fun pressAt(app: ComponentName, point: PointF, request: String) {
                     pendingCapture = request
-                    val task = PressCapture(app, point)
+                    val task = PressCapture(app, point, tapPick = if (tap) request else null)
                     fun fallback() {
                         if (pendingCapture != request || !task.completed.compareAndSet(false, true)) return
                         pendingCapture = null
@@ -363,16 +381,15 @@ internal object ScreenHoldReceiver {
                             if (!directPress || top.invoke(null, self) == target) launch(request, point, ball)
                         }.onFailure { L.w("ScreenHold", "capture dispatch failed: $it") }
                     }
-                    runCatching { requestPress(self, task, request) }.onFailure { fallback() }
+                    runCatching { requestPress(self, task, request, tapWindow) }.onFailure { fallback() }
                     main.postDelayed({ fallback() }, 1500L)
                 }
-                if (directPress && addon && !intent.getBooleanExtra(ScreenHoldHook.SUBWINDOW, false)) {
-                    if (lastNativeAt.get() < downTime) pressAt(target, first, java.util.UUID.randomUUID().toString())
+                if (directPress && addon && (tap || !intent.getBooleanExtra(ScreenHoldHook.SUBWINDOW, false))) {
+                    if (lastNativeAt.get() < downTime) pressAt(alias ?: target, first, java.util.UUID.randomUUID().toString())
                 } else if (ball) {
                     // AES checks Activity.getComponentName() and uses it in the callback token.
                     // Foreground checks and local OCR still use the resolved Activity.
-                    val ballTarget = intent.getParcelableExtra(BackTapHook.BALL_ALIAS, ComponentName::class.java)
-                        ?.takeIf { it.packageName == target.packageName } ?: target
+                    val ballTarget = alias ?: target
                     val request = java.util.UUID.randomUUID().toString()
                     val session = intent.getStringExtra(HomeGestureHook.SESSION)
                     captureSession = session
@@ -406,15 +423,17 @@ internal object ScreenHoldReceiver {
                     if (lastNativeAt.get() < downTime) requestLayout(request)
                 } else {
                     val request = java.util.UUID.randomUUID().toString()
-                    pendingShortcut = request
-                    val open: () -> Unit = {
-                        if (pendingShortcut == request) {
-                            pendingShortcut = null
-                            runCatching { launch(request, null, false) }.onFailure { L.w("ScreenHold", "shortcut pick unavailable: $it") }
-                        }
+                    MediaCaptureHook.awaitShortcutLayout(request, target.packageName) {
+                        val layout = MediaCaptureHook.layoutFor(request)
+                        val usable = layout != null && layout.first == target.packageName &&
+                            PopupHook.layoutNodes(layout.second).isNotEmpty()
+                        runCatching { launch(if (usable) request else null, null, false) }
+                            .onFailure { L.w("ScreenHold", "shortcut pick unavailable: $it") }
                     }
-                    MediaCaptureHook.awaitShortcutLayout(request, target.packageName, open)
-                    requestLayout(request)
+                    runCatching { requestShortcutLayout(self, alias ?: target, request) }.onFailure {
+                        MediaCaptureHook.finishShortcutLayout(request)
+                        return@runCatching
+                    }
                     // Keep the source window focused until its snapshot arrives or the bounded fallback opens.
                     main.postDelayed({ MediaCaptureHook.finishShortcutLayout(request) }, 650L)
                 }

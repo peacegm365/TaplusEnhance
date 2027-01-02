@@ -6,8 +6,6 @@ import android.graphics.PointF;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.View;
-import android.view.Window;
-import android.view.WindowManager;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -45,17 +43,28 @@ public final class BallTouch implements BiConsumer<Supplier<?>, Intent> {
                 || !activity.getPackageName().equals(intent.getPackage())) return;
         String name = activity.getComponentName().getClassName();
         if (!name.equals(target) && !target.startsWith(name + "-") && !name.startsWith(target + "-")) return;
-        Window window = activity.getWindow();
-        if (window == null || (window.getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) != 0) return;
-        View decor = window.peekDecorView();
-        if (decor == null || !decor.isAttachedToWindow() || !decor.isShown()
-                || decor.getWindowVisibility() != View.VISIBLE) return;
-        boolean accepted = press(interceptor, decor, x, y);
+        if (!PickedMedia.allowed(activity)) return;
+        boolean tap = intent.hasExtra("taplus_press_window");
+        if (tap && !ClientHealth.gestureAllowed(activity)) return;
+        View root = LayoutCapture.pressRoot(activity, intent);
+        if (root == null) return;
+        if (tap) PickedMedia.tapPick.set(pick);
+        boolean accepted;
+        try {
+            accepted = press(interceptor, root, x, y);
+        } finally {
+            if (tap) {
+                PickedMedia.tapPick.remove();
+                // A native hit posts its anchor first. publish skips the same pick on the second pass.
+                LayoutCapture.publish(activity.getApplicationContext(), activity, root, pick, null, null,
+                        interceptor, LayoutCapture.freeformTransform(activity));
+            }
+        }
         Log.i(TAG, "ball single-finger press package=" + activity.getPackageName() + " activity=" + name
                 + " accepted=" + accepted + " point=" + (int) x + "," + (int) y + " pick=" + pick);
     }
 
-    /** The Activity AES itself holds; its decor is the only View its long-press entry accepts. */
+    /** The Activity held by this AES interceptor. */
     private static Activity activityOf(Object interceptor) {
         if (interceptor == null) return null;
         for (Class<?> type = interceptor.getClass(); type != null; type = type.getSuperclass()) {

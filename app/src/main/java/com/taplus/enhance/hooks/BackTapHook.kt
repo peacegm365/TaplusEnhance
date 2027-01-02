@@ -250,10 +250,8 @@ internal object BackTapHook {
                 if (target.packageName == Config.MODULE) return false
                 intent.putExtra(OPEN_SELECTION, true)
             }
-            if (ball || manual) {
-                val info = activity.fieldDeep("info")?.get(activity) as? ActivityInfo
-                ballAlias(target, info)?.let { intent.putExtra(BALL_ALIAS, it) }
-            }
+            val info = activity.fieldDeep("info")?.get(activity) as? ActivityInfo
+            ballAlias(target, info)?.let { intent.putExtra(BALL_ALIAS, it) }
             target to (wms.field("mCurrentUserId")?.getInt(wm) ?: return false)
         }
         intent.putExtra("target", target).putExtra("at", SystemClock.uptimeMillis())

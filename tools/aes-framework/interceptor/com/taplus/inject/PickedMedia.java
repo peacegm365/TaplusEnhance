@@ -27,7 +27,9 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.VideoView;
+import java.io.BufferedOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
@@ -36,7 +38,6 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.FutureTask;
@@ -109,6 +110,19 @@ public final class PickedMedia {
         Log.i(TAG, "AES long-press selection entered");
     }
 
+    // fetchWebViewBitmap supplies a page preview, not a selected image or layout anchor hit.
+    public static void fromWebPreview(Activity activity, View view, Bundle result, Object interceptor) {
+        try {
+            if (!allowed(activity)) return;
+            result.putBoolean("taplus_web_preview", true);
+            LayoutCapture.attach(activity, interceptor);
+            LayoutCapture.publish(activity.getApplicationContext(), activity, view, mark(result), null, null,
+                    interceptor, LayoutCapture.freeformTransform(activity));
+        } catch (Exception | LinkageError e) {
+            logFailure("web preview", e);
+        }
+    }
+
     public static void fromView(Activity activity, View view, Bundle result) {
         fromView(activity, view, result, null, null);
     }
@@ -137,15 +151,23 @@ public final class PickedMedia {
             Rect bounds = result.getParcelable("taplus_compose_rect", Rect.class);
             if (bounds == null) bounds = result.getParcelable("taplus_flutter_rect", Rect.class);
             if (bounds == null) bounds = result.getParcelable("taplus_drawn_rect", Rect.class);
-            if (bounds != null && !bounds.isEmpty()) {
-                result.putParcelable("view_rect", new Rect(bounds));
-                if (screenshot != null) screenshot.putParcelable("view_rect", new Rect(bounds));
-            } else {
-                bounds = LayoutCapture.screenBoundsOf(view);
+            boolean virtual = bounds != null && !bounds.isEmpty();
+            if (!virtual) bounds = LayoutCapture.screenBoundsOf(view);
+            android.graphics.Matrix transform = LayoutCapture.freeformTransform(activity);
+            Rect screen = bounds;
+            if (transform != null) {
+                android.graphics.RectF mapped = new android.graphics.RectF(bounds);
+                transform.mapRect(mapped);
+                screen = new Rect();
+                mapped.round(screen);
             }
-            if (!bounds.isEmpty()) {
-                result.putParcelable(PICK_BOUNDS, bounds);
-                if (screenshot != null) screenshot.putParcelable(PICK_BOUNDS, bounds);
+            if (!screen.isEmpty()) {
+                if (virtual || transform != null) {
+                    result.putParcelable("view_rect", new Rect(screen));
+                    if (screenshot != null) screenshot.putParcelable("view_rect", new Rect(screen));
+                }
+                result.putParcelable(PICK_BOUNDS, screen);
+                if (screenshot != null) screenshot.putParcelable(PICK_BOUNDS, screen);
             }
             Context ctx = activity.getApplicationContext();
             Bitmap stockBitmap = result.getParcelable("viewBitmap", Bitmap.class);
@@ -158,7 +180,7 @@ public final class PickedMedia {
                     || view instanceof ImageView;
             boolean animated = isAnimatedView(view) || isAnimatedDrawable(view);
             LayoutCapture.attach(activity, interceptor);
-            LayoutCapture.publish(ctx, activity, view, pick, result, image, interceptor);
+            LayoutCapture.publish(ctx, activity, view, pick, result, image, interceptor, transform);
             if (bitmap && "com.twitter.android".equals(ctx.getPackageName())) {
                 // Snapshot the bound player on its UI thread. Never feed an MP4 to the host's synchronous image loader.
                 Uri source = local != null ? local : image;
@@ -311,18 +333,19 @@ public final class PickedMedia {
     static void fromDrawnPart(Context ctx, String pick, View host, DrawnContent.Part part,
                               Bitmap bitmap, boolean sameImage) {
         java.util.List<String> sources = new java.util.ArrayList<>();
+        Drawable animation = part.animationDrawable();
         boolean virtualImages = drawnSources(host, part.bounds, sources);
-        if (!sources.isEmpty()) notifyCapturing(ctx, pick);
+        if (animation != null || !sources.isEmpty()) notifyCapturing(ctx, pick);
         CaptureDispatcher.submit(ctx, pick, () -> {
+            File original = animation == null ? null : DrawnContent.Part.animationFile(animation);
+            if (captureDrawnAnimation(ctx, pick, original)) return;
             if (!sources.isEmpty() && captureBoundImage(ctx, host, pick, sources, false)) {
                 Log.i(TAG, pick + " drawn original captured");
                 return;
             }
             // Never substitute a recording for an original from a virtual image receiver.
-            if (!virtualImages && bitmap != null && frameCaptureEnabled(ctx)) {
-                byte[] gif = recordDrawn(ctx, pick, host, part, bitmap);
-                if (gif != null && publishAnimation(ctx, pick, null, gif)) return;
-            }
+            if (!virtualImages && bitmap != null && frameCaptureEnabled(ctx)
+                    && recordDrawn(ctx, pick, host, part, bitmap, original == null ? animation : null)) return;
             if (!sameImage || bitmap == null || !publishStockBitmap(ctx, pick, bitmap)) finishCapturing(ctx, pick);
         });
     }
@@ -439,56 +462,76 @@ public final class PickedMedia {
                 "taplus_enh_aes_sticker_frame_capture"));
     }
 
-    private static byte[] recordDrawn(Context ctx, String pick, View host, DrawnContent.Part part, Bitmap first) {
+    private static boolean captureDrawnAnimation(Context ctx, String pick, File file) {
+        if (file == null || !file.isFile() || file.length() > LIMIT || !captureSource(ctx, Uri.fromFile(file), pick)) return false;
+        Log.i(TAG, pick + " drawn animation original captured bytes=" + file.length());
+        return true;
+    }
+
+    private static boolean recordDrawn(Context ctx, String pick, View host, DrawnContent.Part part,
+                                       Bitmap first, Drawable pending) {
         Handler handler = host.getHandler();
-        if (handler == null) return null;
-        float scale = Math.min(1f, 384f / Math.max(first.getWidth(), first.getHeight()));
-        int width = Math.max(1, Math.round(first.getWidth() * scale));
-        int height = Math.max(1, Math.round(first.getHeight() * scale));
-        int[][] frames = new int[64][];
-        long[] times = new long[frames.length];
-        int count = 0, changes = 0, lastChange = 0;
-        Bitmap frame = first;
-        long start = android.os.SystemClock.uptimeMillis();
+        if (handler == null) return false;
+        Bitmap previous = first;
+        File tmp = null;
+        long start = android.os.SystemClock.uptimeMillis(), lastChange = start, now = start;
+        int changes = 0;
+        boolean full = false;
         try {
-            while (true) {
-                long elapsed = android.os.SystemClock.uptimeMillis() - start;
-                int[] pixels = frames[0];
-                if (count == 0 || frame != first) {
-                    Bitmap scaled = Bitmap.createScaledBitmap(frame, width, height, true);
-                    pixels = new int[width * height];
-                    scaled.getPixels(pixels, 0, width, 0, 0, width, height);
-                    if (scaled != frame) scaled.recycle();
+            tmp = File.createTempFile("taplus_anim_", ".gif", ctx.getCacheDir());
+            try (OutputStream out = new BufferedOutputStream(new FileOutputStream(tmp))) {
+                int width = first.getWidth(), height = first.getHeight();
+                FrameEncoder encoder = FrameEncoder.create(out, width, height);
+                // Reserve a full frame (12-bit LZW codes, palette and block headers) plus trailer.
+                long frameBudget = 2L * width * height + 1024;
+                for (int sample = 1; sample < 100 && now - start < 4000; sample++) {
+                    FutureTask<Bitmap> next = new FutureTask<>(() -> {
+                        if (!host.isAttachedToWindow()) return null;
+                        DrawnContent.Part current = part.frameIn(LayoutCapture.drawnParts(host));
+                        if (current == null) return null;
+                        return part.reusableSnapshot(current) ? first : current.bitmap();
+                    });
+                    if (!handler.postAtTime(next, now + 40)) return false;
+                    Bitmap frame = next.get(500, TimeUnit.MILLISECONDS);
+                    if (frame == null || frame.getWidth() != width || frame.getHeight() != height) return false;
+                    now = android.os.SystemClock.uptimeMillis();
+                    if (previous.sameAs(frame)) {
+                        if (frame != first) frame.recycle();
+                        if (changes == 0 && now - start >= 360) return false;
+                        continue;
+                    }
+                    if (changes == 0) notifyCapturing(ctx, pick);
+                    encoder.add(previous, (int) (now - lastChange));
+                    if (previous != first) previous.recycle();
+                    previous = frame;
+                    changes++;
+                    lastChange = now;
+                    out.flush();
+                    if (tmp.length() + frameBudget > LIMIT) {
+                        full = true;
+                        break;
+                    }
                 }
-                if (count > 0 && !Arrays.equals(frames[count - 1], pixels)) {
-                    lastChange = count;
-                    if (++changes == 1) notifyCapturing(ctx, pick);
-                }
-                frames[count] = pixels;
-                times[count++] = elapsed;
-                // A single transition can be a placeholder replaced by a still image.
-                if (changes == 0 && elapsed >= 360) return null;
-                if (count == frames.length || elapsed >= 4000) break;
-                FutureTask<Bitmap> next = new FutureTask<>(() -> {
-                    if (!host.isAttachedToWindow()) return null;
-                    DrawnContent.Part current = part.frameIn(LayoutCapture.drawnParts(host));
-                    if (current == null) return null;
-                    return part.sameImage(current) ? first : current.bitmap();
-                });
-                if (!handler.postDelayed(next, 60)) return null;
-                frame = next.get(500, TimeUnit.MILLISECONDS);
-                if (frame == null) return null;
+                // The file may have completed while its frames were being sampled.
+                if (pending != null && captureDrawnAnimation(ctx, pick, DrawnContent.Part.animationFile(pending))) return true;
+                if (changes < 2) return false;
+                long hold = now - lastChange;
+                if (!full) encoder.add(previous, hold > 500 ? 40 : (int) hold + 40);
+                encoder.finish();
             }
-            if (changes < 2) return null;
-            // A paused host repeats the final bitmap. Do not encode the pause as a multi-second delay.
-            if (times[count - 1] - times[lastChange] > 500) count = lastChange + 1;
-            return AnimatedViewRecorder.encodeFrames(Arrays.copyOf(frames, count), times, width, height);
+            Log.i(TAG, pick + " recorded gif animation " + first.getWidth() + "x" + first.getHeight()
+                    + " host=" + host.getClass().getName() + " decoder="
+                    + (pending == null ? "none" : pending.getClass().getName()) + " full=" + full + " bytes=" + tmp.length());
+            return publish(ctx, tmp, pick, "Taplus_animation", "gif", null, null);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         } catch (Exception | LinkageError error) {
             logFailure(pick + " record drawn image", error);
+        } finally {
+            if (previous != first) previous.recycle();
+            if (tmp != null) tmp.delete();
         }
-        return null;
+        return false;
     }
 
     static Bundle attachmentResult(Activity activity, View view, PointF point, PointF other, android.graphics.Region area) {
@@ -689,7 +732,7 @@ public final class PickedMedia {
         boolean found = captureViewSources(ctx, view, pick, video, image, request, bitmap, animated, stockBitmap, chatSources, motionSources);
         if (!found && animated && (isQqSticker(view) || (isFrescoView(view) && isAnimatedView(view)))
                 && frameCaptureEnabled(ctx)) {
-            found = publishAnimation(ctx, pick, view, null);
+            found = publishAnimation(ctx, pick, view);
         }
         if (!found && stockBitmap != null && !stockBitmap.isRecycled()) {
             found = publishStockBitmap(ctx, pick, stockBitmap);
@@ -1339,11 +1382,11 @@ public final class PickedMedia {
     }
 
     /** Records only the selected sticker, not the overlaid portal window. */
-    private static boolean publishAnimation(Context ctx, String pick, View view, byte[] animation) {
+    private static boolean publishAnimation(Context ctx, String pick, View view) {
         File tmp = null;
         try {
             String format = "gif";
-            if (view != null) animation = AnimatedViewRecorder.record(view, format);
+            byte[] animation = AnimatedViewRecorder.record(view, format);
             if (animation == null || animation.length < 64) return false;
             tmp = File.createTempFile("taplus_anim_", "." + format, ctx.getCacheDir());
             try (OutputStream out = new java.io.FileOutputStream(tmp)) { out.write(animation); }
@@ -1730,8 +1773,11 @@ public final class PickedMedia {
                 && (activity.getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) == 0;
     }
 
+    static final ThreadLocal<String> tapPick = new ThreadLocal<>();
+
     private static String mark(Bundle result) {
-        String pick = UUID.randomUUID().toString();
+        String pick = tapPick.get();
+        if (pick == null) pick = UUID.randomUUID().toString();
         if (result != null) result.putString(PICK_ID, pick);
         return pick;
     }
@@ -1745,14 +1791,20 @@ public final class PickedMedia {
             }
             String pick = mark(result);
             Context context = activity.getApplicationContext();
-            LayoutCapture.publish(context, activity, activity.getWindow().peekDecorView(), pick, null, null, null);
-            Log.i(TAG, pick + " selected web scheme=" + uri.getScheme());
-            CaptureDispatcher.submit(context, pick, () -> {
-                if (!captureUri(context, uri, pick, true)) Log.w(TAG, pick + " no usable web original");
-            });
+            LayoutCapture.attach(activity, null);
+            LayoutCapture.publish(context, activity, activity.getWindow().peekDecorView(), pick, null, null,
+                    null, LayoutCapture.freeformTransform(activity));
+            fromWebImage(context, pick, uri);
         } catch (Exception | LinkageError e) {
             logFailure("selected URL", e);
         }
+    }
+
+    static void fromWebImage(Context context, String pick, Uri uri) {
+        notifyCapturing(context, pick);
+        CaptureDispatcher.submit(context, pick, () -> {
+            if (!captureUri(context, uri, pick, true)) finishCapturing(context, pick);
+        });
     }
 
     static Uri imageUri(Bundle result) {
@@ -2440,7 +2492,7 @@ public final class PickedMedia {
                     .addFlags(Intent.FLAG_RECEIVER_FOREGROUND).putExtras(payload)
                     .putExtra(PICK_ID, pick).putExtra("mime", mime).putExtra("fileName", name)
                     .putExtra("isVideo", video).putExtra("isAnimated", animation).putExtra("primaryMime", primaryMime);
-            if ((animation || (video && "com.twitter.android".equals(ctx.getPackageName()))) && !pick.startsWith("layout:")) {
+            if ((animation || video) && !pick.startsWith("layout:")) {
                 transfer.delivery = intent;
                 pendingAnimation = transfer;
             }
@@ -2519,7 +2571,7 @@ public final class PickedMedia {
         copy(in, out, deadline, LIMIT);
     }
 
-    private static long copy(InputStream in, OutputStream out, long deadline, long limit) throws Exception {
+    static long copy(InputStream in, OutputStream out, long deadline, long limit) throws Exception {
         byte[] bytes = new byte[8192];
         long total = 0;
         for (;;) {

@@ -52,11 +52,9 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.graphics.vector.rememberVectorPainter
-import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.LayoutCoordinates
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -85,6 +83,10 @@ import top.yukonga.miuix.kmp.glass.glassPopupAnchor
 import top.yukonga.miuix.kmp.glass.glassPopupAnchorContent
 import top.yukonga.miuix.kmp.glass.rememberGlassPopupAnchor
 import top.yukonga.miuix.kmp.icon.symbol.Add
+import top.yukonga.miuix.kmp.icon.symbol.Android
+import top.yukonga.miuix.kmp.icon.symbol.CheckmarkWithCircleBottom
+import top.yukonga.miuix.kmp.icon.symbol.Error1
+import top.yukonga.miuix.kmp.icon.symbol.Keyboard
 import top.yukonga.miuix.kmp.icon.symbol.Download
 import top.yukonga.miuix.kmp.icon.symbol.Link
 import top.yukonga.miuix.kmp.glass.GlassDropdownPreference
@@ -117,7 +119,6 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
     private val ownerTag = androidx.lifecycle.runtime.R.id.view_tree_lifecycle_owner
     private val previousOwner = decor.getTag(ownerTag)
     private var compose: ComposeView? = null
-    private var playing by mutableStateOf(false)
     private var health by mutableStateOf<AesHealth.Status?>(null)
     private var systemAddon by mutableStateOf(false)
     private var lspVersion by mutableStateOf<String?>(null)
@@ -172,7 +173,6 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
 
     fun moveTo(state: Lifecycle.State) {
         owners.moveTo(state)
-        playing = state.isAtLeast(Lifecycle.State.STARTED)
         resumed = state == Lifecycle.State.RESUMED
     }
 
@@ -379,7 +379,9 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
                 )) {
                     Box(Modifier.fillMaxWidth().heightIn(min = 96.dp)) {
                         if (!checking) Icon(
-                            painter = painterResource(if (connected) R.drawable.ic_status_connected else R.drawable.ic_status_disconnected),
+                            imageVector = if (connected) homeIcon(R.drawable.ic_status_connected)
+                                ?: MiuixIcons.Symbol.CheckmarkWithCircleBottom.toImageVector()
+                            else homeIcon(R.drawable.ic_status_disconnected) ?: MiuixIcons.Symbol.Error1.toImageVector(),
                             contentDescription = null,
                             modifier = Modifier.align(Alignment.BottomEnd).offset(27.dp, 31.dp).size(110.dp),
                             tint = if (connected) Color(0xFF36D167) else Color(0xFFF04444),
@@ -398,15 +400,18 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
             }
             item { Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp)) {
-                    InfoText(painterResource(R.drawable.ic_aes), "AES 服务", connectionLabel(status?.serviceConnected, status?.serviceVersion))
+                    InfoText(homeIcon(R.drawable.ic_aes) ?: MiuixIcons.Symbol.Keyboard.toImageVector(),
+                        "AES 服务", connectionLabel(status?.serviceConnected, status?.serviceVersion))
                     InfoText(MiuixIcons.Symbol.Security2.toImageVector(), "附加模块", connectionLabel(status?.clientLoaded, status?.clientVersion))
-                    InfoText(painterResource(R.drawable.ic_lsposed), "LSPosed 版本", lspVersion ?: "未检测到", 0.dp)
+                    InfoText(homeIcon(R.drawable.ic_lsposed) ?: MiuixIcons.Symbol.Link.toImageVector(),
+                        "LSPosed 版本", lspVersion ?: "未检测到", 0.dp)
                 }
             } }
             item { Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp)) {
                     InfoText(MiuixIcons.Symbol.PhoneBackupRestore.toImageVector(), "系统版本", rom)
-                    InfoText(painterResource(R.drawable.ic_android), "Android 版本", "${Build.VERSION.RELEASE}  ·  API ${Build.VERSION.SDK_INT}")
+                    InfoText(homeIcon(R.drawable.ic_android) ?: MiuixIcons.Symbol.Android.toImageVector(),
+                        "Android 版本", "${Build.VERSION.RELEASE}  ·  API ${Build.VERSION.SDK_INT}")
                     InfoText(MiuixIcons.Symbol.Tags.toImageVector(), "传送门版本", version ?: "未检测到", 0.dp)
                 }
             } }
@@ -419,10 +424,16 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
         null -> "检测中"
     }
 
-    @Composable private fun InfoText(icon: ImageVector, title: String, content: String, bottom: androidx.compose.ui.unit.Dp = 24.dp) =
-        InfoText(rememberVectorPainter(icon), title, content, bottom)
+    @Composable private fun homeIcon(id: Int): ImageVector? = remember(id) {
+        try {
+            if (resources.getResourcePackageName(id) == Config.MODULE) ImageVector.vectorResource(null, resources, id)
+            else null
+        } catch (_: Exception) {
+            null
+        }
+    }
 
-    @Composable private fun InfoText(icon: Painter, title: String, content: String, bottom: androidx.compose.ui.unit.Dp = 24.dp) {
+    @Composable private fun InfoText(icon: ImageVector, title: String, content: String, bottom: androidx.compose.ui.unit.Dp = 24.dp) {
         Row(Modifier.fillMaxWidth().padding(bottom = bottom), verticalAlignment = Alignment.CenterVertically) {
             Icon(icon, contentDescription = null, modifier = Modifier.padding(end = 12.dp).size(24.dp))
             Column {
@@ -862,12 +873,20 @@ internal class PortalSettingsPage(private val activity: Activity) : android.cont
                 runCatching { startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)) }
                     .onFailure { Toast.makeText(this, "无法打开链接", Toast.LENGTH_SHORT).show() }
             }
+            val privacyActivity = "com.miui.contentextension.setting.activity.PrivacyPolicyActivity"
+            LaunchedEffect(activity) {
+                withContext(Dispatchers.Default) {
+                    runCatching {
+                        activity.classLoader.loadClass(privacyActivity)
+                        activity.classLoader.loadClass("com.miui.contentextension.setting.fragment.PrivacyPolicyFragment")
+                    }
+                }
+            }
             AboutContent(getString(R.string.app_name), com.taplus.enhance.BuildConfig.VERSION_NAME,
-                playing = playing, onBack = back, onOpenUrl = ::browse,
+                playing = resumed, onBack = back, onOpenUrl = ::browse,
                 onUpdates = { open("检查更新") }) {
                 BasicComponent(title = "查看隐私政策", onClick = {
-                    activity.startActivity(Intent().setClassName(activity,
-                        "com.miui.contentextension.setting.activity.PrivacyPolicyActivity"))
+                    activity.startActivity(Intent().setClassName(activity, privacyActivity))
                 })
                 BasicComponent(title = "重新观看欢迎动画", onClick = replay)
             }

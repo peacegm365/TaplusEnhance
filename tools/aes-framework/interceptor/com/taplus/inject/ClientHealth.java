@@ -65,7 +65,17 @@ public final class ClientHealth {
             String pkg = activity.getPackageName();
             if ("com.miui.personalassistant".equals(pkg) || "com.android.systemui".equals(pkg)
                     || "com.miui.home".equals(pkg)) return false;
-            String raw = Settings.Global.getString(resolver, "taplus_blacklist");
+            return gestureAllowed(context);
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    static boolean gestureAllowed(android.content.Context context) {
+        if (context == null) return false;
+        try {
+            String pkg = context.getPackageName();
+            String raw = Settings.Global.getString(context.getContentResolver(), "taplus_blacklist");
             if (raw == null || raw.trim().isEmpty()) return true;
             JSONArray blocked = new JSONObject(raw).getJSONArray("taplus_blacklist");
             for (int i = 0; i < blocked.length(); i++) {

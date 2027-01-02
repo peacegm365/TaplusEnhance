@@ -214,12 +214,10 @@ object PopupHook {
         model.guideAnimation = null
         clearAnimatedImage()
         model.layoutSelected = -1
-        if (model.layoutMode) {
-            model.layoutImageRequest = null
-            model.layoutCapturePending = false
-            model.layoutImage = null
-            model.layoutMode = false
-        }
+        model.layoutImageRequest = null
+        model.layoutCapturePending = false
+        model.layoutImage = null
+        model.layoutMode = false
         model.text = null
         model.setWords(emptyList())
         model.loading = false
@@ -578,7 +576,7 @@ object PopupHook {
                     val file = pick?.let(MediaCaptureHook::forPick)?.takeUnless { it.video || it.animated || it.stillImage }
                     if (file != null) initFileBubble(self, first, file)
                     else if (pick != null && !backTap) {
-                        MediaCaptureHook.layoutFor(pick)?.let { bindWebTextBubble(pick, it.first, it.second) }
+                        MediaCaptureHook.layoutFor(pick)?.let { bindWebBubble(pick, it.first, it.second) }
                     }
                 }.onFailure { FLog.w("Popup", "recognition bubble: ${it.cause ?: it}") }
                 result
@@ -609,6 +607,13 @@ object PopupHook {
                         .invoke(pick, "image_pick") as? Map<*, *>
                     params?.get("image_pick_mode") as? android.os.Bundle
                 }.getOrNull()
+                if (bundle?.getBoolean(MediaCaptureHook.WEB_PREVIEW) == true) {
+                    // onPickImage already accepted the preview. Let the new window crop at the touch.
+                    imageSource = null
+                    service.field("sContentRect")?.set(null, null)
+                    clearHostBitmap(service)
+                    return@intercept chain.proceed()
+                }
                 // AES resolves a bound Compose URL in the source app, including its private cache.
                 val aesSource = bundle?.containsKey("taplus_compose_rect") == true &&
                     bundle.getString(MediaCaptureHook.PICK_ID) != null
@@ -1078,6 +1083,11 @@ object PopupHook {
     private var cardResult = java.lang.ref.WeakReference<Any>(null)
     private var cardPick: String? = null
 
+    internal fun bindCardPick(result: Any, pick: String) {
+        cardResult = java.lang.ref.WeakReference(result)
+        cardPick = pick
+    }
+
     // A manual crop or a plain-text host result may have no AES bundle at all.
     private fun requestCardLayout(cl: ClassLoader) {
         runCatching {
@@ -1089,16 +1099,11 @@ object PopupHook {
                 ?.invoke(null, ctx) as? ComponentName ?: return
             if (top.packageName != result.callNoArgs("getInjectorToken").callNoArgs("getPkgName")) return
             val pick = selectedMediaBundle(cl)?.getString(MediaCaptureHook.PICK_ID) ?: java.util.UUID.randomUUID().toString()
-            cardResult = java.lang.ref.WeakReference(result)
-            cardPick = pick
+            bindCardPick(result, pick)
             if (MediaCaptureHook.layoutFor(pick) != null) return
             val alias = textPickBundle(cl)?.getParcelable(BackTapHook.BALL_ALIAS, ComponentName::class.java)
                 ?.takeIf { it.packageName == top.packageName }
-            // The resumed AES proxy exists even before the app receives its first touch.
-            ctx.sendBroadcast(Intent("com.taplus.enhance.BALL_TOUCH").setPackage(top.packageName)
-                .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
-                .putExtra(MediaCaptureHook.PICK_ID, pick).putExtra("activity", (alias ?: top).className)
-                .putExtra("taplus_card_layout", true).putExtra("at", android.os.SystemClock.uptimeMillis()))
+            ScreenHoldReceiver.requestShortcutLayout(ctx, alias ?: top, pick)
         }.onFailure { L.w("Popup", "card layout unavailable: $it") }
     }
 
@@ -1107,49 +1112,66 @@ object PopupHook {
         return if (cardResult.get() === result) cardPick else selectedMediaBundle(cl)?.getString(MediaCaptureHook.PICK_ID)
     }
 
-    private fun selectedMediaBundle(cl: ClassLoader): android.os.Bundle? {
+    private fun selectedMediaBundle(cl: ClassLoader, layoutPick: String? = null): android.os.Bundle? {
         if (!Config.addonAvailable()) return null
         val result = cl.cls(SVC)?.field("mCatcherResult")?.get(null) ?: return null
         val params = result.javaClass.getMethod("getParams", String::class.java)
+        var fallback: android.os.Bundle? = null
         for (type in listOf("text_pick", "image_pick")) {
             val map = params.invoke(result, type) as? Map<*, *> ?: continue
             val key = if (type == "text_pick") "pick_mode" else "image_pick_mode"
             val bundle = map[key] as? android.os.Bundle ?: continue
-            if (bundle.getString(MediaCaptureHook.PICK_ID) != null) return bundle
+            val id = bundle.getString(MediaCaptureHook.PICK_ID)
+            if (id != null) return bundle.takeIf { layoutPick == null || layoutPick == id }
+            if (fallback == null || bundle.containsKey("touch_points")) fallback = bundle
         }
-        return null
+        // A card layout requested without an AES hit belongs only to this exact host result.
+        if (layoutPick == null || cardPick != layoutPick || cardResult.get() !== result) return null
+        return fallback ?: android.os.Bundle.EMPTY
     }
 
-    // The host binds the bubble's icon and click target before the web layout may arrive.
-    private fun bindWebTextBubble(pick: String, pkg: String?, layout: String) {
+    // A web layout may fill a missing hit, never replace a native selection.
+    private fun android.os.Bundle.hasNativeHit() = containsKey(MediaCaptureHook.X_MEDIA) ||
+        !getCharSequence("viewContent").isNullOrBlank() || !getString("imgUrl").isNullOrBlank() ||
+        !getString("imageUrl").isNullOrBlank() ||
+        (!getBoolean(MediaCaptureHook.WEB_PREVIEW) && getParcelable("viewBitmap", Bitmap::class.java) != null)
+
+    private fun bindWebBubble(pick: String, pkg: String?, layout: String) {
         val bubble = mediaBubble?.takeIf { it.pick == pick } ?: return
         val card = bubble.card.get() ?: return
         val splash = bubble.splash.get() ?: return
-        if (card.tag != false || !layout.contains("HtmlText") || !layoutCaptureEnabled(card.context) ||
+        if (card.tag !is Boolean || (!layout.contains("HtmlText") && !layout.contains("HtmlImage")) || !layoutCaptureEnabled(card.context) ||
             splash.fieldDeep("mIsFinishing")?.getBoolean(splash) == true) return
         val cl = card.context.classLoader
-        val bundle = selectedMediaBundle(cl) ?: return
-        if (bundle.getString(MediaCaptureHook.PICK_ID) != pick || bundle.containsKey(MediaCaptureHook.X_MEDIA) ||
-            bundle.getBoolean(BackTapHook.PICK)) return
+        val bundle = selectedMediaBundle(cl, pick) ?: return
+        if (bundle.hasNativeHit() || bundle.getBoolean(BackTapHook.PICK)) return
         val service = cl.cls(SVC) ?: return
         val result = service.field("mCatcherResult")?.get(null) ?: return
         if (pkg == null || pkg != result.callNoArgs("getInjectorToken").callNoArgs("getPkgName")) return
         val nodes = layoutNodes(layout)
         val node = nodes.getOrNull(webHit(nodes, OcrFallbackHook.touchPoints(result, bundle))) ?: return
-        if (node.type != "HtmlText") return
-        val init = splash.javaClass.methodAny("initRecognitionCard") ?: return
-        val visibility = card.visibility
-        val setType = card.javaClass.method("setType", INT) ?: return
-        setType.invoke(card, 0)
-        try { init.invoke(splash, card) } finally { card.visibility = visibility }
+        if (node.type == "WebOCR") return
+        val text = node.type == "HtmlText"
+        if (card.tag != text) {
+            val init = splash.javaClass.methodAny("initRecognitionCard") ?: return
+            val visibility = card.visibility
+            val setType = card.javaClass.method("setType", INT) ?: return
+            setType.invoke(card, if (text) 0 else 1)
+            try { init.invoke(splash, card) } finally { card.visibility = visibility }
+        }
         service.field("sContent")?.set(null, node.text)
-        service.field("sIsTextMode")?.setBoolean(null, true)
+        service.field("sIsTextMode")?.setBoolean(null, text)
+        val host = splash.fieldDeep("mService")?.get(splash) ?: return
+        val window = host.fieldDeep("mMainFloatView")?.get(host) ?: return
+        val view = window.fieldDeep("mScreenshotView")?.get(window) as? View ?: return
+        val bounds = screenshotBounds(view, Rect(node.left, node.top, node.right, node.bottom)) ?: return
+        OcrFallbackHook.stageWebSelection(window, node.text.takeIf { text }, bounds)
     }
 
     internal fun onLayout(pick: String, pkg: String?, layout: String) {
         if (Runtime.retired) return
-        if (popup?.isVisible() != true) runCatching { bindWebTextBubble(pick, pkg, layout) }
-            .onFailure { L.w("Popup", "web text bubble: $it") }
+        if (popup?.isVisible() != true) runCatching { bindWebBubble(pick, pkg, layout) }
+            .onFailure { L.w("Popup", "web bubble: $it") }
         val window = sheetFor ?: return
         val root = window.fieldDeep("mMainView")?.get(window) as? View ?: return
         if (!layoutCaptureEnabled(root.context) ||
@@ -1177,7 +1199,10 @@ object PopupHook {
                 val n = nodes[i]
                 if (x < n.left || x >= n.right || y < n.top || y >= n.bottom || !n.isWebNode()) continue
                 val size = (n.right - n.left).toLong() * (n.bottom - n.top)
-                if (size < area) {
+                // Prefer real nodes over OCR, then the tightest hit. An equal-size label is not a picture's text.
+                val previous = best?.let { nodes[it] }
+                if (previous != null && n.type == "WebOCR" && previous.type != "WebOCR") continue
+                if (size < area || (size == area && n.hasImage) || (previous?.type == "WebOCR" && n.type != "WebOCR")) {
                     best = i
                     area = size
                 }
@@ -1191,15 +1216,15 @@ object PopupHook {
     }
 
     internal fun capturedNodeIndex(nodes: List<LayoutNode>, points: List<android.graphics.PointF>,
-                                   screen: Rect?, image: Boolean): Int {
-        val web = webHit(nodes, points)
+                                   screen: Rect?, image: Boolean, webFallback: Boolean = true): Int {
+        val web = if (webFallback) webHit(nodes, points) else -1
         if (web >= 0 || screen == null) return web
         // Prefer the complete control over a smaller child inside it, even if the child comes first.
         // The pick contains the full view, but the layout only reports its visible portion.
         var clipped = -1
         for ((index, n) in nodes.withIndex()) {
             val matchesType = if (image) n.hasImage else n.hasText
-            if (!matchesType) continue
+            if (!matchesType || n.isWebNode()) continue
             if (n.left == screen.left && n.top == screen.top && n.right == screen.right && n.bottom == screen.bottom)
                 return index
             if (clipped < 0 && points.isNotEmpty() && screen.contains(n.left, n.top, n.right, n.bottom) &&
@@ -1214,37 +1239,42 @@ object PopupHook {
         if (model.layoutMode || model.closing || model.layoutSelected >= 0 ||
             initialFrame?.first !== window || model.layoutNodes.isEmpty()) return
         val pick = model.layoutPick ?: return
-        val bundle = selectedMediaBundle(cl) ?: return
-        if (bundle.getString(MediaCaptureHook.PICK_ID) != pick) return
+        val bundle = selectedMediaBundle(cl, pick) ?: return
+        val native = bundle.hasNativeHit()
+        if (!native && model.layoutNodes.none { it.isWebNode() }) return
         val screen = bundle.getParcelable(MediaCaptureHook.PICK_BOUNDS, Rect::class.java)
         val points = if (bundle.getBoolean(BackTapHook.PICK)) emptyList() else {
             val result = cl.cls(SVC)?.field("mCatcherResult")?.get(null) ?: return
-            if (model.layoutNodes.any { it.type == "HtmlText" } &&
+            if (model.layoutNodes.any { it.isWebNode() } &&
                 model.layoutPackage != result.callNoArgs("getInjectorToken").callNoArgs("getPkgName")) return
             OcrFallbackHook.touchPoints(result, bundle)
         }
-        val index = capturedNodeIndex(model.layoutNodes, points, screen, model.imageMode)
+        val index = if (native) capturedNodeIndex(model.layoutNodes, points, screen, model.imageMode, webFallback = false)
+            else webHit(model.layoutNodes, points)
         if (index >= 0) {
             val n = model.layoutNodes[index]
             val view = window.fieldDeep("mScreenshotView")?.get(window) as? View ?: return
             val bounds = screenshotBounds(view, Rect(n.left, n.top, n.right, n.bottom)) ?: return
-            val webText = n.type == "HtmlText" && points.isNotEmpty() && !bundle.containsKey(MediaCaptureHook.X_MEDIA)
+            val html = n.type == "HtmlText" || n.type == "HtmlImage"
             // A WebView bitmap can still contain the whole page even when the outline is correct.
-            if (webText || window.fieldDeep("mPickedRect")?.get(window) != bounds) {
+            if (html || window.fieldDeep("mPickedRect")?.get(window) != bounds) {
                 if (!updateInitialFrame(cl, window, bounds)) return
             }
             model.layoutSelected = index
-            if (webText) {
+            if (html) {
                 if (window.fieldDeep("mShapeFactory")?.get(window) == null) {
                     // Let initImageCard crop the new mPickedRect instead of reusing the page.
-                    val service = cl.cls(SVC)
-                    service?.method("setBitmap", Bitmap::class.java)?.invoke(null, null)
-                    service?.method("setBackupBitmap", Bitmap::class.java)?.invoke(null, null)
+                    cl.cls(SVC)?.let(::clearHostBitmap)
                     model.bitmap = null
                 }
-                imageSource = null
-                recognizedBitmap = null
-                setInitialText(window, n.text, original = true)
+                if (n.hasImage) {
+                    setInitialImage(cl)
+                    if (model.media == null) requestLayoutOriginal(n)
+                } else {
+                    imageSource = null
+                    recognizedBitmap = null
+                    setInitialText(window, n.text, original = true)
+                }
             } else if (!model.imageMode) nativeTextFrame = initialFrame
             return
         }
@@ -1285,9 +1315,11 @@ object PopupHook {
     internal fun onLayoutOriginal(request: String, media: com.taplus.enhance.model.MediaCapture) {
         val model = SheetBus.model
         if (model.layoutImageRequest != request || model.closing) return
-        model.layoutImage = media
         model.layoutCapturePending = false
         model.layoutImageRequest = null
+        if (model.layoutNodes.getOrNull(model.layoutSelected)?.type == "HtmlImage" && !media.mime.startsWith("image/")) return
+        if (model.layoutMode) model.layoutImage = media
+        else if (model.media == null) model.media = media
     }
 
     private fun requestLayoutOriginal(node: com.taplus.enhance.model.LayoutNode) {
@@ -1466,6 +1498,14 @@ object PopupHook {
         val bounds = screenshotBounds(view, screen) ?: return
         if (!updateInitialFrame(cl, window, bounds)) return
 
+        setInitialImage(cl)
+        FLog.w("bubble", "picked image frame pick=$pick bounds=$bounds")
+    }
+
+    private fun setInitialImage(cl: ClassLoader) {
+        val model = SheetBus.model
+        model.imageMode = true
+        nativeTextFrame = null
         pickedImageFrame = true
         imageSource = null // Invalidate the provisional host lookup, not the captured original.
         imageRequest++
@@ -1478,7 +1518,6 @@ object PopupHook {
         model.canRetry = false
         model.imageLoading = model.bitmap == null
         recognizeInitialImage(cl)
-        FLog.w("bubble", "picked image frame pick=$pick bounds=$bounds")
     }
 
     private fun applyLayoutNode(cl: ClassLoader, window: Any, node: com.taplus.enhance.model.LayoutNode) {
@@ -1547,12 +1586,12 @@ object PopupHook {
         pendingLayout = null
         val nodes = if (cachedLayout != null && mediaPick != null) sheetLayout(self, mediaPick, cachedLayout.second) else emptyList()
         val selectedNode = selection?.let { request -> nodes.firstOrNull { it.path == request.path } }
-        val xMedia = if (isText) null else runCatching {
-            selectedMediaBundle(cl)?.getString(MediaCaptureHook.X_MEDIA)
-        }.getOrNull()
+        val selected = runCatching { selectedMediaBundle(cl, mediaPick) }.getOrNull()
+        val webPreview = selected?.getBoolean(MediaCaptureHook.WEB_PREVIEW) == true
+        val xMedia = if (isText) null else selected?.getString(MediaCaptureHook.X_MEDIA)
         model.deferImageOcr = xMedia != null
         model.xVideo = xMedia == "video"
-        val nativeBounds = if (!isText && selectedNode == null) runCatching {
+        val nativeBounds = if (!isText && !webPreview && selectedNode == null) runCatching {
             val pick = cl.cls(SVC)?.field("mCatcherResult")?.get(null) ?: return@runCatching null
             val params = pick.javaClass.getMethod("getParams", String::class.java)
                 .invoke(pick, "image_pick") as? Map<*, *>
@@ -1574,11 +1613,13 @@ object PopupHook {
         nativeTextFrame = null; imageOcrText = null; imageRequest++
         pickedImageFrame = false
         model.imageMode = !isText
-        model.media = mediaPick?.let(MediaCaptureHook::forPick)
+        model.media = if (webPreview) null else mediaPick?.let(MediaCaptureHook::forPick)
         model.capturePending = model.media == null && mediaPick != null && MediaCaptureHook.pendingFor(mediaPick)
         model.layoutNodes = nodes
         model.layoutPackage = cachedLayout?.first
         model.layoutPick = mediaPick
+        model.layoutImageRequest = null
+        model.layoutCapturePending = false
         model.layoutImage = null
         model.layoutSelected = if (selectedNode == null) -1 else nodes.indexOfFirst { it.path == selectedNode.path }
         model.layoutMode = model.layoutSelected >= 0
@@ -1644,6 +1685,7 @@ object PopupHook {
         if (p.show(root)) {
             sheetWarmed = true
             if (selectedNode == null) hideHostCard(self)
+            if (webPreview && nodes.isNotEmpty()) selectCapturedNode(cl, self)
             // RectFactory is shared, but it is the screenshot view's own shape that is drawn.
             // Check once after the host's posted clear/initialization, not during a drag.
             root.doOnPreDraw {
@@ -1932,6 +1974,11 @@ object PopupHook {
     // ------------------------------------------------------------- host data
 
     private var lastMainFloat: Any? = null
+
+    private fun clearHostBitmap(service: Class<*>) {
+        service.method("setBitmap", Bitmap::class.java)?.invoke(null, null)
+        service.method("setBackupBitmap", Bitmap::class.java)?.invoke(null, null)
+    }
 
     private fun hostBitmap(cl: ClassLoader): Bitmap? {
         val svc = cl.cls(SVC) ?: return null
