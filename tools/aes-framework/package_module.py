@@ -25,7 +25,7 @@ def update_json(version, apk_code):
     data = {
         'version': version,
         'versionCode': apk_code,
-        'zipUrl': f'{PACKAGES}/{tag}/Taplus-AES-Magisk-v{version}.zip',
+        'zipUrl': f'{PACKAGES}/{tag}/Taplus-AES-v{version}.zip',
         'changelog': f'{RAW}/docs/addon-changelog.md',
     }
     return json.dumps(data, ensure_ascii=False, indent=2) + '\n'

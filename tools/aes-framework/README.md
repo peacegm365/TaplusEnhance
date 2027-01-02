@@ -32,4 +32,4 @@
 
 模块详情保留功能介绍，并通过安装到 `/data/adb/service.d/taplus-aes-status.sh` 的开机脚本检查生效状态；检测只比较框架和客户端文件，不为显示状态挂载 `module.prop`。卸载模块时会移除该检查脚本。开发构建在项目 Android SDK chroot 内执行 `bash tools/aes-framework/build.sh <对应的传送门 APK>`，附加模块版本与该 APK 的版本名一致。
 
-模块通过 `module.prop` 中的 `updateJson=https://raw.githubusercontent.com/peacegm365/TaplusEnhance/main/update.json` 接入管理器的检查更新功能。检测信息来自 GitHub Raw，ZIP 从同一仓库的 GitHub Releases 下载。打包正式版时会在仓库根目录生成 `update.json`，其中 `versionCode` 为整数。发布时先将同版本 `Taplus-AES-Magisk-v<版本>.zip` 上传到最新 Release，再把生成的 `update.json` 提交到 GitHub 的 `main` 分支；仅在本地构建不会让线上检测信息生效。
+模块通过 `module.prop` 中的 `updateJson=https://raw.githubusercontent.com/peacegm365/TaplusEnhance/main/update.json` 接入管理器的检查更新功能。检测信息来自 GitHub Raw，ZIP 从同一仓库的 GitHub Releases 下载。打包正式版时会在仓库根目录生成 `update.json`，其中 `versionCode` 为整数。发布时先将同版本 `Taplus-AES-v<版本>.zip` 上传到最新 Release，再把生成的 `update.json` 提交到 GitHub 的 `main` 分支；仅在本地构建不会让线上检测信息生效。

@@ -65,7 +65,8 @@ internal object ReleaseUpdates {
             val name = url.removePrefix(packages)
             if ('/' in name) continue
             if (name.startsWith("TaplusEnhance-") && name.endsWith(".apk")) apk = url
-            if (name.startsWith("Taplus-AES-Magisk-v") && name.endsWith(".zip")) addon = url
+            if (name == "Taplus-AES-v$version.zip" ||
+                (addon == null && name == "Taplus-AES-Magisk-v$version.zip")) addon = url
         }
         // GitLab has no prerelease flag. Mark testing releases in the release title.
         val testing = json.optString("name").startsWith("[Pre-release]", ignoreCase = true)

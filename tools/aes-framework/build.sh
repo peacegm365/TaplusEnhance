@@ -14,7 +14,7 @@ if [[ ! $version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)((Alpha|RC)([0-9]+)|fix)?$ ]]; 
 fi
 SRC=$ROOT/tools/aes-framework
 WORK=${AES_WORK:-$ROOT/_build/aes-framework-package}
-OUT=$ROOT/_out/Taplus-AES-Magisk-v$version.zip
+OUT=$ROOT/_out/Taplus-AES-v$version.zip
 JAVA=${JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-arm64}
 SDK=${ANDROID_JAR:-/opt/android-sdk/platforms/android-37.0/android.jar}
 D8=${D8_JAR:-/opt/android-sdk/build-tools/37.0.0/lib/d8.jar}
