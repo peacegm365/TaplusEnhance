@@ -30,6 +30,7 @@ internal object BackTapHook {
     const val FUNCTION = "launch_taplus_enhance"
     const val MANUAL = "launch_taplus_manual"
     const val OPEN_SELECTION = "${Config.MODULE}.OPEN_SELECTION"
+    const val BYPASS_GESTURE_BLACKLIST = "taplus_enh_bypass_gesture_blacklist"
     const val MANUAL_PICK = "taplus_enh_manual_pick"
     val modes = mapOf(FUNCTION to "布局捕获", MANUAL to "手动框选")
     const val POWER_KEY = "long_press_power_key"
@@ -199,7 +200,8 @@ internal object BackTapHook {
         api.hook(post).intercept { chain ->
             val action = chain.getArg(1) as? String
             if (chain.getArg(0) != DOUBLE_POWER_KEY || action !in modes) return@intercept chain.proceed()
-            dispatchLayout(cl, context.get(chain.getThisObject()) as Context, manual = action == MANUAL)
+            dispatchLayout(cl, context.get(chain.getThisObject()) as Context, manual = action == MANUAL,
+                bypassGestureBlacklist = true)
         }
         doublePowerInstalled = true
     }
@@ -234,7 +236,8 @@ internal object BackTapHook {
     }
 
     internal fun dispatchLayout(
-        cl: ClassLoader, ctx: Context, manual: Boolean, ball: Boolean = false, session: String? = null, direct: Boolean = false,
+        cl: ClassLoader, ctx: Context, manual: Boolean, ball: Boolean = false, session: String? = null,
+        direct: Boolean = false, bypassGestureBlacklist: Boolean = false,
     ): Boolean = runCatching {
         val wm = ScreenHoldHook.currentWindowManager() ?: return false
         val wms = cl.cls("com.android.server.wm.WindowManagerService") ?: return false
@@ -250,6 +253,7 @@ internal object BackTapHook {
                 if (target.packageName == Config.MODULE) return false
                 intent.putExtra(OPEN_SELECTION, true)
             }
+            if (direct || bypassGestureBlacklist) intent.putExtra(BYPASS_GESTURE_BLACKLIST, true)
             val info = activity.fieldDeep("info")?.get(activity) as? ActivityInfo
             ballAlias(target, info)?.let { intent.putExtra(BALL_ALIAS, it) }
             target to (wms.field("mCurrentUserId")?.getInt(wm) ?: return false)

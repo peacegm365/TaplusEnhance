@@ -1,6 +1,6 @@
 {
-  "version": "1.0.4",
-  "versionCode": 10,
-  "zipUrl": "https://gitlab.com/api/v4/projects/89965781/packages/generic/TaplusEnhance/10-1.0.4/Taplus-AES-v1.0.4.zip",
+  "version": "1.0.4fix",
+  "versionCode": 11,
+  "zipUrl": "https://gitlab.com/api/v4/projects/89965781/packages/generic/TaplusEnhance/11-1.0.4fix/Taplus-AES-v1.0.4fix.zip",
   "changelog": "https://gitlab.com/FengGuan/TaplusEnhance/-/raw/main/docs/addon-changelog.md"
 }

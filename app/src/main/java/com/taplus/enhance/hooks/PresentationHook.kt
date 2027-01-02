@@ -20,6 +20,13 @@ object PresentationHook {
 
     @Volatile private var installed = false
 
+    private fun shortcutMayBypassBlacklist(cl: ClassLoader): Boolean = runCatching {
+        val service = cl.cls("com.miui.contentextension.services.TextContentExtensionService") ?: return false
+        val pick = service.field("mCatcherResult")?.get(null) ?: return false
+        val params = pick.javaClass.getMethod("getParams", String::class.java).invoke(pick, "text_pick") as? Map<*, *>
+        (params?.get("pick_mode") as? android.os.Bundle)?.getBoolean(BackTapHook.BYPASS_GESTURE_BLACKLIST) == true
+    }.getOrDefault(false)
+
     fun install(api: XposedInterface, cl: ClassLoader) {
         if (installed) return
         installed = true
@@ -36,6 +43,20 @@ object PresentationHook {
                 }
                 L.i("Presentation", "getConfig hooked")
             }
+
+        // Active power-key and screen-selection shortcuts may capture blacklisted apps;
+        // the blacklist gate belongs only to intercepted touch gestures.
+        cl.cls(CFG)?.method("getConfigWithUser", android.content.Context::class.java, String::class.java,
+            String::class.java, android.graphics.Point::class.java)?.let { m ->
+            api.hook(m).intercept { chain ->
+                val result = chain.proceed() as? String
+                if (result != "forbidden" || !shortcutMayBypassBlacklist(cl) ||
+                    chain.getThisObject().callNoArgs("isForbiddenByUser") != true) return@intercept result
+                L.d("Presentation", "shortcut pick bypassed app blacklist")
+                "normal"
+            }
+            L.i("Presentation", "shortcut blacklist bypass hooked")
+        }
 
         // validArea 上下禁区
         cl.cls(ACT_CFG)?.method("getPresentationType", INT, android.content.Context::class.java, android.graphics.Point::class.java)

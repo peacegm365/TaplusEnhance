@@ -340,6 +340,9 @@ internal object ScreenHoldReceiver {
                             putBoolean(BackTapHook.PICK, true)
                             putBoolean(BackTapHook.MANUAL_PICK, shortcut == null)
                             putBoolean(BackTapHook.OPEN_SELECTION, intent.getBooleanExtra(BackTapHook.OPEN_SELECTION, false))
+                            if (intent.getBooleanExtra(BackTapHook.BYPASS_GESTURE_BLACKLIST, false)) {
+                                putBoolean(BackTapHook.BYPASS_GESTURE_BLACKLIST, true)
+                            }
                         }
                         if (alias != null) putParcelable(BackTapHook.BALL_ALIAS, alias)
                         if (forcedOcr) putBoolean(BALL_FALLBACK, true)

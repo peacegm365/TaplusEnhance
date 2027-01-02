@@ -255,7 +255,8 @@ internal object PowerLayoutHook {
             val self = chain.getThisObject()
             val action = selected(self) ?: return@intercept chain.proceed()
             val ctx = context.get(self) as? Context ?: return@intercept false
-            BackTapHook.dispatchLayout(cl, ctx, manual = action == BackTapHook.MANUAL)
+            BackTapHook.dispatchLayout(cl, ctx, manual = action == BackTapHook.MANUAL,
+                bypassGestureBlacklist = true)
             true
         }
         systemInstalled = true
